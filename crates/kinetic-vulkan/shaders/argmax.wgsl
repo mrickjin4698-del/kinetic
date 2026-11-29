@@ -6,6 +6,11 @@
 
 const THREADS: u32 = 256u;
 
+struct Pick {
+    value: f32,
+    index: u32,
+}
+
 var<workgroup> values: array<f32, 8>;
 var<workgroup> indices: array<u32, 8>;
 
@@ -27,17 +32,8 @@ fn main(
     if row >= batch[3] {
         return;
     }
-    let base = row * shape.vocab;
-    var v = -3.4e38;
-    var at = 0xFFFFFFFFu;
-    for (var i = tid; i < shape.vocab; i += THREADS) {
-        let l = read_logit(base + i);
-        if l > v {
-            v = l;
-            at = i;
-        }
-    }
-    let r = reduce(v, at);
+    let pick = scan_logits(row * shape.vocab, tid);
+    let r = reduce(pick.value, pick.index);
     if lane == 0u {
         values[slot] = bitcast<f32>(r.x);
         indices[slot] = r.y;

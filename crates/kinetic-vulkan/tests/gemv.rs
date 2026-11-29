@@ -518,8 +518,11 @@ fn argmax_only_caps_positive_limits() {
     for gpu in gpus() {
         let mut rng = Lcg(13);
         let mut logits: Vec<f32> = (0..2 * vocab).map(|_| rng.f32() * 80.0).collect();
-        logits[7] = 128.0;
-        logits[258] = 128.0;
+        // Ties across lanes, both paired reads, and the scalar tail.
+        for i in [7, 258, 263, 775] {
+            logits[i] = 128.0;
+        }
+        logits[2 * vocab - 1] = 128.0;
         let best = DeviceBuffer::new(&gpu.device, 4).unwrap();
         let mut batch = Batch::new(&gpu.device, 2, 2, 64, 0).unwrap();
         batch.set(2, 0, 0..2, None).unwrap();
