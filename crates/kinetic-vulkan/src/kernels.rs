@@ -65,7 +65,13 @@ pub struct Kernels {
     /// Products of prompt passes on the matrix units, on devices with
     /// cooperative f16 matrices (`Features::matrix_f16`).
     #[cfg(not(metal_driver))]
-    pub(crate) mm: Vec<(TensorType, Rc<Kernel>)>,
+    pub(crate) mm: Vec<(TensorType, [Rc<Kernel>; 3])>,
+    #[cfg(not(metal_driver))]
+    pub(crate) mm_q8_0_packed_narrow: Option<Rc<Kernel>>,
+    #[cfg(not(metal_driver))]
+    pub(crate) mm_q8_0_cm2: Option<Rc<Kernel>>,
+    #[cfg(not(metal_driver))]
+    pub(crate) mm_pack: Option<Rc<Kernel>>,
     pub(crate) experts_f32: Rc<Kernel>,
     pub(crate) experts_f16: Rc<Kernel>,
     pub(crate) experts_q8_0: Rc<Kernel>,
@@ -83,6 +89,7 @@ pub struct Kernels {
     pub(crate) mix_experts: Rc<Kernel>,
     pub(crate) quantize_q8: Rc<Kernel>,
     pub(crate) norm: Rc<Kernel>,
+    pub(crate) head_input: Rc<Kernel>,
     pub(crate) swiglu: Rc<Kernel>,
     pub(crate) argmax: Rc<Kernel>,
     pub(crate) rope: Rc<Kernel>,
@@ -93,11 +100,21 @@ pub struct Kernels {
     pub(crate) control: Rc<Kernel>,
     pub(crate) short_conv: Rc<Kernel>,
     pub(crate) delta_conv: Rc<Kernel>,
+    pub(crate) delta_conv_4: Option<Rc<Kernel>>,
+    pub(crate) delta_prepare_norms: Rc<Kernel>,
     pub(crate) delta_rule: Rc<Kernel>,
+    pub(crate) delta_rule_masked: Rc<Kernel>,
+    pub(crate) delta_rule_paired: Option<Rc<Kernel>>,
     pub(crate) gated_norm: Rc<Kernel>,
     pub(crate) attend_64: Rc<Kernel>,
     pub(crate) attend_128: Rc<Kernel>,
     pub(crate) attend_256: Rc<Kernel>,
+    pub(crate) attend_relative: [Rc<Kernel>; 3],
+    pub(crate) attend_256_grouped: Option<Rc<Kernel>>,
+    pub(crate) attend_packed: Option<[Rc<Kernel>; 3]>,
+    pub(crate) attend_256_packed_grouped: Option<Rc<Kernel>>,
+    pub(crate) attend_256_paired_tokens: Option<[Rc<Kernel>; 2]>,
+    pub(crate) attend_256_split: Option<[Rc<Kernel>; 2]>,
     read_sum: Rc<Kernel>,
     /// The batch words of a pass of one token, for GEMVs outside a model.
     pub(crate) single: DeviceBuffer<u32>,
@@ -107,11 +124,43 @@ pub struct Kernels {
 /// as build.rs compiles them: for subgroups of 32 alone, which
 /// `Features::matrix_f16` asks for.
 #[cfg(not(metal_driver))]
-const MATRIX_TYPES: [(TensorType, &str, &[u8]); 4] = [
-    (TensorType::Q8_0, "mm_q8_0", matrix_spirv!("mm_q8_0")),
-    (TensorType::Q4K, "mm_q4_k", matrix_spirv!("mm_q4_k")),
-    (TensorType::Q5K, "mm_q5_k", matrix_spirv!("mm_q5_k")),
-    (TensorType::Q6K, "mm_q6_k", matrix_spirv!("mm_q6_k")),
+const MATRIX_TYPES: [(TensorType, &str, [&[u8]; 3]); 4] = [
+    (
+        TensorType::Q8_0,
+        "mm_q8_0",
+        [
+            matrix_spirv!("mm_q8_0"),
+            matrix_spirv!("mm_q8_0_wide"),
+            matrix_spirv!("mm_q8_0_packed"),
+        ],
+    ),
+    (
+        TensorType::Q4K,
+        "mm_q4_k",
+        [
+            matrix_spirv!("mm_q4_k"),
+            matrix_spirv!("mm_q4_k_wide"),
+            matrix_spirv!("mm_q4_k_packed"),
+        ],
+    ),
+    (
+        TensorType::Q5K,
+        "mm_q5_k",
+        [
+            matrix_spirv!("mm_q5_k"),
+            matrix_spirv!("mm_q5_k_wide"),
+            matrix_spirv!("mm_q5_k_packed"),
+        ],
+    ),
+    (
+        TensorType::Q6K,
+        "mm_q6_k",
+        [
+            matrix_spirv!("mm_q6_k"),
+            matrix_spirv!("mm_q6_k_wide"),
+            matrix_spirv!("mm_q6_k_packed"),
+        ],
+    ),
 ];
 
 /// Most tokens of a prompt pass on the matrix units; every state holds
@@ -128,13 +177,11 @@ impl Kernels {
     /// [`Kernels::load`], with prompt passes on the matrix units only if
     /// `matrix` and the device has them; see [`Kernels::matrix`].
     pub fn load_with(device: &Rc<Device>, matrix: bool) -> Result<Kernels> {
-        let gemv = |name, spirv| Kernel::new(device, name, spirv, 6, 5);
-        let attend = |name, spirv| Kernel::new(device, name, spirv, 8, 13);
+        let gemv = |name: &str, spirv| Kernel::new(device, name, spirv, 6, 5);
+        let attend = |name, spirv| Kernel::new(device, name, spirv, 7, 9);
+        let attend_relative = |name, spirv| Kernel::new(device, name, spirv, 8, 13);
         let experts = |name, spirv| Kernel::new(device, name, spirv, 8, 8);
-        #[cfg(not(metal_driver))]
-        let matrix = matrix && device.info().features.matrix_f16;
-        #[cfg(metal_driver)]
-        let _ = matrix;
+        let matrix = cfg!(not(metal_driver)) && matrix && device.info().features.matrix_f16;
         Ok(Kernels {
             gemv_f32: gemv("gemv_f32", spirv!("gemv_f32"))?,
             gemv_f16: gemv("gemv_f16", spirv!("gemv_f16"))?,
@@ -168,10 +215,38 @@ impl Kernels {
             mm: match matrix {
                 true => MATRIX_TYPES
                     .iter()
-                    .map(|&(ty, name, spirv)| Ok((ty, gemv(name, [spirv; 2])?)))
+                    .map(|&(ty, name, [regular, wide, packed])| {
+                        Ok((
+                            ty,
+                            [
+                                gemv(name, [regular; 2])?,
+                                gemv(&format!("{name}_wide"), [wide; 2])?,
+                                gemv(&format!("{name}_packed"), [packed; 2])?,
+                            ],
+                        ))
+                    })
                     .collect::<Result<_>>()?,
                 false => Vec::new(),
             },
+            #[cfg(not(metal_driver))]
+            mm_q8_0_packed_narrow: matrix
+                .then(|| gemv("mm_q8_0_packed_narrow", [matrix_spirv!("mm_q8_0_packed_narrow").as_slice(); 2]))
+                .transpose()?,
+            #[cfg(not(metal_driver))]
+            // Keep the KHR pipeline available if the optional NV one cannot be created.
+            mm_q8_0_cm2: if matrix && device.matrix2() {
+                gemv(
+                    "mm_q8_0_cm2",
+                    [include_bytes!("../shaders/mm_q8_0_cm2.spv").as_slice(); 2],
+                )
+                .ok()
+            } else {
+                None
+            },
+            #[cfg(not(metal_driver))]
+            mm_pack: matrix
+                .then(|| Kernel::new(device, "mm_pack", [matrix_spirv!("mm_pack").as_slice(); 2], 5, 1))
+                .transpose()?,
             experts_f32: experts("experts_f32", spirv!("experts_f32"))?,
             experts_f16: experts("experts_f16", spirv!("experts_f16"))?,
             experts_q8_0: experts("experts_q8_0", spirv!("experts_q8_0"))?,
@@ -189,21 +264,97 @@ impl Kernels {
             mix_experts: Kernel::new(device, "mix_experts", spirv!("mix_experts"), 5, 3)?,
             quantize_q8: Kernel::new(device, "quantize_q8", spirv!("quantize_q8"), 3, 1)?,
             norm: Kernel::new(device, "norm", spirv!("norm"), 8, 4)?,
+            head_input: Kernel::new(device, "head_input", spirv!("head_input"), 5, 2)?,
             swiglu: Kernel::new(device, "swiglu", spirv!("swiglu"), 5, 4)?,
             argmax: Kernel::new(device, "argmax", spirv!("argmax"), 3, 2)?,
-            rope: Kernel::new(device, "rope", spirv!("rope"), 5, 13)?,
+            rope: Kernel::new(device, "rope", spirv!("rope"), 5, 15)?,
             relative: Kernel::new(device, "relative", spirv!("relative"), 5, 16)?,
             residual_conv: Kernel::new(device, "residual_conv", spirv!("residual_conv"), 5, 11)?,
             depth: Kernel::new(device, "depth", spirv!("depth"), 5, 4)?,
             join_norm: Kernel::new(device, "join_norm", spirv!("join_norm"), 6, 2)?,
             control: Kernel::new(device, "control", spirv!("control"), 5, 1)?,
             short_conv: Kernel::new(device, "short_conv", spirv!("short_conv"), 7, 3)?,
-            delta_conv: Kernel::new(device, "delta_conv", spirv!("delta_conv"), 6, 7)?,
-            delta_rule: Kernel::new(device, "delta_rule", spirv!("delta_rule"), 4, 7)?,
+            delta_conv: Kernel::new(device, "delta_conv", spirv!("delta_conv"), 6, 8)?,
+            delta_conv_4: matrix
+                .then(|| Kernel::new(device, "delta_conv_4", spirv!("delta_conv_4"), 6, 8))
+                .transpose()?,
+            delta_prepare_norms: Kernel::new(
+                device,
+                "delta_prepare_norms",
+                spirv!("delta_prepare_norms"),
+                2,
+                4,
+            )?,
+            delta_rule: Kernel::new(device, "delta_rule", spirv!("delta_rule"), 4, 9)?,
+            delta_rule_masked: Kernel::new(
+                device,
+                "delta_rule_masked",
+                spirv!("delta_rule_masked"),
+                4,
+                9,
+            )?,
+            delta_rule_paired: matrix
+                .then(|| {
+                    Kernel::new(
+                        device,
+                        "delta_rule_paired",
+                        spirv!("delta_rule_paired"),
+                        4,
+                        9,
+                    )
+                })
+                .transpose()?,
             gated_norm: Kernel::new(device, "gated_norm", spirv!("gated_norm"), 7, 5)?,
             attend_64: attend("attend_64", spirv!("attend_64"))?,
             attend_128: attend("attend_128", spirv!("attend_128"))?,
             attend_256: attend("attend_256", spirv!("attend_256"))?,
+            attend_relative: [
+                attend_relative("attend_relative_64", spirv!("attend_relative_64"))?,
+                attend_relative("attend_relative_128", spirv!("attend_relative_128"))?,
+                attend_relative("attend_relative_256", spirv!("attend_relative_256"))?,
+            ],
+            attend_256_grouped: matrix
+                .then(|| attend("attend_256_grouped", spirv!("attend_256_grouped")))
+                .transpose()?,
+            attend_packed: (!cfg!(metal_driver))
+                .then(|| -> Result<_> {
+                    Ok([
+                        attend("attend_64_packed", spirv!("attend_64_packed"))?,
+                        attend("attend_128_packed", spirv!("attend_128_packed"))?,
+                        attend("attend_256_packed", spirv!("attend_256_packed"))?,
+                    ])
+                })
+                .transpose()?,
+            attend_256_packed_grouped: matrix
+                .then(|| {
+                    attend(
+                        "attend_256_packed_grouped",
+                        spirv!("attend_256_packed_grouped"),
+                    )
+                })
+                .transpose()?,
+            attend_256_split: matrix
+                .then(|| -> Result<_> {
+                    Ok([
+                        Kernel::new(device, "attend_256_split", spirv!("attend_256_split"), 4, 9)?,
+                        attend("attend_256_split_merge", spirv!("attend_256_split_merge"))?,
+                    ])
+                })
+                .transpose()?,
+            attend_256_paired_tokens: matrix
+                .then(|| -> Result<_> {
+                    Ok([
+                        attend(
+                            "attend_256_paired_tokens",
+                            spirv!("attend_256_paired_tokens"),
+                        )?,
+                        attend(
+                            "attend_256_paired_tokens_grouped",
+                            spirv!("attend_256_paired_tokens_grouped"),
+                        )?,
+                    ])
+                })
+                .transpose()?,
             read_sum: Kernel::new(device, "read_sum", spirv!("read_sum"), 2, 1)?,
             single: DeviceBuffer::from_slice(device, &[1, 0, 0, 1])?,
         })

@@ -23,6 +23,16 @@ pub trait Target {
         all_rows: bool,
     ) -> (Self::Scores, Vec<f32>);
 
+    /// Advances `state` and returns the normalized hidden state of each token.
+    fn advance(&self, state: &mut Self::State, tokens: &[u32]) -> Vec<f32> {
+        self.score(state, tokens, false).1
+    }
+
+    /// Runs tokens when only the updated sequence state is needed.
+    fn advance_state(&self, state: &mut Self::State, tokens: &[u32]) {
+        drop(self.advance(state, tokens));
+    }
+
     /// Runs `tokens` like [`Target::score`] but returns the logits of each
     /// row, [`Target::n_vocab`] values apiece.
     fn logits(
@@ -43,6 +53,20 @@ pub trait Target {
         _top: usize,
     ) -> (Vec<f32>, Vec<f32>) {
         self.logits(state, tokens, all_rows)
+    }
+
+    /// Scores the last prompt token when hidden states are not needed.
+    /// With `top`, the same highest logits as [`Target::top_logits`] suffice.
+    fn prompt_logits(
+        &self,
+        state: &mut Self::State,
+        tokens: &[u32],
+        top: Option<usize>,
+    ) -> Vec<f32> {
+        match top {
+            Some(top) => self.top_logits(state, tokens, false, top).0,
+            None => self.logits(state, tokens, false).0,
+        }
     }
 
     /// Runs a tree of tokens in one pass after [`Target::checkpoint`]:

@@ -46,6 +46,7 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("quantize_q8", "", &["quantize_q8"]),
     ("read_sum", "", &["read_sum"]),
     ("norm", "", &["norm", "put_q8"]),
+    ("head_input", "", &["head_input"]),
     ("swiglu", "", &["swiglu", "put_q8"]),
     ("argmax", "", &["argmax"]),
     ("rope", "", &["rope"]),
@@ -55,19 +56,181 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("join_norm", "", &["join_norm", "put_q8"]),
     ("control", "", &["control"]),
     ("short_conv", "", &["short_conv", "put_q8"]),
-    ("delta_conv", "", &["delta_conv"]),
-    ("delta_rule", "", &["delta_rule"]),
-    ("gated_norm", "", &["gated_norm", "put_q8"]),
-    ("attend_64", "const PAIRS: u32 = 1u;", &["attend", "put_q8"]),
     (
-        "attend_128",
+        "delta_conv",
+        "const COMMITTED_TAIL_ONLY: bool = false;",
+        &["delta_conv_common", "delta_conv"],
+    ),
+    (
+        "delta_conv_4",
+        "const COMMITTED_TAIL_ONLY: bool = true;",
+        &["delta_conv_common", "delta_conv_4"],
+    ),
+    (
+        "delta_prepare_norms",
+        "",
+        &["delta_qk_scale", "delta_prepare_norms"],
+    ),
+    (
+        "delta_rule",
+        "const MASK_SLOTS: bool = false;",
+        &["delta_qk_scale", "delta_rule_common", "delta_rule"],
+    ),
+    (
+        "delta_rule_masked",
+        "const MASK_SLOTS: bool = true;",
+        &["delta_qk_scale", "delta_rule_common", "delta_rule"],
+    ),
+    (
+        "delta_rule_paired",
+        "",
+        &["delta_qk_scale", "delta_rule_common", "delta_rule_paired"],
+    ),
+    ("gated_norm", "", &["gated_norm", "put_q8"]),
+    (
+        "attend_relative_64",
+        "const PAIRS: u32 = 1u;",
+        &["attend", "put_q8"],
+    ),
+    (
+        "attend_relative_128",
         "const PAIRS: u32 = 2u;",
         &["attend", "put_q8"],
     ),
     (
-        "attend_256",
+        "attend_relative_256",
         "const PAIRS: u32 = 4u;",
         &["attend", "put_q8"],
+    ),
+    (
+        "attend_64",
+        "const PAIRS: u32 = 1u; const HEADS: u32 = 1u;",
+        &[
+            "attend_planar",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_128",
+        "const PAIRS: u32 = 2u; const HEADS: u32 = 1u;",
+        &[
+            "attend_planar",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        &[
+            "attend_planar",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_grouped",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 2u;",
+        &[
+            "attend_planar",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_64_packed",
+        "const PAIRS: u32 = 1u; const HEADS: u32 = 1u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_128_packed",
+        "const PAIRS: u32 = 2u; const HEADS: u32 = 1u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_packed",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_packed_grouped",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 2u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_grouped",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_split",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_split_buffer",
+            "attend_split",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_split_merge",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        &[
+            "attend_shared",
+            "attend_split_buffer",
+            "attend_split_merge",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_paired_tokens",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_paired_tokens",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_paired_tokens_grouped",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 2u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_paired_tokens",
+            "put_q8",
+        ],
     ),
 ];
 
@@ -77,10 +240,10 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
 /// Metal, whose simdgroup matrices are 8x8. `MATRIX_TYPES` in
 /// src/kernels.rs says which weight type each is for.
 const MATRIX_KERNELS: &[(&str, &str, &[&str])] = &[
-    ("mm_q8_0", "", &["mm", "mm_q8_0"]),
-    ("mm_q4_k", "", &["mm", "k4", "mm_q4_k"]),
-    ("mm_q5_k", "", &["mm", "k4", "mm_q5_k"]),
-    ("mm_q6_k", "", &["mm", "mm_q6_k"]),
+    ("mm_q8_0", "", &["mm", "mm_scale", "mm_q8_0"]),
+    ("mm_q4_k", "", &["mm", "mm_scale", "k4", "mm_q4_k"]),
+    ("mm_q5_k", "", &["mm", "mm_scale", "k4", "mm_q5_k"]),
+    ("mm_q6_k", "", &["mm", "mm_scale", "mm_q6_k"]),
 ];
 
 /// The GEMV kernels written differently for Metal: there an invocation
@@ -123,6 +286,22 @@ fn source(constants: &str, parts: &[&str], dirs: &[&str]) -> String {
         .join("\n")
 }
 
+fn vulkan_weight_source(constants: &str, parts: &[&str]) -> String {
+    let rows = if parts.contains(&"gemv_q8_0") || parts.contains(&"mm_q8_0") {
+        Q8_WEIGHT_ROWS
+    } else {
+        1
+    };
+    weight_source(constants, parts, &["shaders"], rows)
+}
+
+fn weight_source(constants: &str, parts: &[&str], dirs: &[&str], rows: usize) -> String {
+    let mut parts = parts.to_vec();
+    parts.push("weight_rows");
+    let source = source(constants, &parts, dirs);
+    format!("{source}\nconst WEIGHT_ROWS: u32 = {rows}u;\n")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rustc-check-cfg=cfg(metal_driver)");
@@ -133,17 +312,39 @@ fn main() {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
     for &(name, constants, parts) in MATRIX_KERNELS {
-        // after the parts, whose `enable` directives come first
-        let source = format!(
-            "{}\nconst TILE: u32 = {MATRIX_TILE}u;\n",
-            source(constants, parts, &["shaders"])
-        );
-        let (module, info) = parse_with(name, &source, MATRIX_CAPABILITIES);
-        fs::write(out.join(format!("{name}.spv")), spirv(name, &module, &info))
+        let source = vulkan_weight_source(constants, parts);
+        let narrow = (name == "mm_q8_0")
+            .then(|| (format!("{name}_packed_narrow"), MATRIX_NARROW_TILE, true));
+        for (kernel, (rows, tokens), packed) in [
+            (name.to_owned(), MATRIX_TILE, false),
+            (format!("{name}_wide"), MATRIX_WIDE_TILE, false),
+            (format!("{name}_packed"), MATRIX_WIDE_TILE, true),
+        ]
+        .into_iter()
+        .chain(narrow)
+        {
+            // after the parts, whose `enable` directives come first
+            let source = format!(
+                "{source}\nconst TILE_ROWS: u32 = {rows}u;\nconst TILE_TOKENS: u32 = {tokens}u;\nconst PACKED: bool = {packed};\n"
+            );
+            let (module, info) = parse_with(&kernel, &source, MATRIX_CAPABILITIES);
+            fs::write(
+                out.join(format!("{kernel}.spv")),
+                spirv(&kernel, &module, &info),
+            )
             .expect("write SPIR-V");
+        }
     }
+    let pack = source("", &["mm_pack", "mm_scale"], &["shaders"]);
+    let (module, info) = parse_with("mm_pack", &pack, MATRIX_CAPABILITIES);
+    fs::write(out.join("mm_pack.spv"), spirv("mm_pack", &module, &info)).expect("write SPIR-V");
     for &(name, constants, parts) in KERNELS {
-        let vulkan = source(constants, parts, &["shaders"]);
+        let uses_weights = matches!(parts[0], "gemv" | "experts");
+        let vulkan = if uses_weights {
+            vulkan_weight_source(constants, parts)
+        } else {
+            source(constants, parts, &["shaders"])
+        };
         let (module, info) = parse(name, &vulkan);
         fs::write(out.join(format!("{name}.spv")), spirv(name, &module, &info))
             .expect("write SPIR-V");
@@ -163,7 +364,11 @@ fn main() {
                 true => &["shaders"],
                 false => &["shaders/metal", "shaders"],
             };
-            let source = source(constants, &parts, dirs);
+            let source = if uses_weights {
+                weight_source(constants, &parts, dirs, 1)
+            } else {
+                source(constants, &parts, dirs)
+            };
             let (module, info) = parse(name, &source);
             fs::write(out.join(format!("{name}.metal")), msl(name, &module, &info))
                 .expect("write Metal source");
@@ -384,7 +589,7 @@ const THREADGROUP_BYTES: &str = "// threadgroup bytes: ";
 
 fn spirv(name: &str, module: &naga::Module, info: &naga::valid::ModuleInfo) -> Vec<u8> {
     // Vulkan 1.3 consumes SPIR-V 1.6, which has packed int8 dot products in core.
-    let options = spv::Options {
+    let mut options = spv::Options {
         lang_version: (1, 6),
         flags: spv::WriterFlags::empty(),
         emit_int_div_checks: false,
@@ -393,6 +598,11 @@ fn spirv(name: &str, module: &naga::Module, info: &naga::valid::ModuleInfo) -> V
         use_storage_input_output_16: false,
         ..spv::Options::default()
     };
+    if name == "mm_q8_0_packed" {
+        // The packed Q8 matrix pass initializes its span and scales, stages
+        // each input block, and stores each output strip before reading them.
+        options.zero_initialize_workgroup_memory = spv::ZeroInitializeWorkgroupMemoryMode::None;
+    }
     let words =
         spv::write_vec(module, info, &options, None).unwrap_or_else(|e| panic!("{name}: {e}"));
     words.iter().flat_map(|w| w.to_le_bytes()).collect()

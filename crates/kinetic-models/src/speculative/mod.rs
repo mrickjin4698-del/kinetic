@@ -67,6 +67,16 @@ pub use target::Target;
 
 /// A source of draft tokens for target model `M`.
 pub trait Drafter<M: Target> {
+    /// False lets leading prompt chunks call observe with an empty hidden slice.
+    fn observes_prompt_hidden(&self) -> bool {
+        true
+    }
+
+    /// Whether the final chunk scored during prefill needs its hidden states.
+    fn observes_last_prompt_hidden(&self) -> bool {
+        true
+    }
+
     /// Called with every token the model keeps, in order, and the hidden
     /// states the model returns for each, an equal number per token: the
     /// normalized final state first, then any [`crate::Model::set_taps`]
@@ -89,6 +99,14 @@ pub trait Drafter<M: Target> {
 }
 
 impl<M: Target, D: Drafter<M> + ?Sized> Drafter<M> for Box<D> {
+    fn observes_prompt_hidden(&self) -> bool {
+        (**self).observes_prompt_hidden()
+    }
+
+    fn observes_last_prompt_hidden(&self) -> bool {
+        (**self).observes_last_prompt_hidden()
+    }
+
     fn observe(&mut self, model: &M, tokens: &[u32], hidden: &[f32]) {
         (**self).observe(model, tokens, hidden);
     }
@@ -187,7 +205,12 @@ impl<D> Decoder<D> {
         D: Drafter<M>,
     {
         model.set_prompt(state, true);
-        let (_, hidden) = model.score(state, tokens, false);
+        let hidden = if self.drafter.observes_prompt_hidden() {
+            model.advance(state, tokens)
+        } else {
+            model.advance_state(state, tokens);
+            Vec::new()
+        };
         model.set_prompt(state, false);
         self.drafter.observe(model, tokens, &hidden);
         self.reach.close();
@@ -208,7 +231,11 @@ impl<D> Decoder<D> {
     {
         let tokens = &context[start..];
         model.set_prompt(state, true);
-        let (scores, hidden) = policy.score(model, state, tokens, false);
+        let (scores, hidden) = if self.drafter.observes_last_prompt_hidden() {
+            policy.score(model, state, tokens, false)
+        } else {
+            (policy.score_prompt(model, state, tokens), Vec::new())
+        };
         model.set_prompt(state, false);
         self.drafter.observe(model, tokens, &hidden);
         self.reach.close();

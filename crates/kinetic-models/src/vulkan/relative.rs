@@ -168,7 +168,7 @@ impl VulkanRelative {
         let (d, kv_dim) = (self.o.rows(), self.shape.heads.kv_dim());
         let ring = |c| ConvRing::new(dev, c, self.taps, rows);
         Ok(RelativeState {
-            kv: KvCache::new(dev, &self.shape.heads, positions, rows)?,
+            kv: KvCache::new_planar(dev, &self.shape.heads, positions, rows)?,
             rings: [ring(kv_dim)?, ring(kv_dim)?, ring(d)?, ring(d)?],
         })
     }

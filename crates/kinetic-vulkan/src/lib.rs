@@ -55,6 +55,7 @@ mod gemv;
 mod info;
 mod kernels;
 mod layout;
+mod matrix_scratch;
 #[cfg(not(metal_driver))]
 mod matrix_tile;
 mod norm;
@@ -65,6 +66,8 @@ mod short_conv;
 // and runs them. Everything above is written against these six modules.
 #[cfg(not(metal_driver))]
 mod commands;
+#[cfg(not(metal_driver))]
+mod cooperative_matrix2;
 #[cfg(not(metal_driver))]
 mod device;
 #[cfg(not(metal_driver))]
@@ -101,7 +104,7 @@ pub const API: &str = "Vulkan";
 #[cfg(metal_driver)]
 pub const API: &str = "Metal";
 
-pub use attention::{AttentionGate, AttentionShape, KvCache, QkvConsts};
+pub use attention::{AttentionGate, AttentionShape, KvCache, QkvConsts, QkvPart, SplitKvScratch};
 pub use batch::{Batch, BATCH_HEADER};
 pub use commands::{Commands, Graph, Timestamp, Timings};
 pub use delta_net::{DeltaShape, DeltaState, DeltaWeights};
@@ -114,6 +117,7 @@ pub use gemv::{has_kernel, DeviceMatrix, GemvInput, Out, Rows};
 pub use info::{DeviceInfo, DeviceKind, Features};
 pub use instance::Instance;
 pub use kernels::Kernels;
+pub use matrix_scratch::MatrixScratch;
 pub use memory::{DeviceBuffer, DeviceCopy, HostBuffer};
 pub use norm::Residual;
 pub use physical::PhysicalDevice;

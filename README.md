@@ -27,6 +27,29 @@ speed-up ever changes the answer.
 
 </div>
 
+## Performance fork
+
+This fork focuses on faster local inference with Kinetic, especially for
+4K and 8K prompts on consumer GPUs. It measures prompt processing, time
+to first token, and generation throughput, and checks output token IDs
+against the previous fork build.
+
+- **CUDA** skips unused output work during prompt prefill and shares
+  Flash Attention K/V tiles between query heads on supported GPUs.
+- **Vulkan** accelerates long Q8 prompt projections and long-context
+  attention during generation.
+
+[See the fork CUDA benchmark](#fork-cuda-benchmark).
+
+To build the fork with CUDA, use a checkout of this repository with the
+CUDA Toolkit available. [Build requirements](docs/src/building.md)
+
+```sh
+git clone https://github.com/mrickjin4698-del/kinetic.git
+cd kinetic
+cargo build --release --locked -p kinetic-cli --no-default-features --features cuda
+```
+
 <a name="status"></a>
 
 ## Status: beta, on the road to 0.2
@@ -150,8 +173,8 @@ A GGUF file you already have works too if its model family is
 
 ## Measured against llama.cpp
 
-Same GGUF files, same settings, one laptop (Ryzen 5 6600H, RTX 3060 Laptop
-6 GB), llama.cpp b12001:
+Upstream Kinetic results on the same GGUF files and settings, on a laptop
+with a Ryzen 5 6600H and RTX 3060 Laptop GPU (6 GB), against llama.cpp b12001.
 
 | | llama.cpp | Kinetic |
 |---|---:|---:|
@@ -677,6 +700,30 @@ More on memory, threads and drivers: [Devices and offload](https://veloresearch.
 <p align="right"><sub><a href="#top">Back to top</a></sub></p>
 
 ## Benchmarks
+
+### Fork CUDA benchmark
+
+Medians from 12 runs per build and prompt length on a GeForce RTX 5070 Ti
+using the same `Qwen3.5-4B-Q8_0` GGUF and prompt token IDs. The runs used a
+12,288-token context, F16 K/V, and 128 greedy output tokens per request.
+Prompt caching and speculative decoding were disabled. First-token
+latency is measured at the streaming client after model warm-up.
+
+| Prompt tokens | Build | Prefill (ms) | First token (ms) | Generation (tok/s) |
+|---:|---|---:|---:|---:|
+| 4,104 | Fork baseline `7472bcb` | 389.8 | 405.9 | 145.0 |
+| 4,104 | Fork `2ef430d` | 381.2 | 396.0 | 144.6 |
+| 4,104 | llama.cpp CUDA `b12803` | 414.9 | 464.8 | 129.9 |
+| 8,165 | Fork baseline `7472bcb` | 814.2 | 830.7 | 141.5 |
+| 8,165 | Fork `2ef430d` | 794.0 | 810.6 | 141.4 |
+| 8,165 | llama.cpp CUDA `b12803` | 792.8 | 822.9 | 127.3 |
+
+In an independent repeat, median 8K prefill went from 807.6 ms to 781.2 ms.
+Across the 4K and 8K smoke, confirmation, and repeat runs, all 5,632
+generated token IDs matched between the two fork builds.
+[Benchmark commit](https://github.com/mrickjin4698-del/kinetic/commit/2ef430dcd53c43dabd4adda1dab1bfbd37d5ef14)
+
+### Upstream benchmarks
 
 Tokens per second, higher is better, against llama.cpp b12001 on the same
 files and settings, on a Ryzen 5 6600H with an RTX 3060 Laptop GPU (6 GB).

@@ -6,7 +6,7 @@ use crate::commands::Commands;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::gemv::GemvInput;
-use crate::kernels::Kernels;
+use crate::kernels::{Kernels, MAX_GROUPS};
 use crate::memory::DeviceBuffer;
 
 /// How an attention layer gates its output.
@@ -89,12 +89,38 @@ impl AttentionShape {
     }
 }
 
+const KV_SPLITS: usize = 4;
+
+/// Device storage for the four partials of each head in packed 256-wide attention.
+pub struct SplitKvScratch(DeviceBuffer<f32>);
+
+impl SplitKvScratch {
+    fn words(rows: usize, heads: usize) -> Option<usize> {
+        rows.checked_mul(heads)?
+            .checked_mul(KV_SPLITS * (256 + 2))
+            .filter(|&n| n != 0 && u32::try_from(n).is_ok())
+    }
+
+    /// Holds the partials for up to `rows` queries of `heads` heads each.
+    pub fn new(device: &Rc<Device>, rows: usize, heads: usize) -> Result<Self> {
+        let words = Self::words(rows, heads)
+            .ok_or_else(|| Error::Shape("split attention scratch size".into()))?;
+        Ok(Self(DeviceBuffer::new(device, words)?))
+    }
+
+    /// Device bytes held.
+    pub fn size_bytes(&self) -> usize {
+        self.0.len() * size_of::<f32>()
+    }
+}
+
 /// Keys and values of one attention layer, as f16: every position, or for
 /// a window the last ones in a ring with room for a batch more, so a pass
 /// and a rollback never overwrite a position still seen.
 pub struct KvCache {
-    pub(crate) k: DeviceBuffer<u32>,
-    pub(crate) v: DeviceBuffer<u32>,
+    // Without a separate values buffer, data holds (key, value) word pairs.
+    data: DeviceBuffer<u32>,
+    values: Option<DeviceBuffer<u32>>,
     positions: usize,
     pub(crate) rows: usize,
     slots: usize,
@@ -108,19 +134,65 @@ impl KvCache {
         positions: usize,
         rows: usize,
     ) -> Result<KvCache> {
+        Self::with_layout(device, shape, positions, rows, !cfg!(metal_driver))
+    }
+
+    /// A cache with separate key and value buffers for relative attention.
+    pub fn new_planar(
+        device: &Rc<Device>,
+        shape: &AttentionShape,
+        positions: usize,
+        rows: usize,
+    ) -> Result<KvCache> {
+        Self::with_layout(device, shape, positions, rows, false)
+    }
+
+    fn with_layout(
+        device: &Rc<Device>,
+        shape: &AttentionShape,
+        positions: usize,
+        rows: usize,
+        allow_packed: bool,
+    ) -> Result<KvCache> {
         shape.check()?;
         let slots = shape
             .window
             .map_or(positions, |w| (w + rows).min(positions))
             .max(1);
-        let words = slots * shape.kv_dim() / 2;
+        let words = slots
+            .checked_mul(shape.kv_dim() / 2)
+            .ok_or_else(|| Error::Shape("attention cache is too large".into()))?;
+        let packed_words = words.checked_mul(2).filter(|&count| {
+            allow_packed
+                && shape.head_dim == 256
+                && count as u64 <= device.info().max_buffer_bytes / 4
+        });
+        let packed = match packed_words
+            .map(|n| DeviceBuffer::new(device, n))
+            .transpose()
+        {
+            Ok(data) => data,
+            Err(e) if e.out_of_memory() => None,
+            Err(e) => return Err(e),
+        };
+        let (data, values) = match packed {
+            Some(data) => (data, None),
+            None => (
+                DeviceBuffer::new(device, words)?,
+                Some(DeviceBuffer::new(device, words)?),
+            ),
+        };
         Ok(KvCache {
-            k: DeviceBuffer::new(device, words)?,
-            v: DeviceBuffer::new(device, words)?,
+            data,
+            values,
             positions,
             rows,
             slots,
         })
+    }
+
+    pub(crate) fn planar_buffers(&self) -> Option<(&DeviceBuffer<u32>, &DeviceBuffer<u32>)> {
+        self.values.as_ref().map(|values| (&self.data, values))
     }
 
     pub fn positions(&self) -> usize {
@@ -134,34 +206,63 @@ impl KvCache {
 
     /// The keys and values of slots `slots`, as f16 bits.
     pub fn save(&self, slots: Range<usize>) -> Result<(Vec<u16>, Vec<u16>)> {
-        let row = self.k.len() / self.slots;
-        let read = |b: &DeviceBuffer<u32>| -> Result<Vec<u16>> {
+        let row = self.data.len() / self.slots;
+        let unpack = |word: u32| [word as u16, (word >> 16) as u16];
+        let read = |buf: &DeviceBuffer<u32>| -> Result<Vec<u32>> {
             let mut words = vec![0; slots.len() * row];
-            b.copy_range_to(slots.start * row, &mut words)?;
-            Ok(words
-                .iter()
-                .flat_map(|w| [*w as u16, (w >> 16) as u16])
-                .collect())
+            buf.copy_range_to(slots.start * row, &mut words)?;
+            Ok(words)
         };
-        Ok((read(&self.k)?, read(&self.v)?))
+        let words = read(&self.data)?;
+        if let Some(values) = &self.values {
+            let k = words.into_iter().flat_map(unpack).collect();
+            let v = read(values)?.into_iter().flat_map(unpack).collect();
+            return Ok((k, v));
+        }
+        let mut k = Vec::with_capacity(words.len());
+        let mut v = Vec::with_capacity(words.len());
+        for pair in words.chunks_exact(2) {
+            k.extend(unpack(pair[0]));
+            v.extend(unpack(pair[1]));
+        }
+        Ok((k, v))
     }
 
     /// Writes keys and values as [`KvCache::save`] gives them from slot `at`.
     pub fn load(&mut self, at: usize, k: &[u16], v: &[u16]) -> Result<()> {
-        let row = self.k.len() / self.slots;
-        let words = |x: &[u16]| -> Vec<u32> {
-            x.chunks_exact(2)
-                .map(|p| u32::from(p[0]) | (u32::from(p[1]) << 16))
-                .collect()
-        };
-        self.k.copy_range_from(at * row, &words(k))?;
-        self.v.copy_range_from(at * row, &words(v))
+        let start = at * (self.data.len() / self.slots);
+        let pack = |p: &[u16]| u32::from(p[0]) | (u32::from(p[1]) << 16);
+        if let Some(values) = &mut self.values {
+            let words = |x: &[u16]| x.chunks_exact(2).map(pack).collect::<Vec<_>>();
+            self.data.copy_range_from(start, &words(k))?;
+            return values.copy_range_from(start, &words(v));
+        }
+        let (nk, nv) = (k.len() / 2, v.len() / 2);
+        let mut words = vec![0; 2 * nk.max(nv)];
+        if nk != nv {
+            // Preserve any keys or values outside the shorter write.
+            self.data.copy_range_to(start, &mut words)?;
+        }
+        for (i, values) in [k, v].into_iter().enumerate() {
+            for (pair, p) in words.chunks_exact_mut(2).zip(values.chunks_exact(2)) {
+                pair[i] = pack(p);
+            }
+        }
+        self.data.copy_range_from(start, &words)
     }
 
     /// Device bytes held.
     pub fn size_bytes(&self) -> usize {
-        8 * self.k.len()
+        4 * (self.data.len() + self.values.as_ref().map_or(0, DeviceBuffer::len))
     }
+}
+
+/// Which projections to ready for attention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QkvPart {
+    All,
+    Queries,
+    Cache,
 }
 
 /// Weights that ready queries and keys, inside one buffer: per-head norms
@@ -194,109 +295,278 @@ impl Kernels {
         out: &GemvInput,
         commands: &mut Commands,
     ) -> Result<()> {
+        self.record_attention(
+            batch,
+            shape,
+            qkv,
+            Some((consts, rope_table, QkvPart::All)),
+            cache,
+            Some(out),
+            commands,
+        )
+    }
+
+    /// Readies the queries and writes the batch's keys and values to the cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_attention(
+        &self,
+        batch: &Batch,
+        shape: &AttentionShape,
+        qkv: &DeviceBuffer<f32>,
+        consts: &QkvConsts,
+        rope_table: usize,
+        cache: &KvCache,
+        commands: &mut Commands,
+    ) -> Result<()> {
+        self.prepare_attention_part(
+            batch,
+            shape,
+            qkv,
+            consts,
+            rope_table,
+            cache,
+            QkvPart::All,
+            commands,
+        )
+    }
+
+    /// Readies the queries, writes the cache, or does both for this batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_attention_part(
+        &self,
+        batch: &Batch,
+        shape: &AttentionShape,
+        qkv: &DeviceBuffer<f32>,
+        consts: &QkvConsts,
+        rope_table: usize,
+        cache: &KvCache,
+        part: QkvPart,
+        commands: &mut Commands,
+    ) -> Result<()> {
+        self.record_attention(
+            batch,
+            shape,
+            qkv,
+            Some((consts, rope_table, part)),
+            cache,
+            None,
+            commands,
+        )
+    }
+
+    /// Writes the outputs of attention using queries and cache entries from
+    /// prepare_attention for the same batch.
+    pub fn attend_prepared(
+        &self,
+        batch: &Batch,
+        shape: &AttentionShape,
+        qkv: &DeviceBuffer<f32>,
+        cache: &KvCache,
+        out: &GemvInput,
+        commands: &mut Commands,
+    ) -> Result<()> {
+        self.record_attention(batch, shape, qkv, None, cache, Some(out), commands)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_attention(
+        &self,
+        batch: &Batch,
+        shape: &AttentionShape,
+        qkv: &DeviceBuffer<f32>,
+        prepare: Option<(&QkvConsts, usize, QkvPart)>,
+        cache: &KvCache,
+        out: Option<&GemvInput>,
+        commands: &mut Commands,
+    ) -> Result<()> {
         shape.check()?;
         let rows = batch.rows();
         let hd = shape.head_dim;
-        let within =
-            |at: Option<usize>, len: usize| at.is_none_or(|a| a + len <= consts.data.len());
         let fits = qkv.len() >= rows * shape.qkv_len()
             && cache.positions >= batch.positions()
             && cache.rows >= rows
-            && 2 * cache.k.len() == cache.slots * shape.kv_dim()
-            && out.width() == shape.n_head * hd
-            && out.rows() >= rows
-            && rope_table + rows * shape.rope_dims <= batch.table_words()
-            && within(consts.q_norm, hd)
-            && within(consts.k_norm, hd)
-            && within(consts.bias, shape.qkv_len());
+            && cache.size_bytes() == 4 * cache.slots * shape.kv_dim()
+            && out.is_none_or(|out| out.width() == shape.n_head * hd && out.rows() >= rows)
+            && prepare.is_none_or(|(consts, rope_table, _)| {
+                let within =
+                    |at: Option<usize>, len: usize| at.is_none_or(|a| a + len <= consts.data.len());
+                rope_table + rows * shape.rope_dims <= batch.table_words()
+                    && within(consts.q_norm, hd)
+                    && within(consts.k_norm, hd)
+                    && within(consts.bias, shape.qkv_len())
+            });
         if !fits {
             return Err(Error::Shape(format!(
                 "attention of {rows} rows of shape {shape:?}"
             )));
         }
-        let flag = |on: bool, bit: u32| if on { bit } else { 0 };
-        let flags = flag(shape.rope_adjacent, 1)
-            | flag(shape.norm_after_rope, 2)
-            | flag(consts.bias.is_some(), 4)
-            | flag(consts.q_norm.is_some(), 8)
-            | flag(consts.k_norm.is_some(), 16);
-        let word = |at: Option<usize>| at.unwrap_or(0) as u32;
-        let gate = match shape.gate {
-            AttentionGate::None => 0,
-            AttentionGate::PerValue => 1,
-            AttentionGate::PerHead => 2,
-        };
-        let attend = match hd {
-            64 => &self.attend_64,
-            128 => &self.attend_128,
-            _ => &self.attend_256,
-        };
+        let packed = cache.values.is_none();
+        let values = cache.values.as_ref().unwrap_or(&self.single).allocation();
         let batch_words = batch.device().allocation();
-        let [ox, oq, od] = out.outputs();
-        // SAFETY: rope.wgsl takes the batch, qkv, consts and both caches at
-        // bindings 0..4 and then its shape; attend.wgsl the batch, qkv, both
-        // caches, the three output buffers and a relative bias it does not
-        // read without relative terms at 0..7 and its shape. Every
-        // index they form stays inside the sizes checked above: token rows
-        // below the batch's rows, positions below its positions, constants
-        // and table words where the offsets say. Workgroups past the pass's
-        // tokens return early.
-        unsafe {
-            commands.dispatch(
-                &self.rope,
-                &[
+        if let Some((consts, rope_table, part)) = prepare {
+            let (first, heads) = match part {
+                QkvPart::All => (0, shape.n_head + 2 * shape.n_head_kv),
+                QkvPart::Queries => (0, shape.n_head),
+                QkvPart::Cache => (shape.n_head, 2 * shape.n_head_kv),
+            };
+            let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+            let flags = flag(shape.rope_adjacent, 1)
+                | flag(shape.norm_after_rope, 2)
+                | flag(consts.bias.is_some(), 4)
+                | flag(consts.q_norm.is_some(), 8)
+                | flag(consts.k_norm.is_some(), 16);
+            let word = |at: Option<usize>| at.unwrap_or(0) as u32;
+            // SAFETY: matches rope.wgsl. The token rows, constants, tables,
+            // and cache slots all fit the checked buffers. The shader skips
+            // the separate values binding for a packed cache.
+            unsafe {
+                commands.dispatch(
+                    &self.rope,
+                    &[
+                        batch_words,
+                        qkv.allocation(),
+                        consts.data.allocation(),
+                        cache.data.allocation(),
+                        values,
+                    ],
+                    &[
+                        shape.n_head as u32,
+                        shape.n_head_kv as u32,
+                        hd as u32,
+                        shape.q_head_len() as u32,
+                        shape.qkv_len() as u32,
+                        shape.rope_dims as u32,
+                        (BATCH_HEADER + rope_table) as u32,
+                        flags,
+                        shape.eps.to_bits(),
+                        word(consts.bias),
+                        word(consts.q_norm),
+                        word(consts.k_norm),
+                        cache.slots as u32,
+                        packed as u32,
+                        first as u32,
+                    ],
+                    [heads as u32, rows as u32, 1],
+                )
+            };
+        }
+        if let Some(out) = out {
+            let gate = match shape.gate {
+                AttentionGate::None => 0,
+                AttentionGate::PerValue => 1,
+                AttentionGate::PerHead => 2,
+            };
+            let (planar, index) = match hd {
+                64 => (&self.attend_64, 0),
+                128 => (&self.attend_128, 1),
+                _ => (&self.attend_256, 2),
+            };
+            let single = if packed {
+                &self
+                    .attend_packed
+                    .as_ref()
+                    .expect("packed Vulkan attention")[index]
+            } else {
+                planar
+            };
+            let grouped = if packed {
+                self.attend_256_packed_grouped.as_ref()
+            } else {
+                self.attend_256_grouped.as_ref()
+            };
+            // Pair consecutive query heads within each KV head.
+            let wide_prompt = hd == 256 && commands.prompt();
+            let pair_heads = wide_prompt && (shape.n_head / shape.n_head_kv).is_multiple_of(2);
+            let pair_tokens = packed
+                && wide_prompt
+                && rows > 64
+                && shape.window.is_none()
+                && cache.slots >= batch.positions();
+            let (attend, heads, tokens) = match self
+                .attend_256_paired_tokens
+                .as_ref()
+                .filter(|_| pair_tokens)
+            {
+                Some(kernels) => {
+                    let heads = if pair_heads { 2 } else { 1 };
+                    (&kernels[heads - 1], heads, 2)
+                }
+                None => grouped
+                    .filter(|_| pair_heads)
+                    .map_or((single, 1, 1), |k| (k, 2, 1)),
+            };
+            let [ox, oq, od] = out.outputs();
+            let constants = [
+                shape.n_head as u32,
+                shape.n_head_kv as u32,
+                shape.qkv_len() as u32,
+                shape.q_head_len() as u32,
+                shape.scale.to_bits(),
+                gate,
+                shape.gate_at() as u32,
+                shape.window.map_or(u32::MAX, |w| w as u32),
+                cache.slots as u32,
+            ];
+            let split = commands
+                .split_kv()
+                .filter(|scratch| {
+                    packed
+                        && hd == 256
+                        && shape.window.is_none()
+                        && shape.n_head <= MAX_GROUPS as usize / KV_SPLITS
+                        && !commands.prompt()
+                        && SplitKvScratch::words(rows, shape.n_head)
+                            .is_some_and(|words| scratch.0.len() >= words)
+                })
+                .cloned();
+            if let Some((scratch, [scan, merge])) = split.zip(self.attend_256_split.as_ref()) {
+                let common = [
                     batch_words,
                     qkv.allocation(),
-                    consts.data.allocation(),
-                    cache.k.allocation(),
-                    cache.v.allocation(),
-                ],
-                &[
-                    shape.n_head as u32,
-                    shape.n_head_kv as u32,
-                    hd as u32,
-                    shape.q_head_len() as u32,
-                    shape.qkv_len() as u32,
-                    shape.rope_dims as u32,
-                    (BATCH_HEADER + rope_table) as u32,
-                    flags,
-                    shape.eps.to_bits(),
-                    word(consts.bias),
-                    word(consts.q_norm),
-                    word(consts.k_norm),
-                    cache.slots as u32,
-                ],
-                [(shape.n_head + 2 * shape.n_head_kv) as u32, rows as u32, 1],
-            );
-            commands.dispatch(
-                attend,
-                &[
-                    batch_words,
-                    qkv.allocation(),
-                    cache.k.allocation(),
-                    cache.v.allocation(),
-                    ox,
-                    oq,
-                    od,
-                    qkv.allocation(),
-                ],
-                &[
-                    shape.n_head as u32,
-                    shape.n_head_kv as u32,
-                    shape.qkv_len() as u32,
-                    shape.q_head_len() as u32,
-                    shape.scale.to_bits(),
-                    gate,
-                    shape.gate_at() as u32,
-                    shape.window.map_or(u32::MAX, |w| w as u32),
-                    cache.slots as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                [shape.n_head as u32, rows as u32, 1],
-            );
+                    cache.data.allocation(),
+                    scratch.0.allocation(),
+                ];
+                let grid = [shape.n_head as u32, rows as u32, 1];
+                // SAFETY: shapes, outputs and scratch cover the recorded batch.
+                // The scan writes disjoint partials and the merge reads them in order.
+                unsafe {
+                    commands.dispatch(
+                        scan,
+                        &common,
+                        &constants,
+                        [grid[0] * KV_SPLITS as u32, grid[1], 1],
+                    );
+                    commands.dispatch(
+                        merge,
+                        &[common[0], common[1], common[2], common[3], ox, oq, od],
+                        &constants,
+                        grid,
+                    );
+                }
+                return Ok(());
+            }
+            // SAFETY: matches attend_grouped.wgsl. The batch reads from the checked
+            // cache and writes each head into its checked output row.
+            unsafe {
+                commands.dispatch(
+                    attend,
+                    &[
+                        batch_words,
+                        qkv.allocation(),
+                        cache.data.allocation(),
+                        values,
+                        ox,
+                        oq,
+                        od,
+                    ],
+                    &constants,
+                    [
+                        (shape.n_head / heads) as u32,
+                        rows.div_ceil(tokens) as u32,
+                        1,
+                    ],
+                )
+            };
         }
         Ok(())
     }

@@ -7,8 +7,11 @@
 
 #![cfg(feature = "vulkan")]
 
+use std::cell::Cell;
+
 use kinetic_gguf::GgufFile;
-use kinetic_models::vulkan::{VulkanModel, VulkanState};
+use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
+use kinetic_models::warm::Runner;
 
 /// Longer than a prompt pass of 512 tokens, to cut across one.
 const LEN: usize = 600;
@@ -54,8 +57,70 @@ fn prompts_give_the_same_bits_however_cut() {
     let mut state = gpu.new_state().unwrap();
 
     let whole = run_cut(&gpu, &mut state, &ids, ids.len());
-    for cut in [1, 3, 17, 64, 65, 100, 511, 512, 513] {
+    for cut in [1, 3, 17, 64, 65, 100, 256, 511, 512, 513] {
         assert_eq!(run_cut(&gpu, &mut state, &ids, cut), whole, "cut {cut}");
+    }
+
+    // The hidden-only prefix still feeds the drafter and the next scored pass.
+    let cut = 513;
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    let scored = gpu.run(&mut state, &ids[..cut], false).unwrap().hidden;
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    let advanced = gpu.advance(&mut state, &ids[..cut]).unwrap();
+    assert_eq!(bits(&advanced), bits(&scored));
+    assert_eq!(state.len(), cut);
+    assert_eq!(
+        bits(&gpu.run(&mut state, &ids[cut..], false).unwrap().logits),
+        whole
+    );
+
+    let runner = VulkanRunner {
+        gpu: &gpu,
+        model: &model,
+        spare: Cell::new(None),
+    };
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    gpu.advance_state(&mut state, &ids[..cut]).unwrap();
+    assert_eq!(state.len(), cut);
+    assert_eq!(bits(&runner.forward(&mut state, &ids[cut..])), whole);
+
+    gpu.reset(&mut state).unwrap();
+    assert_eq!(bits(&runner.forward(&mut state, &ids)), whole);
+    assert_eq!(state.len(), ids.len());
+
+    // Keep a long committed prompt before testing the checkpointed decoder,
+    // so the first draft consumes the convolution tail saved by prefill.
+    // Changing the draft row count also exercises cached readbacks.
+    let prefix = &ids[..128];
+    let draft = &ids[128..144];
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    gpu.advance(&mut state, prefix).unwrap();
+    gpu.set_prompt(&mut state, false);
+    let mut expected = Vec::new();
+    for token in draft {
+        expected.extend(
+            gpu.run(&mut state, std::slice::from_ref(token), false)
+                .unwrap()
+                .logits,
+        );
+    }
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    gpu.advance(&mut state, prefix).unwrap();
+    gpu.set_prompt(&mut state, false);
+    for n in [9, 2, 16, 4, 9] {
+        gpu.checkpoint(&mut state).unwrap();
+        let logits = gpu.run(&mut state, &draft[..n], true).unwrap().logits;
+        assert_eq!(
+            bits(&logits),
+            bits(&expected[..n * gpu.n_vocab()]),
+            "draft rows {n}"
+        );
+        gpu.rollback(&mut state, 0).unwrap();
     }
 
     // every row, as /logits asks for them

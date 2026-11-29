@@ -131,7 +131,7 @@ fn check_relative(window: Option<usize>) {
         let device_qkv = DeviceBuffer::from_slice(dev, &qkv).unwrap();
         let device_scales = DeviceBuffer::from_slice(dev, &scales).unwrap();
         let device_bias = DeviceBuffer::from_slice(dev, &rel_bias).unwrap();
-        let cache = KvCache::new(dev, &shape.heads, 16, tokens).unwrap();
+        let cache = KvCache::new_planar(dev, &shape.heads, 16, tokens).unwrap();
         let out = GemvInput::batch(dev, nh * hd, tokens).unwrap();
         let mut batch = Batch::new(dev, tokens, 1, 16, 0).unwrap();
         batch.set(tokens, 0, 0..0, None).unwrap();

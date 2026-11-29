@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use ash::vk;
 
+use crate::cooperative_matrix2;
 use crate::error::{Check, Error, Result};
 use crate::info::DeviceInfo;
 use crate::physical::PhysicalDevice;
@@ -55,6 +56,7 @@ impl Device {
             .uniform_and_storage_buffer16_bit_access(matrix);
         let mut coop =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut cm2 = cooperative_matrix2::Features::new(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut features13)
@@ -63,6 +65,10 @@ impl Device {
         if matrix {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             info = info.push_next(&mut coop);
+        }
+        if physical.matrix2 {
+            extensions.push(cooperative_matrix2::NAME.as_ptr());
+            info = info.push_next(&mut cm2);
         }
         let info = info.enabled_extension_names(&extensions);
         let instance = &physical.instance.raw;
@@ -106,6 +112,10 @@ impl Device {
         self.physical.info()
     }
 
+    pub(crate) fn matrix2(&self) -> bool {
+        self.physical.matrix2
+    }
+
     /// Allocates a primary command buffer and begins recording it; it can
     /// be submitted any number of times once ended.
     pub(crate) fn begin(&self) -> Result<vk::CommandBuffer> {
@@ -131,7 +141,7 @@ impl Device {
 
     /// Ends `cmd`, runs it and waits for it to finish, then frees it.
     pub(crate) fn submit(&self, cmd: vk::CommandBuffer) -> Result<()> {
-        let result = self.end(cmd).and_then(|()| self.execute(cmd));
+        let result = self.end(cmd).and_then(|()| self.execute(&[cmd]));
         self.free(cmd);
         result
     }
@@ -142,16 +152,15 @@ impl Device {
         unsafe { self.raw.end_command_buffer(cmd) }.check("vkEndCommandBuffer")
     }
 
-    /// Runs the ended command buffer `cmd` and waits for it to finish.
-    pub(crate) fn execute(&self, cmd: vk::CommandBuffer) -> Result<()> {
+    /// Runs the ended command buffers and waits for them to finish.
+    pub(crate) fn execute(&self, cmds: &[vk::CommandBuffer]) -> Result<()> {
         // SAFETY: a fence with default flags has no preconditions.
         let fence = unsafe { self.raw.create_fence(&vk::FenceCreateInfo::default(), None) }
             .check("vkCreateFence")?;
-        let cmds = [cmd];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-        // SAFETY: the queue is used from this thread only; `cmd` is
-        // executable and `fence` unsignalled. Waiting before destroying the
-        // fence keeps both alive while the queue uses them.
+        let submit = [vk::SubmitInfo::default().command_buffers(cmds)];
+        // SAFETY: the queue is used from this thread only. The distinct
+        // command buffers are executable and the fence is unsignalled.
+        // Waiting keeps them alive while the queue uses them.
         let result = unsafe {
             self.raw
                 .queue_submit(self.queue, &submit, fence)
@@ -171,8 +180,8 @@ impl Device {
         result
     }
 
-    /// Records a barrier after which every earlier write in `cmd`, or in work
-    /// already finished, is visible to later commands and to the host.
+    /// Makes earlier writes in queue submission order visible to later
+    /// commands and to the host.
     ///
     /// # Safety
     ///
@@ -207,11 +216,13 @@ impl Device {
     /// Memory types allowed by `bits` with all of `required`, in order of
     /// preference: device-local first when `prefer_local`, host memory
     /// after, so allocations larger than a small device-local heap (as on
-    /// integrated GPUs) still succeed.
+    /// integrated GPUs) still succeed. Within each group, types with every
+    /// preferred property come first.
     pub(crate) fn memory_types(
         &self,
         bits: u32,
         required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
         prefer_local: bool,
     ) -> Vec<u32> {
         let memory = &self.physical.memory;
@@ -224,7 +235,10 @@ impl Device {
             .collect();
         types.sort_by_key(|&i| {
             let flags = memory.memory_types[i as usize].property_flags;
-            flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) != prefer_local
+            (
+                flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) != prefer_local,
+                !flags.contains(preferred),
+            )
         });
         types
     }

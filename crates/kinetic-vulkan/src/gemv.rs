@@ -8,8 +8,9 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::{Kernels, MAX_GROUPS};
 use crate::layout::device_layout;
+use crate::matrix_scratch::MatrixScratch;
 #[cfg(not(metal_driver))]
-use crate::matrix_tile::MATRIX_TILE;
+use crate::matrix_tile::{MATRIX_NARROW_TILE, MATRIX_TILE, MATRIX_WIDE_TILE};
 use crate::memory::{Allocation, DeviceBuffer};
 use crate::pipeline::Kernel;
 
@@ -34,6 +35,8 @@ const ROWS_PER_EXPERT_GROUP: usize = 4;
 const Q8_BLOCK: usize = 32;
 /// Invocations per workgroup of quantize_q8.wgsl, one per block of 32.
 const QUANTIZE_THREADS: usize = 64;
+/// Invocations per workgroup of head_input.wgsl.
+const HEAD_INPUT_THREADS: usize = 128;
 
 /// Elements per kernel block for each type with a GEMV kernel.
 pub(crate) fn block_len(ty: TensorType) -> Option<usize> {
@@ -245,6 +248,67 @@ pub struct Out {
 }
 
 impl Kernels {
+    /// Copies a batch's single head row to row zero of smaller buffers.
+    /// Both the residual and the three normalized input planes keep their bits.
+    pub fn copy_head_input(
+        &self,
+        batch: &Batch,
+        residual: &DeviceBuffer<f32>,
+        input: &GemvInput,
+        out_residual: &DeviceBuffer<f32>,
+        out: &GemvInput,
+        commands: &mut Commands,
+    ) -> Result<()> {
+        let width = input.width();
+        let fits = width != 0
+            && out.width() == width
+            && input.rows() >= batch.rows()
+            && residual.len() / width >= batch.rows()
+            && out.rows() != 0
+            && out_residual.len() >= width
+            && width.div_ceil(HEAD_INPUT_THREADS) <= MAX_GROUPS as usize;
+        let [x, qs, ds] = input.outputs();
+        let [ox, oqs, ods] = out.outputs();
+        let src = [residual.allocation(), x, qs, ds];
+        let dst = [out_residual.allocation(), ox, oqs, ods];
+        let distinct = dst
+            .iter()
+            .enumerate()
+            .all(|(i, &a)| !src.iter().chain(&dst[..i]).any(|&b| Rc::ptr_eq(a, b)));
+        if !fits || !distinct {
+            return Err(Error::Shape(format!(
+                "head input of {width} elements and {} rows",
+                batch.rows()
+            )));
+        }
+        commands.independent(|commands| {
+            for (i, [first, second]) in [[width, width], [width / 4, width / Q8_BLOCK * 2]]
+                .into_iter()
+                .enumerate()
+            {
+                let at = i * 2;
+                // SAFETY: the batch selects a row within its checked capacity.
+                // Each dispatch copies two planes into distinct destination
+                // buffers, with lengths in four-byte words.
+                unsafe {
+                    commands.dispatch(
+                        &self.head_input,
+                        &[
+                            batch.device().allocation(),
+                            src[at],
+                            src[at + 1],
+                            dst[at],
+                            dst[at + 1],
+                        ],
+                        &[first as u32, second as u32],
+                        [first.max(second).div_ceil(HEAD_INPUT_THREADS) as u32, 1, 1],
+                    )
+                };
+            }
+            Ok(())
+        })
+    }
+
     /// Records `y = w x` in `commands`.
     pub fn gemv(
         &self,
@@ -288,13 +352,111 @@ impl Kernels {
             Rows::Tokens => batch.rows(),
             Rows::Head => batch.head_rows(),
         };
+        Self::check_projection(w, x, y, out, capacity, batch)?;
+        self.record_rows(w, x, y, out, rows, batch, None, commands)
+    }
+
+    /// Records projections of the token rows of `x` into disjoint slices
+    /// of each output row. With scratch, long matrix passes pack `x` once
+    /// for all the projections that run on the matrix units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_projections(
+        &self,
+        projections: &[(&DeviceMatrix, usize)],
+        x: &GemvInput,
+        y: &DeviceBuffer<f32>,
+        stride: usize,
+        batch: &Batch,
+        scratch: Option<&MatrixScratch>,
+        commands: &mut Commands,
+    ) -> Result<()> {
+        if projections.is_empty() {
+            return Ok(());
+        }
+        let capacity = batch.rows();
+        for (i, &(w, offset)) in projections.iter().enumerate() {
+            Self::check_projection(w, x, y, Out { stride, offset }, capacity, batch)?;
+            let end = offset + w.rows;
+            if projections[i + 1..]
+                .iter()
+                .any(|&(other, at)| at < end && offset < at.saturating_add(other.rows))
+            {
+                return Err(Error::Shape("overlapping projection outputs".into()));
+            }
+        }
+
+        #[cfg(not(metal_driver))]
+        let prepared = match (&self.mm_pack, scratch) {
+            (Some(kernel), Some(scratch))
+                if commands.prompt()
+                    && capacity > MATRIX_TILE.1
+                    && capacity <= MAX_GROUPS as usize
+                    && capacity * (x.width() / 2) <= scratch.values.len()
+                    && 2 * capacity <= scratch.scales.len()
+                    && projections
+                        .iter()
+                        .any(|(w, _)| self.matrix_kernels(w.ty).is_some()) =>
+            {
+                // SAFETY: x holds all rows in this batch and scratch holds
+                // their half-precision values plus two scale words per row.
+                // mm_pack reads the batch count and stops beyond it.
+                unsafe {
+                    commands.dispatch(
+                        kernel,
+                        &[
+                            batch.device().allocation(),
+                            x.x.allocation(),
+                            x.ds.allocation(),
+                            scratch.values.allocation(),
+                            scratch.scales.allocation(),
+                        ],
+                        &[(x.width() / 32) as u32],
+                        [capacity as u32, 1, 1],
+                    )
+                };
+                Some(scratch)
+            }
+            _ => None,
+        };
+        #[cfg(metal_driver)]
+        let prepared = {
+            let _ = scratch;
+            None
+        };
+
+        commands.independent(|commands| {
+            for &(w, offset) in projections {
+                self.record_rows(
+                    w,
+                    x,
+                    y,
+                    Out { stride, offset },
+                    Rows::Tokens,
+                    batch,
+                    prepared,
+                    commands,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn check_projection(
+        w: &DeviceMatrix,
+        x: &GemvInput,
+        y: &DeviceBuffer<f32>,
+        out: Out,
+        capacity: usize,
+        batch: &Batch,
+    ) -> Result<()> {
+        let end = out.offset.checked_add(w.rows);
         let needed = (capacity.max(1) - 1)
             .checked_mul(out.stride)
-            .and_then(|end| end.checked_add(out.offset + w.rows));
+            .and_then(|start| end.and_then(|end| start.checked_add(end)));
         if x.width() != w.cols
             || x.rows() < batch.rows()
             || needed.is_none_or(|n| n > y.len() || u32::try_from(n).is_err())
-            || (capacity > 1 && out.stride < out.offset + w.rows)
+            || (capacity > 1 && end.is_some_and(|end| out.stride < end))
         {
             return Err(Error::Shape(format!(
                 "GEMV of a {}x{} matrix on {} rows of {} into {} outputs at stride {} offset {}",
@@ -307,13 +469,70 @@ impl Kernels {
                 out.offset
             )));
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rows(
+        &self,
+        w: &DeviceMatrix,
+        x: &GemvInput,
+        y: &DeviceBuffer<f32>,
+        out: Out,
+        rows: Rows,
+        batch: &Batch,
+        prepared: Option<&MatrixScratch>,
+        commands: &mut Commands,
+    ) -> Result<()> {
         // A pass of many prompt tokens runs every row of the batch.
         let many = rows == Rows::Tokens && commands.prompt();
+        #[cfg(metal_driver)]
+        let _ = prepared;
         #[cfg(not(metal_driver))]
         if many {
-            if let Some(kernel) = self.matrix_kernel(w.ty) {
-                // SAFETY: as below; the kernel takes the same bindings.
-                unsafe { self.record_matrix(kernel, w, x, y, out, capacity, batch, commands) };
+            if let Some(kernels) = self.matrix_kernels(w.ty) {
+                let capacity = batch.rows();
+                let (kernel, tile, input) = match prepared {
+                    Some(scratch) => {
+                        use crate::cooperative_matrix2::TILE;
+                        // The CM2 tile reuses packed inputs for Q8 projections
+                        // with a long product dimension, such as FFN down.
+                        let (kernel, tile) = match (&self.mm_q8_0_cm2, &self.mm_q8_0_packed_narrow)
+                        {
+                            (Some(cm2), _)
+                                if w.ty == TensorType::Q8_0
+                                    && w.rows.is_multiple_of(TILE.0)
+                                    && w.cols >= w.rows
+                                    && w.cols >= 2048
+                                    && capacity >= TILE.1 =>
+                            {
+                                (cm2, TILE)
+                            }
+                            (_, Some(narrow)) if w.ty == TensorType::Q8_0 && w.rows <= 32 => {
+                                (narrow, MATRIX_NARROW_TILE)
+                            }
+                            _ => (&kernels[2], MATRIX_WIDE_TILE),
+                        };
+                        (
+                            kernel,
+                            tile,
+                            [
+                                x.x.allocation(),
+                                scratch.values.allocation(),
+                                scratch.scales.allocation(),
+                            ],
+                        )
+                    }
+                    None if capacity > MATRIX_TILE.1 => {
+                        (&kernels[1], MATRIX_WIDE_TILE, x.outputs())
+                    }
+                    None => (&kernels[0], MATRIX_TILE, x.outputs()),
+                };
+                // SAFETY: as below, with f16 blocks and per-token scales when
+                // prepare wrote them, and the original input buffers otherwise.
+                unsafe {
+                    self.record_matrix(kernel, w, input, y, out, capacity, tile, batch, commands)
+                };
                 return Ok(());
             }
         }
@@ -389,7 +608,7 @@ impl Kernels {
     pub fn exact_prompt(&self, ty: TensorType) -> bool {
         #[cfg(not(metal_driver))]
         {
-            self.matrix_kernel(ty).is_none()
+            self.matrix_kernels(ty).is_none()
         }
         #[cfg(metal_driver)]
         {
@@ -398,18 +617,16 @@ impl Kernels {
         }
     }
 
-    /// The kernel on the matrix units for weights of type `ty`, where the
-    /// device has one.
+    /// Matrix kernels for regular, wide and wide packed-input tiles of type `ty`.
     #[cfg(not(metal_driver))]
-    fn matrix_kernel(&self, ty: TensorType) -> Option<&Rc<Kernel>> {
+    fn matrix_kernels(&self, ty: TensorType) -> Option<&[Rc<Kernel>; 3]> {
         self.mm
             .iter()
             .find(|(t, _)| *t == ty)
-            .map(|(_, kernel)| kernel)
+            .map(|(_, kernels)| kernels)
     }
 
-    /// Records a product on the matrix units: tiles of 64 rows by 64 of
-    /// the batch's `capacity` tokens.
+    /// Records a product on the matrix units with the kernel's output tile.
     ///
     /// # Safety
     ///
@@ -420,10 +637,11 @@ impl Kernels {
         &self,
         kernel: &Rc<Kernel>,
         w: &DeviceMatrix,
-        x: &GemvInput,
+        input: [&Rc<Allocation>; 3],
         y: &DeviceBuffer<f32>,
         out: Out,
         capacity: usize,
+        tile: (usize, usize),
         batch: &Batch,
         commands: &mut Commands,
     ) {
@@ -437,9 +655,9 @@ impl Kernels {
                 kernel,
                 &[
                     w.data.allocation(),
-                    x.x.allocation(),
-                    x.qs.allocation(),
-                    x.ds.allocation(),
+                    input[0],
+                    input[1],
+                    input[2],
                     y.allocation(),
                     batch.device().allocation(),
                 ],
@@ -451,8 +669,8 @@ impl Kernels {
                     0,
                 ],
                 [
-                    w.rows.div_ceil(MATRIX_TILE) as u32,
-                    capacity.max(1).div_ceil(MATRIX_TILE) as u32,
+                    w.rows.div_ceil(tile.0) as u32,
+                    capacity.max(1).div_ceil(tile.1) as u32,
                     1,
                 ],
             )

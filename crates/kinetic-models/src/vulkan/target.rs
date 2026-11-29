@@ -31,6 +31,14 @@ impl Target for VulkanModel<'_> {
         device(self.run_greedy(state, tokens, all_rows))
     }
 
+    fn advance(&self, state: &mut VulkanState, tokens: &[u32]) -> Vec<f32> {
+        device(VulkanModel::advance(self, state, tokens))
+    }
+
+    fn advance_state(&self, state: &mut VulkanState, tokens: &[u32]) {
+        device(VulkanModel::advance_state(self, state, tokens));
+    }
+
     fn logits(
         &self,
         state: &mut VulkanState,
@@ -53,6 +61,18 @@ impl Target for VulkanModel<'_> {
             _ => device(self.run(state, tokens, all_rows)),
         };
         (f.logits, f.hidden)
+    }
+
+    fn prompt_logits(
+        &self,
+        state: &mut VulkanState,
+        tokens: &[u32],
+        top: Option<usize>,
+    ) -> Vec<f32> {
+        if top == Some(1) {
+            return device(self.run_top1(state, tokens, false)).logits;
+        }
+        device(self.last_logits(state, tokens))
     }
 
     fn greedy(&self, scores: &Vec<u32>, row: usize) -> u32 {

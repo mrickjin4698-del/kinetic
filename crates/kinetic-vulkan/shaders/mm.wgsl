@@ -7,10 +7,10 @@ enable wgpu_cooperative_matrix;
 //
 // Y = W X for a pass of many tokens, on the matrix units of devices with
 // cooperative 16x16x16 f16 products into f32. A workgroup of four
-// subgroups takes 64 rows of W by 64 tokens; per step of 32 columns it
-// expands the weights to f16 in workgroup memory, and the f32 inputs to
-// f16 beside them, and each subgroup multiplies a 32 by 32 quarter of the
-// tile as two by two products of 16. The sums are f32, of f16 terms: close
+// subgroups takes 64 or 128 rows of W by 64 tokens. Narrow projections
+// use one subgroup for 16 weight rows by 16 tokens. Each step stages 32
+// columns of weights and inputs as f16.
+// The sums are f32, of f16 terms: close
 // to the int8 GEMV's, not equal, and each token's outputs depend only on
 // that token, so how a prompt is cut changes no bit.
 //
@@ -38,32 +38,40 @@ var<immediate> shape: Shape;
 
 @group(0) @binding(0) var<storage, read> w: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> xq: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> xp: array<vec4<f16>>;
 @group(0) @binding(3) var<storage, read> xd: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 @group(0) @binding(5) var<storage, read> batch: array<u32>;
 
-// TILE, the rows and tokens of a workgroup, comes from build.rs; the
-// subgroup quarters and the staging below are laid out for 64.
-const_assert TILE == 64u;
-// f16 per row of a staged block: 32 and padding against bank conflicts
-const LD: u32 = 40u;
+// The wide tile puts all four subgroups along the row dimension.
+const NARROW: bool = TILE_ROWS == 16u;
+const WIDE: bool = TILE_ROWS == 128u;
+const_assert (((TILE_ROWS == 64u || WIDE) && TILE_TOKENS == 64u)
+    || (NARROW && PACKED && TILE_TOKENS == 16u));
+const THREADS: u32 = select(128u, 32u, NARROW);
+const WEIGHT_LANES: u32 = THREADS / TILE_ROWS;
+const INPUT_LANES: u32 = THREADS / TILE_TOKENS;
+const INPUT_VECTORS: u32 = 8u / INPUT_LANES;
+// Reuse the output staging for each 16-token strip of the wide tile.
+const OUT_TOKENS: u32 = select(TILE_TOKENS, 16u, WIDE);
+// Vectors of four f16 per row of a staged block: eight data and two pad
+// against bank conflicts. Cooperative loads take strides in vector units.
+const LD: u32 = 10u;
 
 // weights [row][k] and inputs [token][k] of one step of 32 columns
-var<workgroup> wa: array<f16, TILE * LD>;
-var<workgroup> xb: array<f16, TILE * LD>;
-// the finished tile, [token][row]
-var<workgroup> out: array<f32, TILE * TILE>;
+var<workgroup> wa: array<vec4<f16>, TILE_ROWS * LD>;
+var<workgroup> xb: array<vec4<f16>, TILE_TOKENS * LD>;
+// Pad the wide tile's output stride to spread cooperative stores across banks.
+const OUT_STRIDE: u32 = TILE_ROWS + select(0u, 4u, WIDE);
+var<workgroup> out: array<f32, OUT_TOKENS * OUT_STRIDE>;
 // the batch's first token and token count. Every variable here is a
 // multiple of 16 bytes: NVIDIA packs them without padding, and the matrix
 // loads and stores need addresses aligned to 16
 var<workgroup> span: vec4<u32>;
 // each staging invocation's largest input, then each token's power of two
-var<workgroup> peak: array<f32, 2u * TILE>;
-var<workgroup> scale: array<f32, TILE>;
+var<workgroup> peak: array<f32, THREADS>;
+var<workgroup> scale: array<f32, TILE_TOKENS>;
 
-// Inputs above this get scaled down.
-const SAFE: f32 = 32768.0;
 
 // Element `i` of the f16 plane that starts at word `base`.
 fn f16_at(base: u32, i: u32) -> f32 {
@@ -71,7 +79,19 @@ fn f16_at(base: u32, i: u32) -> f32 {
     return select(pair.x, pair.y, (i & 1u) == 1u);
 }
 
-@compute @workgroup_size(128)
+fn write_tile(row0: u32, tok0: u32, first: u32, count: u32, tid: u32) {
+    for (var i = tid; i < OUT_TOKENS * TILE_ROWS; i += THREADS) {
+        let r = i % TILE_ROWS;
+        let token = i / TILE_ROWS;
+        let row = row0 + r;
+        let t = first + token;
+        if row < shape.rows && tok0 + t < count {
+            y[(tok0 + t) * shape.stride + shape.offset + row] = out[token * OUT_STRIDE + r] * scale[t];
+        }
+    }
+}
+
+@compute @workgroup_size(THREADS)
 fn main(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
@@ -90,8 +110,8 @@ fn main(
     let picked = workgroupUniformLoad(&span);
     let start = picked.x;
     let count = picked.y;
-    let row0 = group.x * TILE;
-    let tok0 = group.y * TILE;
+    let row0 = group.x * TILE_ROWS;
+    let tok0 = group.y * TILE_TOKENS;
     if tok0 >= count {
         return;
     }
@@ -99,50 +119,74 @@ fn main(
     let total = shape.rows * n;
     let steps = n * SUB;
 
-    // staging: invocation tid takes half `half` of row (and token) tid / 2
-    let r = tid / 2u;
-    let half = tid % 2u;
-    let wrow = min(row0 + r, shape.rows - 1u);
-    let xrow = start + min(tok0 + r, count - 1u);
+    // Staging lanes cover a weight row in halves and a token in vectors.
+    let wr = tid / WEIGHT_LANES;
+    let wh = tid % WEIGHT_LANES;
+    let wrow = min(row0 + wr, shape.rows - 1u);
+    let weights = weight_row(wrow, shape.rows, n);
+    let xr = tid / INPUT_LANES;
+    let xh = tid % INPUT_LANES;
+    let xrow = start + min(tok0 + xr, count - 1u);
 
-    // this subgroup's quarter: rows qr.., tokens qt..
-    // the token's power of two, from the largest of its block scales
-    var big = 0.0;
-    for (var b = half; b < steps; b += 2u) {
-        big = max(big, xd[xrow * steps + b].x);
-    }
-    peak[tid] = big * 127.0;
-    workgroupBarrier();
-    let top = max(peak[r * 2u], peak[r * 2u + 1u]);
     var sx = 1.0;
-    if top > SAFE {
-        sx = ldexp(1.0, -i32(ceil(log2(top / SAFE))));
-    }
-    if half == 0u {
-        scale[r] = 1.0 / sx;
+    if PACKED {
+        if xh == 0u {
+            scale[xr] = xd[xrow].x;
+        }
+    } else {
+        // Get the token's power of two from the largest of its block scales.
+        var big = 0.0;
+        for (var b = xh; b < steps; b += INPUT_LANES) {
+            big = max(big, xd[xrow * steps + b].x);
+        }
+        peak[tid] = big * 127.0;
+        workgroupBarrier();
+        let top = max(peak[xr * 2u], peak[xr * 2u + 1u]);
+        sx = matrix_input_scale(top);
+        if xh == 0u {
+            scale[xr] = 1.0 / sx;
+        }
     }
 
-    let qr = (slot / 2u) * 32u;
-    let qt = (slot % 2u) * 32u;
+    let token_quarters = select(2u, 1u, WIDE);
+    let qr = (slot / token_quarters) * 32u;
+    let qt = (slot % token_quarters) * 32u;
     var c00 = coop_mat16x16<f32, C>();
     var c01 = coop_mat16x16<f32, C>();
     var c10 = coop_mat16x16<f32, C>();
     var c11 = coop_mat16x16<f32, C>();
+    var c02 = coop_mat16x16<f32, C>();
+    var c03 = coop_mat16x16<f32, C>();
+    var c12 = coop_mat16x16<f32, C>();
+    var c13 = coop_mat16x16<f32, C>();
 
     for (var ks = 0u; ks < steps; ks++) {
-        let blk = wrow * n + ks / SUB;
-        stage(total, blk, ks % SUB, half, r * LD + half * 16u);
-        let xi = xrow * steps * 8u + ks * 8u + half * 4u;
-        for (var j = 0u; j < 4u; j++) {
-            let v = x[xi + j] * sx;
-            let at = r * LD + half * 16u + j * 4u;
-            xb[at] = f16(v.x);
-            xb[at + 1u] = f16(v.y);
-            xb[at + 2u] = f16(v.z);
-            xb[at + 3u] = f16(v.w);
+        let blk = weights.x + (ks / SUB) * weights.y;
+        let sub = ks % SUB;
+        stage(total, blk, sub, wh, wr * LD + wh * 4u);
+        if WEIGHT_LANES == 1u {
+            stage(total, blk, sub, 1u, wr * LD + 4u);
+        }
+        let at = xr * LD + xh * INPUT_VECTORS;
+        if PACKED {
+            let xi = (ks * count + xrow) * 8u + xh * INPUT_VECTORS;
+            for (var j = 0u; j < INPUT_VECTORS; j++) {
+                xb[at + j] = xp[xi + j];
+            }
+        } else {
+            let xi = (xrow * steps + ks) * 8u + xh * INPUT_VECTORS;
+            for (var j = 0u; j < INPUT_VECTORS; j++) {
+                xb[at + j] = vec4<f16>(x[xi + j] * sx);
+            }
         }
         workgroupBarrier();
-        for (var kk = 0u; kk < 32u; kk += 16u) {
+        for (var kk = 0u; kk < 8u; kk += 4u) {
+            if NARROW {
+                let a = coopLoadT<coop_mat16x16<f16, A>>(&wa[kk], LD);
+                let b = coopLoad<coop_mat16x16<f16, B>>(&xb[kk], LD);
+                c00 = coopMultiplyAdd(a, b, c00);
+                continue;
+            }
             let a0 = coopLoadT<coop_mat16x16<f16, A>>(&wa[qr * LD + kk], LD);
             let a1 = coopLoadT<coop_mat16x16<f16, A>>(&wa[(qr + 16u) * LD + kk], LD);
             let b0 = coopLoad<coop_mat16x16<f16, B>>(&xb[qt * LD + kk], LD);
@@ -151,21 +195,46 @@ fn main(
             c01 = coopMultiplyAdd(a0, b1, c01);
             c10 = coopMultiplyAdd(a1, b0, c10);
             c11 = coopMultiplyAdd(a1, b1, c11);
+            if WIDE {
+                let b2 = coopLoad<coop_mat16x16<f16, B>>(&xb[32u * LD + kk], LD);
+                let b3 = coopLoad<coop_mat16x16<f16, B>>(&xb[48u * LD + kk], LD);
+                c02 = coopMultiplyAdd(a0, b2, c02);
+                c03 = coopMultiplyAdd(a0, b3, c03);
+                c12 = coopMultiplyAdd(a1, b2, c12);
+                c13 = coopMultiplyAdd(a1, b3, c13);
+            }
         }
         workgroupBarrier();
     }
 
     // out[token][row]: column-major stores of the row-by-token products
-    coopStore(c00, &out[qt * TILE + qr], TILE);
-    coopStore(c01, &out[(qt + 16u) * TILE + qr], TILE);
-    coopStore(c10, &out[qt * TILE + qr + 16u], TILE);
-    coopStore(c11, &out[(qt + 16u) * TILE + qr + 16u], TILE);
-    workgroupBarrier();
-    for (var i = tid; i < TILE * TILE; i += 128u) {
-        let row = row0 + i % TILE;
-        let t = tok0 + i / TILE;
-        if row < shape.rows && t < count {
-            y[t * shape.stride + shape.offset + row] = out[i] * scale[i / TILE];
+    let left = select(qt * OUT_STRIDE + qr, 0u, NARROW);
+    coopStore(c00, &out[left], OUT_STRIDE);
+    if !NARROW {
+        coopStore(c10, &out[left + 16u], OUT_STRIDE);
+        if OUT_TOKENS == TILE_TOKENS {
+            let right = left + 16u * OUT_STRIDE;
+            coopStore(c01, &out[right], OUT_STRIDE);
+            coopStore(c11, &out[right + 16u], OUT_STRIDE);
         }
+    }
+    workgroupBarrier();
+    write_tile(row0, tok0, 0u, count, tid);
+    if WIDE {
+        workgroupBarrier();
+        coopStore(c01, &out[left], OUT_STRIDE);
+        coopStore(c11, &out[left + 16u], OUT_STRIDE);
+        workgroupBarrier();
+        write_tile(row0, tok0, 16u, count, tid);
+        workgroupBarrier();
+        coopStore(c02, &out[left], OUT_STRIDE);
+        coopStore(c12, &out[left + 16u], OUT_STRIDE);
+        workgroupBarrier();
+        write_tile(row0, tok0, 32u, count, tid);
+        workgroupBarrier();
+        coopStore(c03, &out[left], OUT_STRIDE);
+        coopStore(c13, &out[left + 16u], OUT_STRIDE);
+        workgroupBarrier();
+        write_tile(row0, tok0, 48u, count, tid);
     }
 }

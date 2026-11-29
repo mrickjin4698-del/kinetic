@@ -76,12 +76,15 @@ impl Kernels {
         out: &GemvInput,
         commands: &mut Commands,
     ) -> Result<()> {
+        let (keys, values) = cache.planar_buffers().ok_or_else(|| {
+            Error::Shape("relative attention needs separate key and value buffers".into())
+        })?;
         let h = &shape.heads;
         let rows = batch.rows();
         let fits = shape.fits(qkv.len(), scales.len(), rel_bias.len(), rows)
             && cache.positions() >= batch.positions()
             && cache.rows >= rows
-            && 2 * cache.k.len() == cache.slots() * h.kv_dim()
+            && 2 * keys.len() == cache.slots() * h.kv_dim()
             && out.width() == h.n_head * h.head_dim
             && out.rows() >= rows;
         if !fits {
@@ -90,11 +93,12 @@ impl Kernels {
             )));
         }
         let (floor, alpha) = shape.log_scale.unwrap_or((1.0, 0.0));
-        let attend = match h.head_dim {
-            64 => &self.attend_64,
-            128 => &self.attend_128,
-            _ => &self.attend_256,
+        let index = match h.head_dim {
+            64 => 0,
+            128 => 1,
+            _ => 2,
         };
+        let attend = &self.attend_relative[index];
         let batch_words = batch.device().allocation();
         let [ox, oq, od] = out.outputs();
         // SAFETY: relative.wgsl takes the batch, qkv, scales and both caches
@@ -111,8 +115,8 @@ impl Kernels {
                     batch_words,
                     qkv.allocation(),
                     scales.allocation(),
-                    cache.k.allocation(),
-                    cache.v.allocation(),
+                    keys.allocation(),
+                    values.allocation(),
                 ],
                 &[
                     h.n_head as u32,
@@ -139,8 +143,8 @@ impl Kernels {
                 &[
                     batch_words,
                     qkv.allocation(),
-                    cache.k.allocation(),
-                    cache.v.allocation(),
+                    keys.allocation(),
+                    values.allocation(),
                     ox,
                     oq,
                     od,

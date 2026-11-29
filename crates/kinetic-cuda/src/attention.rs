@@ -32,6 +32,8 @@ const FLASH_PAD: usize = 8;
 
 /// Head sizes the flash kernel handles.
 pub(crate) const FLASH_HEADS: [usize; 4] = [64, 128, 256, 512];
+/// Head size of the two-head Flash Attention kernel.
+pub(crate) const FLASH_PAIR_DIM: usize = 256;
 /// Queries and threads per block of the f32 tile kernel, and the head sizes
 /// it handles; must match attention_tile.cuh.
 const TILE_QUERIES: u32 = 64;
@@ -50,9 +52,13 @@ fn flash_values(hd: usize) -> usize {
 /// Dynamic shared bytes of the flash kernel for heads of `hd`: two tiles
 /// each of keys and values, and for heads of 256 the low parts of the
 /// queries.
-pub(crate) fn flash_shared(hd: usize) -> u32 {
+pub(crate) fn flash_shared(hd: usize, heads_per_block: u32) -> u32 {
     let keys = if hd >= 256 { 16 } else { 32 };
-    let low = if hd == 256 { FLASH_QUERIES as usize } else { 0 };
+    let low = if hd == 256 {
+        (FLASH_QUERIES * heads_per_block) as usize
+    } else {
+        0
+    };
     let tiles = 2 * keys * (2 * FLASH_PAD + hd + flash_values(hd));
     ((tiles + low * (hd + FLASH_PAD)) * 2) as u32
 }
@@ -465,6 +471,30 @@ impl Kernels {
         batch: &Batch,
         stream: &Stream,
     ) -> Result<()> {
+        self.queue_attention(params, io, cache, batch, stream, false)
+    }
+
+    /// Applies the key and value transforms and writes them to `cache`.
+    pub fn store_attention_kv(
+        &self,
+        params: AttentionParams,
+        io: AttentionIo,
+        cache: &mut KvCache,
+        batch: &Batch,
+        stream: &Stream,
+    ) -> Result<()> {
+        self.queue_attention(params, io, cache, batch, stream, true)
+    }
+
+    fn queue_attention(
+        &self,
+        params: AttentionParams,
+        io: AttentionIo,
+        cache: &mut KvCache,
+        batch: &Batch,
+        stream: &Stream,
+        store_only: bool,
+    ) -> Result<()> {
         let s = params.shape;
         s.check()?;
         let n = batch.len();
@@ -487,7 +517,8 @@ impl Kernels {
         );
         let biased = params.q_bias.is_some() || params.k_bias.is_some() || params.v_bias.is_some();
         let bias_fits = |b: Option<&DeviceBuffer<f32>>, len| b.is_none_or(|b| b.len() == len);
-        if cache.kv_dim != kv_dim
+        if (store_only && !params.store)
+            || cache.kv_dim != kv_dim
             || io.out.width() != width
             || q_rows.is_none()
             || k_rows.is_none()
@@ -533,6 +564,8 @@ impl Kernels {
         }
         io.out.check_rows(n)?;
 
+        // With zero query heads, attn_prepare runs only its K/V blocks.
+        let heads = if store_only { 0 } else { s.n_head as u32 };
         let max_chunks = s.max_chunks(cache.slots);
         let ((k_cache, k_scale), (v_cache, v_scale)) = (cache.k.ptrs(), cache.v.ptrs());
         let mut args = AttnArgs {
@@ -550,7 +583,7 @@ impl Kernels {
             out: io.out.act(),
             q_stride: s.q_len() as u32,
             q_head_stride: s.q_head_stride() as u32,
-            n_head: s.n_head as u32,
+            n_head: heads,
             n_head_kv: s.n_head_kv as u32,
             head_dim: hd as u32,
             rope_dims: s.rope_dims as u32,
@@ -563,7 +596,7 @@ impl Kernels {
             interleaved_gate: s.interleaved_gate.into(),
             rope_adjacent: s.rope_adjacent.into(),
             norm_after_rope: s.norm_after_rope.into(),
-            q_norm_rows: q_rows.is_some_and(|r| r).into(),
+            q_norm_rows: (!store_only && q_rows.is_some_and(|r| r)).into(),
             k_norm_rows: k_rows.is_some_and(|r| r).into(),
             rope_mscale: s.rope_mscale,
             q_bias: ptr(params.q_bias),
@@ -574,7 +607,7 @@ impl Kernels {
             grid: batch.grid_ptr(),
             v_norm: s.v_norm.into(),
         };
-        let (n, heads) = (n as u32, s.n_head as u32);
+        let n = n as u32;
         let grid = |grid: [u32; 3], threads: u32| LaunchConfig {
             grid,
             block: [threads, 1, 1],
@@ -600,20 +633,45 @@ impl Kernels {
                 stream,
                 &args,
             )?;
+            if store_only {
+                return Ok(());
+            }
             if flash {
+                let query_blocks = n.div_ceil(FLASH_QUERIES);
+                let paired = self.attn_flash_pair.as_ref().filter(|_| {
+                    if hd != FLASH_PAIR_DIM
+                        || s.window.is_some()
+                        || k_scale != 0
+                        || v_scale != 0
+                        || !(s.n_head / s.n_head_kv).is_multiple_of(2)
+                    {
+                        return false;
+                    }
+                    // Paired blocks run more warps and use more shared memory.
+                    // They win when they halve the number of waves over the SMs.
+                    let blocks = query_blocks * heads;
+                    let sms = self.multiprocessors;
+                    blocks.div_ceil(sms) == 2 * (blocks / 2).div_ceil(sms)
+                });
+                let (kernel, heads_per_block) = match paired {
+                    Some(kernel) => (kernel, 2),
+                    None => {
+                        let kernel = self.attn_flash.as_ref().ok_or_else(|| {
+                            Error::Shape(format!("{n} tokens in one pass need the flash kernel"))
+                        })?;
+                        (kernel, 1)
+                    }
+                };
                 let config = LaunchConfig {
                     grid: [
-                        n.div_ceil(FLASH_QUERIES),
-                        heads,
+                        query_blocks,
+                        heads / heads_per_block,
                         (hd / flash_values(hd)) as u32,
                     ],
-                    block: [FLASH_THREADS, 1, 1],
-                    shared_bytes: flash_shared(hd),
+                    block: [FLASH_THREADS * heads_per_block, 1, 1],
+                    shared_bytes: flash_shared(hd, heads_per_block),
                 };
-                let flash = self.attn_flash.as_ref().ok_or_else(|| {
-                    Error::Shape(format!("{n} tokens in one pass need the flash kernel"))
-                })?;
-                flash.launch(config, stream, &mut [arg(&args), arg(&n)])?;
+                kernel.launch(config, stream, &mut [arg(&args), arg(&n)])?;
                 return io.out.quantize(self, n as usize, stream);
             }
             if let Some(tile) = tile {

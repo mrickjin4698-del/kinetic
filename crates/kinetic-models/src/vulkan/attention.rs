@@ -1,7 +1,7 @@
 use kinetic_quant::Matrix;
 use kinetic_vulkan::{
-    AttentionGate, AttentionShape, Commands, DeviceBuffer, DeviceMatrix, KvCache, Out, QkvConsts,
-    Rows,
+    AttentionGate, AttentionShape, Commands, DeviceBuffer, DeviceMatrix, KvCache, QkvConsts,
+    QkvPart,
 };
 
 use super::layer::{unsupported, R};
@@ -113,46 +113,52 @@ impl VulkanAttention {
         }
     }
 
-    /// Reads `w.h` and leaves the projected output in `w.y`.
-    pub fn record(&self, gpu: &Gpu, w: &Work, cache: &KvCache, c: &mut Commands) -> R {
+    /// Projects and readies the requested inputs for attention.
+    pub fn record_inputs(
+        &self,
+        gpu: &Gpu,
+        w: &Work,
+        cache: &KvCache,
+        part: QkvPart,
+        c: &mut Commands,
+    ) -> R {
         let (k, s) = (&gpu.kernels, &self.shape);
         let stride = s.qkv_len();
         let q_len = s.n_head * s.q_head_len();
-        let projections = [
-            (&self.q, 0),
-            (&self.k, q_len),
-            (&self.v, q_len + s.kv_dim()),
-        ];
-        let gates = self.head_gate.iter().map(|g| (g, s.gate_at()));
-        // The projections write disjoint columns of each row.
-        c.independent(|c| {
-            for (m, offset) in projections.into_iter().chain(gates) {
-                let out = Out { stride, offset };
-                k.gemv_rows(m, &w.h, &w.proj, out, Rows::Tokens, &w.batch, c)?;
-            }
-            Ok(())
-        })?;
+        let mut projections = Vec::with_capacity(4);
+        if part != QkvPart::Cache {
+            projections.push((&self.q, 0));
+        }
+        if part != QkvPart::Queries {
+            projections.extend([(&self.k, q_len), (&self.v, q_len + s.kv_dim())]);
+        }
+        if part != QkvPart::Cache {
+            projections.extend(self.head_gate.iter().map(|g| (g, s.gate_at())));
+        }
+        w.project(k, &w.h, &w.proj, stride, &projections, c)?;
         let consts = QkvConsts {
             data: &self.consts,
             q_norm: self.q_norm,
             k_norm: self.k_norm,
             bias: self.bias,
         };
-        let att = w.mixed(s.n_head * s.head_dim);
-        k.attention(
+        k.prepare_attention_part(
             &w.batch,
             s,
             &w.proj,
             &consts,
             self.rope_table,
             cache,
-            att,
+            part,
             c,
-        )?;
-        let out = Out {
-            stride: w.d,
-            offset: 0,
-        };
-        k.gemv_rows(&self.o, att, &w.y, out, Rows::Tokens, &w.batch, c)
+        )
+    }
+
+    /// Uses the prepared queries and cache to write the projected output to `w.y`.
+    pub fn record_output(&self, gpu: &Gpu, w: &Work, cache: &KvCache, c: &mut Commands) -> R {
+        let (k, s) = (&gpu.kernels, &self.shape);
+        let att = w.mixed(s.n_head * s.head_dim);
+        k.attend_prepared(&w.batch, s, &w.proj, cache, att, c)?;
+        w.project(k, att, &w.y, w.d, &[(&self.o, 0)], c)
     }
 }

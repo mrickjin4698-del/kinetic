@@ -1,6 +1,8 @@
 use std::rc::Rc;
 
-use kinetic_vulkan::{Commands, ConvRing, DeltaState, Device, DeviceBuffer, KvCache, Residual};
+use kinetic_vulkan::{
+    Commands, ConvRing, DeltaState, Device, DeviceBuffer, KvCache, QkvPart, Residual,
+};
 
 use super::attention::VulkanAttention;
 use super::delta_net::VulkanDeltaNet;
@@ -160,6 +162,16 @@ impl VulkanLayer {
         }
     }
 
+    /// Query heads that can use split packed attention.
+    pub fn split_kv_heads(&self) -> usize {
+        match &self.mixer {
+            VulkanMixer::Attention(a) if a.shape.head_dim == 256 && a.shape.window.is_none() => {
+                a.shape.n_head
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether a rollback must replay the layer's kept tokens.
     pub fn replays(&self) -> bool {
         matches!(self.mixer, VulkanMixer::DeltaNet(_))
@@ -180,7 +192,9 @@ impl VulkanLayer {
             VulkanMixer::ShortConv(s) => {
                 LayerState::ShortConv(ConvRing::new(dev, s.channels(), s.taps, rows)?)
             }
-            VulkanMixer::DeltaNet(d) => LayerState::DeltaNet(DeltaState::new(dev, &d.shape, rows)?),
+            VulkanMixer::DeltaNet(d) => {
+                LayerState::DeltaNet(DeltaState::new_with_committed_tail(dev, &d.shape, rows)?)
+            }
             VulkanMixer::Relative(a) => {
                 LayerState::Relative(Box::new(a.new_state(dev, positions, rows)?))
             }
@@ -212,13 +226,69 @@ impl VulkanLayer {
         cut: Option<(&mut Segments, usize)>,
         c: &mut Commands,
     ) -> R {
+        self.record_mixer(gpu, w, state, QkvPart::All, c)?;
+        self.record_output(gpu, w, state, next, eps, cut, c)
+    }
+
+    /// Updates the recurrent state from this layer's input.
+    pub fn record_state(
+        &self,
+        gpu: &Gpu,
+        w: &Work,
+        state: &LayerState,
+        defer_queries: bool,
+        c: &mut Commands,
+    ) -> R {
+        let part = if defer_queries {
+            QkvPart::Cache
+        } else {
+            QkvPart::All
+        };
+        self.record_mixer(gpu, w, state, part, c)
+    }
+
+    fn record_mixer(
+        &self,
+        gpu: &Gpu,
+        w: &Work,
+        state: &LayerState,
+        part: QkvPart,
+        c: &mut Commands,
+    ) -> R {
         match (&self.mixer, state) {
-            (VulkanMixer::Attention(a), LayerState::Attention(cache)) => a.record(gpu, w, cache, c),
+            (VulkanMixer::Attention(a), LayerState::Attention(cache)) => {
+                a.record_inputs(gpu, w, cache, part, c)
+            }
             (VulkanMixer::ShortConv(s), LayerState::ShortConv(ring)) => s.record(gpu, w, ring, c),
             (VulkanMixer::DeltaNet(d), LayerState::DeltaNet(st)) => d.record(gpu, w, st, c),
             (VulkanMixer::Relative(_), _) => unreachable!("relative attention runs in its network"),
             _ => unreachable!("state does not belong to this layer"),
-        }?;
+        }
+    }
+
+    /// Readies deferred queries after a pass has updated the KV cache.
+    pub fn record_queries(&self, gpu: &Gpu, w: &Work, state: &LayerState, c: &mut Commands) -> R {
+        if let (VulkanMixer::Attention(a), LayerState::Attention(cache)) = (&self.mixer, state) {
+            a.record_inputs(gpu, w, cache, QkvPart::Queries, c)?;
+        }
+        Ok(())
+    }
+
+    /// Completes the layer after its state update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_output<'a>(
+        &'a self,
+        gpu: &Gpu,
+        w: &'a Work,
+        state: &LayerState,
+        next: &DeviceBuffer<f32>,
+        eps: f32,
+        cut: Option<(&mut Segments, usize)>,
+        c: &mut Commands,
+    ) -> R {
+        if let (VulkanMixer::Attention(a), LayerState::Attention(cache)) = (&self.mixer, state) {
+            a.record_output(gpu, w, cache, c)?;
+        }
         let k = &gpu.kernels;
         let add = |post: Option<&'a DeviceBuffer<f32>>| Residual {
             y: &w.y,

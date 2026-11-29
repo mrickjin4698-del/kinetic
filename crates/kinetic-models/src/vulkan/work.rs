@@ -1,8 +1,10 @@
-use kinetic_vulkan::{Batch, DeviceBuffer, GemvInput, HostBuffer};
+use kinetic_vulkan::{
+    Batch, Commands, DeviceBuffer, DeviceMatrix, GemvInput, HostBuffer, Kernels, MatrixScratch,
+};
 
 use super::layer::VulkanLayer;
 use super::network::{NetWork, VulkanNetwork};
-use super::Gpu;
+use super::{Gpu, PROMPT_SHORT};
 
 /// The buffers one sequence runs its passes in.
 pub(super) struct Work {
@@ -39,6 +41,7 @@ pub(super) struct Work {
     /// each followed by the bits of its logit.
     pub hidden: HostBuffer<f32>,
     pub greedy: HostBuffer<u32>,
+    matrix_scratch: Option<MatrixScratch>,
 }
 
 /// The buffers of routed experts, sized for the widest layer.
@@ -124,6 +127,7 @@ impl Work {
                 add_width(&mut act, m.n_ff());
             }
         }
+        let matrix_width = mixed.iter().copied().chain([d, n_ff]).max().unwrap();
         let f32s = |len: usize| DeviceBuffer::<f32>::new(dev, len.max(1));
         let inputs = |widths: Vec<usize>, rows: usize| {
             widths
@@ -157,11 +161,20 @@ impl Work {
             ffn: inputs(ffn, rows)?,
             logits: f32s(head * vocab)?,
             best: DeviceBuffer::new(dev, 2 * head.max(1))?,
-            logits_host: HostBuffer::new(dev, (head * vocab).max(1))?,
+            logits_host: HostBuffer::new_readback(dev, (head * vocab).max(1))?,
             embedded: HostBuffer::new(dev, rows * d)?,
-            hidden: HostBuffer::new(dev, rows * d)?,
-            greedy: HostBuffer::new(dev, 2 * head.max(1))?,
+            hidden: HostBuffer::new_readback(dev, rows * d)?,
+            greedy: HostBuffer::new_readback(dev, 2 * head.max(1))?,
             batch,
+            matrix_scratch: if gpu.kernels.matrix() && rows > PROMPT_SHORT {
+                match MatrixScratch::new(dev, matrix_width, rows) {
+                    Ok(scratch) => Some(scratch),
+                    Err(error) if error.out_of_memory() => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            },
         })
     }
 
@@ -171,6 +184,27 @@ impl Work {
 
     pub fn activations(&self, width: usize) -> &GemvInput {
         by_width(&self.ffn, width)
+    }
+
+    /// Records projections that share one activation input.
+    pub fn project(
+        &self,
+        kernels: &Kernels,
+        x: &GemvInput,
+        y: &DeviceBuffer<f32>,
+        stride: usize,
+        projections: &[(&DeviceMatrix, usize)],
+        commands: &mut Commands,
+    ) -> kinetic_vulkan::Result<()> {
+        kernels.gemv_projections(
+            projections,
+            x,
+            y,
+            stride,
+            &self.batch,
+            self.matrix_scratch.as_ref(),
+            commands,
+        )
     }
 
     /// Device bytes held.
@@ -185,6 +219,10 @@ impl Work {
         let floats = self.x.len() + self.y.len() + self.proj.len() + self.rec.len() + self.gu.len();
         let experts = self.experts.as_ref().map_or(0, ExpertWork::size_bytes);
         let net = self.net.as_ref().map_or(0, NetWork::size_bytes);
-        4 * (floats + self.logits.len()) + inputs + experts + net
+        let matrix = self
+            .matrix_scratch
+            .as_ref()
+            .map_or(0, MatrixScratch::size_bytes);
+        4 * (floats + self.logits.len()) + inputs + experts + net + matrix
     }
 }

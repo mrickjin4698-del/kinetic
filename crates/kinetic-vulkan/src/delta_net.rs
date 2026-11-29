@@ -6,7 +6,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::gemv::GemvInput;
 use crate::kernels::Kernels;
-use crate::memory::{Allocation, DeviceBuffer};
+use crate::memory::DeviceBuffer;
 use crate::short_conv::ConvRing;
 
 /// The key head size the recurrence kernel handles, four values per lane.
@@ -46,8 +46,12 @@ impl DeltaShape {
         self.channels() + self.value_dim() + 2 * self.n_v_heads
     }
 
-    fn journal_len(&self) -> usize {
-        self.channels() + 2 * self.n_v_heads
+    /// Four-word alignment lets the recurrence load each lane's query and
+    /// key as a vector, even when the number of value heads is odd.
+    fn journal_stride(&self) -> usize {
+        // After the raw channels and head scalars, one vector per key head
+        // holds the two normalization factors for a long prompt pass.
+        (self.channels() + 2 * self.n_v_heads).next_multiple_of(4) + 4 * self.n_k_heads
     }
 
     fn check(&self) -> Result<()> {
@@ -73,6 +77,7 @@ pub struct DeltaState {
     ring: ConvRing,
     journal: DeviceBuffer<f32>,
     rows: usize,
+    committed_tail_only: bool,
 }
 
 impl DeltaState {
@@ -84,9 +89,23 @@ impl DeltaState {
         Ok(DeltaState {
             state: DeviceBuffer::new(device, state)?,
             ring: ConvRing::new(device, shape.channels(), shape.conv_taps, rows)?,
-            journal: DeviceBuffer::new(device, rows * shape.journal_len())?,
+            journal: DeviceBuffer::new(device, rows * shape.journal_stride())?,
             rows,
+            committed_tail_only: false,
         })
+    }
+
+    /// A state that can discard convolution inputs before the live tail of
+    /// a committed prompt pass. Resume at the end of the pass or restore a
+    /// snapshot. Passes after a checkpoint keep the inputs rollback needs.
+    pub fn new_with_committed_tail(
+        device: &Rc<Device>,
+        shape: &DeltaShape,
+        rows: usize,
+    ) -> Result<DeltaState> {
+        let mut state = Self::new(device, shape, rows)?;
+        state.committed_tail_only = true;
+        Ok(state)
     }
 
     /// The per-head matrices, `head_v_dim` rows of `head_k_dim` each.
@@ -121,7 +140,10 @@ impl DeltaState {
     fn check(&self, shape: &DeltaShape, batch: &Batch) -> Result<()> {
         self.ring.check(batch, shape.channels(), shape.conv_taps)?;
         let state = shape.n_v_heads * shape.head_v_dim * shape.head_k_dim;
-        if self.state.len() == state && self.rows >= batch.rows() {
+        if self.state.len() == state
+            && self.journal.len() == self.rows * shape.journal_stride()
+            && self.rows >= batch.rows()
+        {
             Ok(())
         } else {
             Err(Error::Shape(format!(
@@ -177,7 +199,14 @@ impl Kernels {
         }
         let b = batch.device().allocation();
         let [ox, oq, od] = out.outputs();
-        // SAFETY: delta_conv.wgsl takes the batch, proj, conv weights, head
+        let conv = self
+            .delta_conv_4
+            .as_ref()
+            .filter(|_| {
+                state.committed_tail_only && shape.conv_taps == 4 && commands.prompt() && rows > 64
+            })
+            .unwrap_or(&self.delta_conv);
+        // SAFETY: delta_conv_common.wgsl takes the batch, proj, conv weights, head
         // constants, ring and journal at bindings 0..5; delta_rule.wgsl the
         // batch, journal, matrices and `rec` at 0..3; gated_norm.wgsl the
         // batch, `rec`, proj, norm and the three output buffers at 0..6;
@@ -187,7 +216,7 @@ impl Kernels {
         // past the pass's tokens return early.
         unsafe {
             commands.dispatch(
-                &self.delta_conv,
+                conv,
                 &[
                     b,
                     proj.allocation(),
@@ -204,10 +233,11 @@ impl Kernels {
                     shape.conv_taps as u32,
                     state.ring.slots() as u32,
                     state.rows as u32,
+                    shape.journal_stride() as u32,
                 ],
                 [(channels + nv).div_ceil(256) as u32, rows as u32, 1],
             );
-            self.record_rule(shape, state, rec, false, b, commands);
+            self.record_rule(shape, state, rec, false, batch, commands);
             commands.dispatch(
                 &self.gated_norm,
                 &[
@@ -245,9 +275,8 @@ impl Kernels {
     ) -> Result<()> {
         shape.check()?;
         state.check(shape, batch)?;
-        let b = batch.device().allocation();
         // SAFETY: as in `delta_net`; a replay writes only the matrices.
-        unsafe { self.record_rule(shape, state, rec, true, b, commands) };
+        unsafe { self.record_rule(shape, state, rec, true, batch, commands) };
         Ok(())
     }
 
@@ -260,16 +289,48 @@ impl Kernels {
         state: &DeltaState,
         rec: &DeviceBuffer<f32>,
         replay: bool,
-        batch: &Rc<Allocation>,
+        batch: &Batch,
         commands: &mut Commands,
     ) {
         let rows = shape.value_dim();
+        let batch_words = batch.device().allocation();
+        let journal = state.journal.allocation();
+        let stride = shape.journal_stride() as u32;
+        // SAFETY: the preparation visits at most batch.rows() journal slots,
+        // including any tokens after the checkpoint that precede the pass.
+        // Each head writes its own vector at the end of its journal row.
+        let prepared = !replay && commands.prompt() && batch.rows() > 64;
+        if prepared {
+            unsafe {
+                commands.dispatch(
+                    &self.delta_prepare_norms,
+                    &[batch_words, journal],
+                    &[
+                        shape.n_k_heads as u32,
+                        state.rows as u32,
+                        stride,
+                        shape.eps.to_bits(),
+                    ],
+                    [shape.n_k_heads.div_ceil(4) as u32, batch.rows() as u32, 1],
+                );
+            }
+        }
+        let masked = state.rows.is_power_of_two();
+        let paired = self
+            .delta_rule_paired
+            .as_ref()
+            .filter(|_| prepared && masked);
+        let (rule, rows_per_group) = match paired {
+            Some(rule) => (rule, 8),
+            None if masked => (&self.delta_rule_masked, 4),
+            None => (&self.delta_rule, 4),
+        };
         // SAFETY: matches delta_rule.wgsl; the caller checked the sizes.
         unsafe {
             commands.dispatch(
-                &self.delta_rule,
+                rule,
                 &[
-                    batch,
+                    batch_words,
                     state.journal.allocation(),
                     state.state.allocation(),
                     rec.allocation(),
@@ -282,8 +343,10 @@ impl Kernels {
                     state.rows as u32,
                     shape.eps.to_bits(),
                     replay as u32,
+                    stride,
+                    prepared as u32,
                 ],
-                [rows.div_ceil(4) as u32, 1, 1],
+                [rows.div_ceil(rows_per_group) as u32, 1, 1],
             )
         };
     }

@@ -39,7 +39,7 @@ use std::rc::Rc;
 use kinetic_quant::{dequantize_row, Matrix, TensorType};
 use kinetic_vulkan::{
     Batch, Commands, Device, DeviceBuffer, DeviceMatrix, Graph, HostBuffer, Instance, Kernels, Out,
-    PhysicalDevice, Rows,
+    PhysicalDevice, Rows, SplitKvScratch,
 };
 
 use crate::model::{embed_into, Mark};
@@ -68,6 +68,9 @@ const PROMPT_MIN: usize = 4;
 /// that would leave most of a full pass's rows idle: every kernel of a
 /// pass runs its full rows, those past its tokens returning at once.
 const PROMPT_SHORT: usize = 64;
+
+/// Prefer separate workgroups when a single decoded token scans a long cache.
+const SPLIT_KV_MIN_CONTEXT: usize = 4096;
 
 /// The device and its kernels.
 struct Gpu {
@@ -161,23 +164,17 @@ pub struct VulkanState {
     /// Whether the tokens being run are a prompt's; see
     /// [`VulkanModel::set_prompt`].
     prompt: bool,
-    work: Work,
+    decode: Pass,
+    /// Alternate recordings of the decoder using its same work buffers.
+    split_decode: Option<SplitDecode>,
     layers: Vec<LayerState>,
-    /// The recorded pass, and the same with the logits of one head row
-    /// brought back.
-    step: Graph,
-    step_logits: Graph,
     /// Prompt passes, which the device may run with kernels written for
     /// many tokens at once, by rows, fewest first; none where it has no
     /// such kernels. Each has buffers of its own: a pass costs a little by
     /// the rows its buffers hold, which would slow every token decoded.
-    prompt_passes: Vec<PromptPass>,
-    /// Brings back the logits of every head row.
-    all_logits: Graph,
+    prompt_passes: Vec<Pass>,
     /// What a rollback runs, when a layer needs it.
     replay: Option<Graph>,
-    /// The pass cut before the last layer whose experts run on the CPU.
-    segments: Option<Segments>,
     /// Host copies of recurrent layers at earlier lengths, for the warm
     /// cache; see [`Model::mark`].
     marks: Vec<Mark>,
@@ -194,12 +191,62 @@ impl VulkanState {
     }
 }
 
-/// A prompt pass of some number of rows: its buffers, and its recorded
-/// pass without and with the logits of its last token brought back.
-struct PromptPass {
+struct SplitDecode {
+    greedy: Graph,
+    logits: Graph,
+    scratch_bytes: usize,
+}
+
+/// A pass's buffers and recordings for its possible outputs.
+struct Pass {
     work: Work,
-    step: Graph,
-    step_logits: Graph,
+    /// Command graphs up to each expert layer executed on the host.
+    segments: Option<Segments>,
+    state: Graph,
+    hidden: Graph,
+    last_logits: Graph,
+    /// The last-logit recording reuses the decoder's work buffers.
+    last_uses_decode: bool,
+    greedy: Graph,
+    /// Downloads the rows after the first, indexed by head row count minus two.
+    logits_tail: Vec<Option<Graph>>,
+    logits: Graph,
+}
+
+impl Pass {
+    fn launch_logits(
+        &mut self,
+        device: &Rc<Device>,
+        vocab: usize,
+        rows: usize,
+    ) -> kinetic_vulkan::Result<()> {
+        if rows == 1 {
+            return self.logits.launch();
+        }
+        let tail = &mut self.logits_tail[rows - 2];
+        let copy = match tail {
+            Some(copy) => copy,
+            None => {
+                let mut commands = Commands::new(device)?;
+                commands.download(
+                    &self.work.logits,
+                    vocab,
+                    &self.work.logits_host,
+                    vocab,
+                    (rows - 1) * vocab,
+                )?;
+                tail.insert(commands.finish()?)
+            }
+        };
+        self.logits.launch_then(copy)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    None,
+    Greedy,
+    Logits,
 }
 
 /// What a run produces besides the state it advances.
@@ -355,6 +402,11 @@ impl<'m> VulkanModel<'m> {
         state.prompt = prompt;
     }
 
+    /// Most tokens the model can process in one prompt pass.
+    pub fn prefill_batch(&self) -> usize {
+        self.prompt_batch
+    }
+
     /// The name of the device the model runs on.
     pub fn device_name(&self) -> &str {
         &self.name
@@ -400,13 +452,12 @@ impl<'m> VulkanModel<'m> {
             .slot_layers()
             .map(|l| l.new_state(dev, self.context, self.prompt_batch))
             .collect::<kinetic_vulkan::Result<Vec<_>>>()?;
-        let vocab = self.n_vocab();
-        let mut all_logits = Commands::new(dev)?;
-        all_logits.download(&work.logits, 0, &work.logits_host, 0, MAX_BATCH * vocab)?;
         let replay = match self.layers.iter().any(VulkanLayer::replays) {
             true => Some(self.record_replay(&work, &layers)?),
             false => None,
         };
+        let decode = self.record_pass(work, &layers, None)?;
+        let split_decode = self.record_split_decode(&decode.work, &layers)?;
         // A prompt pass wants the logits of its last token at most.
         let mut sizes = vec![self.prompt_batch];
         if self.prompt_batch > PROMPT_SHORT {
@@ -415,31 +466,18 @@ impl<'m> VulkanModel<'m> {
         let prompt_passes = match self.prompt_batch > MAX_BATCH && self.offload.is_none() {
             true => sizes
                 .into_iter()
-                .map(|rows| {
-                    let work = new_work(rows, 1)?;
-                    Ok(PromptPass {
-                        step: self.record(&work, &layers, false, true, None, None)?,
-                        step_logits: self.record(&work, &layers, true, true, None, None)?,
-                        work,
-                    })
-                })
+                .map(|rows| self.record_pass(new_work(rows, 1)?, &layers, Some(&decode.work)))
                 .collect::<kinetic_vulkan::Result<Vec<_>>>()?,
             false => Vec::new(),
         };
-        // Every variant of a pass is cut the same way; the first keeps its cuts.
-        let mut kept = self.segments_for(&work)?;
-        let cut = || self.segments_for(&work);
         Ok(VulkanState {
             pos: 0,
             checkpoint: None,
             prompt: false,
-            step: self.record(&work, &layers, false, false, None, kept.as_mut())?,
-            step_logits: self.record(&work, &layers, true, false, None, cut()?.as_mut())?,
+            decode,
+            split_decode,
             prompt_passes,
-            segments: kept,
-            all_logits: all_logits.finish()?,
             replay,
-            work,
             layers,
             marks: Vec::new(),
         })
@@ -465,25 +503,192 @@ impl<'m> VulkanModel<'m> {
             .iter()
             .map(|p| p.work.size_bytes())
             .sum();
-        state.work.size_bytes() + prompt + layers
+        let split = state
+            .split_decode
+            .as_ref()
+            .map_or(0, |pass| pass.scratch_bytes);
+        state.decode.work.size_bytes() + prompt + layers + split
     }
 
-    /// Records one pass: the batch and embeddings in, every layer, the
-    /// head and its greedy tokens, and the results out, with `logits` the
-    /// logits of the first head row too. With `trace`, a network's stream
-    /// after each of its layers is copied there too.
+    fn record_split_decode(
+        &self,
+        w: &Work,
+        states: &[LayerState],
+    ) -> kinetic_vulkan::Result<Option<SplitDecode>> {
+        if self.context < SPLIT_KV_MIN_CONTEXT || !self.matrix || self.offload.is_some() {
+            return Ok(None);
+        }
+        let heads = self
+            .layers
+            .iter()
+            .map(VulkanLayer::split_kv_heads)
+            .max()
+            .unwrap_or(0);
+        if heads == 0 {
+            return Ok(None);
+        }
+        let record = || -> kinetic_vulkan::Result<SplitDecode> {
+            let scratch = Rc::new(SplitKvScratch::new(
+                &self.gpu.device,
+                w.batch.rows(),
+                heads,
+            )?);
+            Ok(SplitDecode {
+                greedy: self.record(
+                    w,
+                    states,
+                    Head::Greedy,
+                    false,
+                    false,
+                    Some(&scratch),
+                    None,
+                    None,
+                )?,
+                logits: self.record(
+                    w,
+                    states,
+                    Head::Logits,
+                    false,
+                    false,
+                    Some(&scratch),
+                    None,
+                    None,
+                )?,
+                scratch_bytes: scratch.size_bytes(),
+            })
+        };
+        match record() {
+            Ok(pass) => Ok(Some(pass)),
+            Err(error) if error.out_of_memory() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn record_pass(
+        &self,
+        work: Work,
+        states: &[LayerState],
+        decode: Option<&Work>,
+    ) -> kinetic_vulkan::Result<Pass> {
+        let prompt = decode.is_some();
+        let last = self.layers.len() - 1;
+        let defer_output = self.network.is_none() && self.offload.is_none();
+        let defer_queries = defer_output && prompt && work.batch.rows() > PROMPT_SHORT;
+        let head_decode =
+            decode.filter(|_| defer_queries && matches!(&states[last], LayerState::Attention(_)));
+        let complete_layer = |work: &Work, c: &mut Commands| {
+            if !defer_output {
+                return Ok(());
+            }
+            c.set_prompt(prompt);
+            let layer = &self.layers[last];
+            if defer_queries {
+                layer.record_queries(&self.gpu, work, &states[last], c)?;
+            }
+            layer.record_output(
+                &self.gpu,
+                work,
+                &states[last],
+                &self.output_norm,
+                self.eps,
+                None,
+                c,
+            )
+        };
+        let mut hidden = Commands::new(&self.gpu.device)?;
+        complete_layer(&work, &mut hidden)?;
+        hidden.download(
+            work.h.values(),
+            0,
+            &work.hidden,
+            0,
+            work.batch.rows() * self.n_embd,
+        )?;
+        let mut last_logits = Commands::new(&self.gpu.device)?;
+        let scored = if let Some(decode) = head_decode {
+            // The state recording has filled the cache for every token.
+            // Continue the final layer on the one row whose logits we read.
+            decode.batch.record_upload(&mut last_logits)?;
+            self.gpu.kernels.copy_head_input(
+                &work.batch,
+                &work.x,
+                &work.h,
+                &decode.x,
+                &decode.h,
+                &mut last_logits,
+            )?;
+            decode
+        } else {
+            &work
+        };
+        complete_layer(scored, &mut last_logits)?;
+        self.record_head(scored, Head::Logits, &mut last_logits)?;
+        last_logits.download(&scored.logits, 0, &work.logits_host, 0, self.n_vocab())?;
+        // The recordings share their prefixes up to the same expert cuts.
+        let cuts = || self.segments_for(&work);
+        let mut segments = cuts()?;
+        let state = self.record(
+            &work,
+            states,
+            Head::None,
+            prompt,
+            defer_queries,
+            None,
+            None,
+            cuts()?.as_mut(),
+        )?;
+        let greedy = self.record(
+            &work,
+            states,
+            Head::Greedy,
+            prompt,
+            false,
+            None,
+            None,
+            segments.as_mut(),
+        )?;
+        let logits = self.record(
+            &work,
+            states,
+            Head::Logits,
+            prompt,
+            false,
+            None,
+            None,
+            cuts()?.as_mut(),
+        )?;
+        Ok(Pass {
+            state,
+            hidden: hidden.finish()?,
+            last_logits: last_logits.finish()?,
+            last_uses_decode: head_decode.is_some(),
+            greedy,
+            logits,
+            segments,
+            logits_tail: (1..work.batch.head_rows()).map(|_| None).collect(),
+            work,
+        })
+    }
+
+    /// Records the layers, the selected head output and the readback.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
         w: &Work,
         states: &[LayerState],
-        logits: bool,
+        head: Head,
         prompt: bool,
+        defer_queries: bool,
+        split: Option<&Rc<SplitKvScratch>>,
         trace: Option<&HostBuffer<f32>>,
         cuts: Option<&mut Segments>,
     ) -> kinetic_vulkan::Result<Graph> {
-        let (k, d) = (&self.gpu.kernels, self.n_embd);
+        let d = self.n_embd;
         let mut c = Commands::new(&self.gpu.device)?;
         c.set_prompt(prompt);
+        if let Some(scratch) = split {
+            c.set_split_kv(Rc::clone(scratch));
+        }
         let rows = w.batch.rows();
         c.independent(|c| {
             w.batch.record_upload(c)?;
@@ -500,29 +705,43 @@ impl<'m> VulkanModel<'m> {
                 cuts,
                 &mut c,
             )?,
-            None => self.record_layers(w, states, cuts, &mut c)?,
+            None => self.record_layers(
+                w,
+                states,
+                head == Head::None && self.offload.is_none(),
+                defer_queries,
+                cuts,
+                &mut c,
+            )?,
         }
+        if head == Head::None {
+            return c.finish();
+        }
+        self.record_head(w, head, &mut c)?;
+        let vocab = self.n_vocab();
+        c.independent(|c| {
+            c.download(w.h.values(), 0, &w.hidden, 0, rows * d)?;
+            match head {
+                Head::None => Ok(()),
+                Head::Greedy => c.download(&w.best, 0, &w.greedy, 0, w.greedy.len()),
+                Head::Logits => c.download(&w.logits, 0, &w.logits_host, 0, vocab),
+            }
+        })?;
+        c.finish()
+    }
+
+    fn record_head(&self, w: &Work, head: Head, c: &mut Commands) -> kinetic_vulkan::Result<()> {
+        let k = &self.gpu.kernels;
         let vocab = self.n_vocab();
         let out = Out {
             stride: vocab,
             offset: 0,
         };
-        k.gemv_rows(
-            &self.output,
-            &w.h,
-            &w.logits,
-            out,
-            Rows::Head,
-            &w.batch,
-            &mut c,
-        )?;
-        k.argmax(&w.batch, &w.logits, vocab, self.logit_cap, &w.best, &mut c)?;
-        c.download(w.h.values(), 0, &w.hidden, 0, rows * d)?;
-        c.download(&w.best, 0, &w.greedy, 0, w.greedy.len())?;
-        if logits {
-            c.download(&w.logits, 0, &w.logits_host, 0, vocab)?;
+        k.gemv_rows(&self.output, &w.h, &w.logits, out, Rows::Head, &w.batch, c)?;
+        if head == Head::Greedy {
+            k.argmax(&w.batch, &w.logits, vocab, self.logit_cap, &w.best, c)?;
         }
-        c.finish()
+        Ok(())
     }
 
     /// Records the layers of a model on one residual stream, from the
@@ -532,6 +751,8 @@ impl<'m> VulkanModel<'m> {
         &self,
         w: &Work,
         states: &[LayerState],
+        state_only: bool,
+        defer_queries: bool,
         mut cuts: Option<&mut Segments>,
         c: &mut Commands,
     ) -> kinetic_vulkan::Result<()> {
@@ -550,9 +771,14 @@ impl<'m> VulkanModel<'m> {
             c,
         )?;
         for (i, (layer, state)) in self.layers.iter().zip(states).enumerate() {
-            let next = self.layers.get(i + 1).map_or(&self.output_norm, norm);
-            let cut = cuts.as_deref_mut().map(|s| (s, i));
-            layer.record(&self.gpu, w, state, next, self.eps, cut, c)?;
+            let next = self.layers.get(i + 1);
+            if state_only && next.is_none() {
+                layer.record_state(&self.gpu, w, state, defer_queries, c)?;
+            } else {
+                let norm = next.map_or(&self.output_norm, norm);
+                let cut = cuts.as_deref_mut().map(|s| (s, i));
+                layer.record(&self.gpu, w, state, norm, self.eps, cut, c)?;
+            }
         }
         Ok(())
     }
@@ -571,7 +797,7 @@ impl<'m> VulkanModel<'m> {
         let mut state = self.new_state()?;
         self.check(&state, tokens)?;
         let (n, d) = (tokens.len(), self.n_embd);
-        let w = &mut state.work;
+        let w = &mut state.decode.work;
         let len = w.batch.rows() * d;
         let layers = network.layer_steps();
         let trace = HostBuffer::new(&self.gpu.device, layers * len)?;
@@ -584,7 +810,16 @@ impl<'m> VulkanModel<'m> {
             &mut w.embedded.as_mut_slice()[..n * d],
         );
         let mut cuts = self.segments_for(w)?;
-        let graph = self.record(w, &state.layers, false, false, Some(&trace), cuts.as_mut())?;
+        let graph = self.record(
+            w,
+            &state.layers,
+            Head::None,
+            false,
+            false,
+            None,
+            Some(&trace),
+            cuts.as_mut(),
+        )?;
         if let (Some(o), Some(s)) = (&self.offload, &mut cuts) {
             o.run(&self.gpu, &self.layers, s, w, n)?;
         }
@@ -615,7 +850,7 @@ impl<'m> VulkanModel<'m> {
         tokens: &[u32],
         all_logits: bool,
     ) -> kinetic_vulkan::Result<Forward> {
-        let out = self.forward(state, tokens, all_logits, true)?;
+        let out = self.forward(state, tokens, all_logits, Head::Logits, true)?;
         Ok(Forward {
             logits: out.logits,
             hidden: out.hidden,
@@ -631,7 +866,7 @@ impl<'m> VulkanModel<'m> {
         tokens: &[u32],
         all_rows: bool,
     ) -> kinetic_vulkan::Result<(Vec<u32>, Vec<f32>)> {
-        let out = self.forward(state, tokens, all_rows, false)?;
+        let out = self.forward(state, tokens, all_rows, Head::Greedy, true)?;
         Ok((out.greedy, out.hidden))
     }
 
@@ -645,7 +880,7 @@ impl<'m> VulkanModel<'m> {
         tokens: &[u32],
         all_rows: bool,
     ) -> kinetic_vulkan::Result<Forward> {
-        let out = self.forward(state, tokens, all_rows, false)?;
+        let out = self.forward(state, tokens, all_rows, Head::Greedy, true)?;
         let vocab = self.n_vocab();
         let mut logits = vec![f32::NEG_INFINITY; out.greedy.len() * vocab];
         for (row, (&t, &v)) in out.greedy.iter().zip(&out.top).enumerate() {
@@ -655,6 +890,35 @@ impl<'m> VulkanModel<'m> {
             logits,
             hidden: out.hidden,
         })
+    }
+
+    /// Advances the sequence and returns the normalized hidden state of every token.
+    pub fn advance(
+        &self,
+        state: &mut VulkanState,
+        tokens: &[u32],
+    ) -> kinetic_vulkan::Result<Vec<f32>> {
+        Ok(self.forward(state, tokens, false, Head::None, true)?.hidden)
+    }
+
+    /// Advances the sequence, leaving its outputs on the device.
+    pub fn advance_state(
+        &self,
+        state: &mut VulkanState,
+        tokens: &[u32],
+    ) -> kinetic_vulkan::Result<()> {
+        self.forward(state, tokens, false, Head::None, false)
+            .map(|_| ())
+    }
+
+    fn last_logits(
+        &self,
+        state: &mut VulkanState,
+        tokens: &[u32],
+    ) -> kinetic_vulkan::Result<Vec<f32>> {
+        Ok(self
+            .forward(state, tokens, false, Head::Logits, false)?
+            .logits)
     }
 
     /// Marks the current length so a later [`VulkanModel::rollback`] can
@@ -680,7 +944,7 @@ impl<'m> VulkanModel<'m> {
             "cannot keep more tokens than were run"
         );
         if let Some(replay) = state.replay.as_ref().filter(|_| keep > 0) {
-            state.work.batch.set_replay(start, start + keep)?;
+            state.decode.work.batch.set_replay(start, start + keep)?;
             replay.launch()?;
         }
         state.pos = start + keep;
@@ -713,17 +977,17 @@ impl<'m> VulkanModel<'m> {
         state: &mut VulkanState,
         tokens: &[u32],
         all_rows: bool,
-        logits: bool,
+        output: Head,
+        read_hidden: bool,
     ) -> kinetic_vulkan::Result<Output> {
         self.check(state, tokens)?;
         let (d, vocab) = (self.n_embd, self.n_vocab());
         let mut out = Output {
             greedy: Vec::new(),
             top: Vec::new(),
-            hidden: Vec::with_capacity(tokens.len() * d),
+            hidden: Vec::with_capacity(if read_hidden { tokens.len() * d } else { 0 }),
             logits: Vec::new(),
         };
-        let mut done = 0;
         let mut rest = tokens;
         while !rest.is_empty() {
             // Tokens whose rows are not each wanted, and that no draft may
@@ -746,10 +1010,10 @@ impl<'m> VulkanModel<'m> {
             });
             let chunk;
             (chunk, rest) = rest.split_at(n);
-            let head: Range<usize> = match (all_rows, done + n == tokens.len()) {
-                (true, _) => 0..n,
-                (false, true) => n - 1..n,
-                (false, false) => n..n,
+            let head: Range<usize> = match (output, all_rows, rest.is_empty()) {
+                (Head::None, _, _) | (_, false, false) => n..n,
+                (_, true, _) => 0..n,
+                (_, false, true) => n - 1..n,
             };
             // the smallest prompt pass that holds them
             let pass = prompt
@@ -760,36 +1024,64 @@ impl<'m> VulkanModel<'m> {
                         .find(|p| p.work.batch.rows() >= n)
                 })
                 .flatten();
-            let (w, step, step_logits) = match pass {
-                Some(p) => (&mut p.work, &p.step, &p.step_logits),
-                None => (&mut state.work, &state.step, &state.step_logits),
+            let (pass, head_batch) = match pass {
+                Some(pass) => (pass, Some(&mut state.decode.work.batch)),
+                None => (&mut state.decode, None),
             };
+            let w = &mut pass.work;
             w.batch.set(n, state.pos, head.clone(), state.checkpoint)?;
             self.ropes.fill(&mut w.batch, state.pos, n);
             let x = &mut w.embedded.as_mut_slice()[..n * d];
             embed_into(&self.embd, self.embd_scale, chunk, x);
-            if let (Some(o), Some(s)) = (&self.offload, &mut state.segments) {
+            if let (Some(o), Some(s)) = (&self.offload, &mut pass.segments) {
                 o.run(&self.gpu, &self.layers, s, w, n)?;
             }
-            let one = logits && head.len() == 1;
-            match one {
-                true => step_logits.launch()?,
-                false => step.launch()?,
+            let split = state.split_decode.as_ref().filter(|_| {
+                !prompt
+                    && n == 1
+                    && head.len() == 1
+                    && state.checkpoint.is_none()
+                    && state.pos + 1 >= SPLIT_KV_MIN_CONTEXT
+            });
+            let split_graph = split.and_then(|pass| match output {
+                Head::Greedy => Some(&pass.greedy),
+                Head::Logits => Some(&pass.logits),
+                Head::None => None,
+            });
+            if let Some(graph) = split_graph {
+                graph.launch()?;
+            } else {
+                match (head.len(), output, read_hidden) {
+                    (0, _, false) => pass.state.launch()?,
+                    (0, _, true) => pass.state.launch_then(&pass.hidden)?,
+                    (1, Head::Logits, false) => {
+                        if let Some(batch) = head_batch.filter(|_| pass.last_uses_decode) {
+                            let pos = state.pos + head.start;
+                            batch.set(1, pos, 0..1, None)?;
+                            self.ropes.fill(batch, pos, 1);
+                        }
+                        pass.state.launch_then(&pass.last_logits)?;
+                    }
+                    (rows, Head::Logits, _) => pass.launch_logits(&self.gpu.device, vocab, rows)?,
+                    _ => pass.greedy.launch()?,
+                }
             }
-            for pair in w.greedy.as_slice()[..2 * head.len()].chunks_exact(2) {
-                out.greedy.push(pair[0]);
-                out.top.push(f32::from_bits(pair[1]));
+
+            let w = &pass.work;
+            if output == Head::Greedy {
+                for pair in w.greedy.as_slice()[..2 * head.len()].chunks_exact(2) {
+                    out.greedy.push(pair[0]);
+                    out.top.push(f32::from_bits(pair[1]));
+                }
             }
-            out.hidden.extend_from_slice(&w.hidden.as_slice()[..n * d]);
-            if logits && head.len() > 1 {
-                state.all_logits.launch()?;
+            if read_hidden {
+                out.hidden.extend_from_slice(&w.hidden.as_slice()[..n * d]);
             }
-            if logits {
+            if output == Head::Logits {
                 let rows = &w.logits_host.as_slice()[..head.len() * vocab];
                 out.logits.extend_from_slice(rows);
             }
             state.pos += n;
-            done += n;
         }
         Ok(out)
     }

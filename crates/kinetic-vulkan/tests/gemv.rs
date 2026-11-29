@@ -7,8 +7,9 @@ use std::rc::Rc;
 use half::f16;
 use kinetic_quant::{dequantize, Matrix, TensorType};
 use kinetic_vulkan::{
-    Batch, Commands, Device, DeviceBuffer, DeviceMatrix, Error, Gating, GemvInput, Glu, Instance,
-    Kernels, Out, Rows,
+    AttentionGate, AttentionShape, Batch, Commands, DeltaShape, DeltaState, DeltaWeights, Device,
+    DeviceBuffer, DeviceMatrix, Error, Gating, GemvInput, Glu, Instance, Kernels, KvCache,
+    MatrixScratch, Out, QkvConsts, Rows, SplitKvScratch,
 };
 
 struct Gpu {
@@ -667,6 +668,43 @@ fn check_matrix_pass(
         commands.submit().unwrap();
         let y = y.to_vec().unwrap();
 
+        if held > 64 {
+            let scratch = MatrixScratch::new(&gpu.device, cols, held).unwrap();
+            let offsets = [3, rows + 6];
+            let stride = 2 * rows + 10;
+            let grouped =
+                DeviceBuffer::from_slice(&gpu.device, &vec![-7.5f32; held * stride]).unwrap();
+            let mut commands = Commands::new(&gpu.device).unwrap();
+            commands.set_prompt(true);
+            batch.record_upload(&mut commands).unwrap();
+            gpu.kernels
+                .gemv_projections(
+                    &offsets.map(|at| (&w, at)),
+                    &input,
+                    &grouped,
+                    stride,
+                    &batch,
+                    Some(&scratch),
+                    &mut commands,
+                )
+                .unwrap();
+            commands.submit().unwrap();
+            let grouped = grouped.to_vec().unwrap();
+            for (t, row) in grouped.chunks_exact(stride).enumerate() {
+                for (i, value) in row.iter().enumerate() {
+                    let expected = offsets
+                        .into_iter()
+                        .find(|&at| (at..at + rows).contains(&i) && t < tokens)
+                        .map_or(-7.5, |at| y[t * out.stride + out.offset + i - at]);
+                    assert_eq!(
+                        value.to_bits(),
+                        expected.to_bits(),
+                        "{name}: packed {ty} token {t} slot {i}"
+                    );
+                }
+            }
+        }
+
         let mut worst = 0.0f64;
         let mut row = vec![0.0; cols];
         for r in 0..rows {
@@ -708,6 +746,12 @@ fn check_matrix_pass(
 fn q8_0_matrix_pass_matches_reference() {
     check_matrix_pass(TensorType::Q8_0, 37, 2 * 256, 32, 21, false);
     check_matrix_pass(TensorType::Q8_0, 128, 3 * 256, 160, 130, false);
+    // The CM2 workgroup path takes a partial final token tile and the same
+    // power-of-two input scaling as the KHR matrix pass.
+    check_matrix_pass(TensorType::Q8_0, 128, 2048, 160, 130, true);
+    // The packed narrow pass has partial weight and token tiles and must
+    // match the wider unpacked pass, including tokens scaled to fit f16.
+    check_matrix_pass(TensorType::Q8_0, 29, 3 * 256, 160, 130, true);
 }
 
 /// Inputs past f16's range are scaled into it, not turned to infinity.
@@ -720,6 +764,7 @@ fn matrix_passes_take_inputs_past_f16() {
         TensorType::Q6K,
     ] {
         check_matrix_pass(ty, 64, 2 * 256, 64, 40, true);
+        check_matrix_pass(ty, 65, 2 * 256, 160, 100, true);
     }
 }
 
@@ -787,5 +832,307 @@ fn a_buffer_past_the_device_limit_does_not_fit() {
             Ok(_) => panic!("a buffer of {len} f32 past a limit of {limit} bytes"),
         }
         assert!(!Error::Shape("x".into()).does_not_fit());
+    }
+}
+
+#[test]
+fn sliding_attention_matches_contiguous_cache() {
+    for gpu in gpus() {
+        let positions = 20;
+        let mut rng = Lcg(1);
+        for (window, n_head, n_head_kv, head_dim) in [
+            (1, 2, 1, 64),
+            (3, 2, 1, 64),
+            (6, 2, 1, 64),
+            (9, 4, 2, 256),
+            (6, 6, 2, 256),
+        ] {
+            let shape = AttentionShape {
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_dims: 0,
+                rope_adjacent: false,
+                norm_after_rope: false,
+                gate: AttentionGate::None,
+                window: Some(window),
+                scale: 0.125,
+                eps: 1e-5,
+            };
+            let ring = KvCache::new(&gpu.device, &shape, positions, 1).unwrap();
+            let full = KvCache::new(&gpu.device, &shape, positions, positions).unwrap();
+            assert_eq!(ring.slots(), window + 1);
+            assert_eq!(full.slots(), positions);
+
+            let mut batch = Batch::new(&gpu.device, 1, 0, positions, 0).unwrap();
+            let mut qkv = DeviceBuffer::new(&gpu.device, shape.qkv_len()).unwrap();
+            let constants = DeviceBuffer::from_slice(&gpu.device, &[0.0]).unwrap();
+            let consts = QkvConsts {
+                data: &constants,
+                q_norm: None,
+                k_norm: None,
+                bias: None,
+            };
+            let out = GemvInput::batch(&gpu.device, shape.n_head * shape.head_dim, 1).unwrap();
+
+            for pos in 0..positions {
+                let input: Vec<_> = (0..shape.qkv_len()).map(|_| rng.f32()).collect();
+                batch.set(1, pos, 0..0, None).unwrap();
+                let mut attend = |cache, prompt| {
+                    qkv.copy_from(&input).unwrap();
+                    let mut commands = Commands::new(&gpu.device).unwrap();
+                    commands.set_prompt(prompt);
+                    batch.record_upload(&mut commands).unwrap();
+                    gpu.kernels
+                        .attention(&batch, &shape, &qkv, &consts, 0, cache, &out, &mut commands)
+                        .unwrap();
+                    commands.submit().unwrap();
+                    out.values().to_vec().unwrap()
+                };
+                let contiguous = attend(&full, false);
+                assert!(contiguous.iter().any(|&v| v != 0.0));
+                for prompt in [false, true] {
+                    let wrapped = attend(&ring, prompt);
+                    for (i, (&a, &b)) in wrapped.iter().zip(&contiguous).enumerate() {
+                        assert!(b.is_finite());
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{head_dim} wide heads, window {window}, position {pos}, prompt {prompt}, element {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_prompt_attention_matches_single_queries() {
+    for gpu in gpus() {
+        if !gpu.kernels.matrix() {
+            continue;
+        }
+        for n_head in [4, 6] {
+            let dev = &gpu.device;
+            let rows = 80;
+            let tokens = 73;
+            let start = 509;
+            let positions = start + rows;
+            let shape = AttentionShape {
+                n_head,
+                n_head_kv: 2,
+                head_dim: 256,
+                rope_dims: 0,
+                rope_adjacent: false,
+                norm_after_rope: false,
+                gate: AttentionGate::PerValue,
+                window: None,
+                scale: 0.0625,
+                eps: 1e-5,
+            };
+            let mut rng = Lcg(317);
+            let mut cache = KvCache::new(dev, &shape, positions, rows).unwrap();
+            let mut plane = || {
+                (0..positions * shape.kv_dim())
+                    .map(|_| f16::from_f32(rng.f32()).to_bits())
+                    .collect::<Vec<_>>()
+            };
+            cache.load(0, &plane(), &plane()).unwrap();
+            let values: Vec<f32> = (0..rows * shape.qkv_len()).map(|_| rng.f32()).collect();
+            let qkv = DeviceBuffer::from_slice(dev, &values).unwrap();
+            let width = shape.n_head * shape.head_dim;
+            let out = GemvInput::batch(dev, width, rows).unwrap();
+            let mut batch = Batch::new(dev, rows, 0, positions, 0).unwrap();
+            batch.set(tokens, start, 0..0, None).unwrap();
+
+            let split_scratch = Rc::new(SplitKvScratch::new(dev, rows, n_head).unwrap());
+            let run = |shape, prompt, split| {
+                let mut commands = Commands::new(dev).unwrap();
+                commands.set_prompt(prompt);
+                if split {
+                    commands.set_split_kv(Rc::clone(&split_scratch));
+                }
+                batch.record_upload(&mut commands).unwrap();
+                gpu.kernels
+                    .attend_prepared(&batch, shape, &qkv, &cache, &out, &mut commands)
+                    .unwrap();
+                commands.submit().unwrap();
+                out.values().to_vec().unwrap()[..tokens * width].to_vec()
+            };
+            let window = AttentionShape {
+                window: Some(positions),
+                ..shape.clone()
+            };
+            let single = run(&shape, false, false);
+            let grouped = run(&window, true, false);
+            let paired = run(&shape, true, false);
+            let split = run(&shape, false, true);
+            for (kind, got) in [("grouped", grouped), ("paired", paired), ("split", split)] {
+                for (i, (&a, b)) in single.iter().zip(got).enumerate() {
+                    assert!(a.is_finite());
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{kind} attention with {n_head} heads at element {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn delta_journal_mask_matches_modulo_through_replay() {
+    for gpu in gpus() {
+        check_delta_journal_mask(&gpu, 4, 8, 30, 2);
+        // Prepared prompt passes use the paired rule for power-of-two journal
+        // sizes. The drafts wrap the journal and span a partial tile.
+        check_delta_journal_mask(&gpu, 128, 128, 126, 7);
+    }
+}
+
+fn check_delta_journal_mask(gpu: &Gpu, rows: usize, slots: usize, checkpoint: usize, draft: usize) {
+    let shape = DeltaShape {
+        n_k_heads: 2,
+        n_v_heads: 3,
+        head_k_dim: 128,
+        head_v_dim: 32,
+        conv_taps: 3,
+        eps: 1e-5,
+    };
+    let dev = &gpu.device;
+    let k = &gpu.kernels;
+    let mut batch = Batch::new(dev, rows, 0, checkpoint + rows, 0).unwrap();
+    let masked = DeltaState::new(dev, &shape, slots).unwrap();
+    let modulo = DeltaState::new(dev, &shape, slots + 1).unwrap();
+    let mut proj = DeviceBuffer::new(dev, rows * shape.proj_len()).unwrap();
+    let rec = DeviceBuffer::new(dev, rows * shape.value_dim()).unwrap();
+    let out = GemvInput::batch(dev, shape.value_dim(), rows).unwrap();
+    let conv =
+        DeviceBuffer::from_slice(dev, &vec![0.25; shape.channels() * shape.conv_taps]).unwrap();
+    let heads = DeviceBuffer::from_slice(dev, &[0.0, 0.1, 0.2, -0.05, -0.11, -0.13]).unwrap();
+    let norm = DeviceBuffer::from_slice(dev, &[1.0; 32]).unwrap();
+    let weights = DeltaWeights {
+        conv: &conv,
+        heads: &heads,
+        norm: &norm,
+    };
+    let record = |state| {
+        let mut c = Commands::new(dev).unwrap();
+        c.set_prompt(true);
+        batch.record_upload(&mut c).unwrap();
+        k.delta_net(&batch, &shape, &proj, &weights, state, &rec, &out, &mut c)
+            .unwrap();
+        c.finish().unwrap()
+    };
+    let masked_pass = record(&masked);
+    let modulo_pass = record(&modulo);
+    let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let mut rng = Lcg(29);
+    let mut check_pass = |pos, n, since| {
+        batch.set(n, pos, 0..0, since).unwrap();
+        let input: Vec<_> = (0..proj.len()).map(|_| rng.f32()).collect();
+        proj.copy_from(&input).unwrap();
+        masked_pass.launch().unwrap();
+        let actual = bits(rec.to_vec().unwrap());
+        modulo_pass.launch().unwrap();
+        assert_eq!(actual, bits(rec.to_vec().unwrap()), "position {pos}");
+    };
+    for pos in (0..checkpoint).step_by(rows) {
+        check_pass(pos, rows.min(checkpoint - pos), None);
+    }
+    for pos in [checkpoint, checkpoint + draft] {
+        check_pass(pos, draft, Some(checkpoint));
+    }
+    batch
+        .set_replay(checkpoint, checkpoint + draft + 1)
+        .unwrap();
+    for state in [&masked, &modulo] {
+        let mut c = Commands::new(dev).unwrap();
+        batch.record_upload(&mut c).unwrap();
+        k.delta_replay(&batch, &shape, state, &rec, &mut c).unwrap();
+        c.submit().unwrap();
+    }
+    assert_eq!(bits(masked.save().unwrap()), bits(modulo.save().unwrap()));
+}
+
+#[test]
+fn packed_cache_matches_planar_with_a_different_head_width() {
+    for gpu in gpus() {
+        let shape = AttentionShape {
+            n_head: 4,
+            n_head_kv: 2,
+            head_dim: 128,
+            rope_dims: 0,
+            rope_adjacent: false,
+            norm_after_rope: false,
+            gate: AttentionGate::None,
+            window: None,
+            scale: 0.125,
+            eps: 1e-5,
+        };
+        let wide = AttentionShape {
+            n_head: 2,
+            n_head_kv: 1,
+            head_dim: 256,
+            ..shape.clone()
+        };
+        let dev = &gpu.device;
+        let positions = 6;
+        let pos = positions - 1;
+        let mut packed = KvCache::new(dev, &wide, positions, 1).unwrap();
+        let mut planar = KvCache::new(dev, &shape, positions, 1).unwrap();
+        let mut rng = Lcg(38);
+        let keys: Vec<_> = (0..pos * shape.kv_dim())
+            .map(|_| f16::from_f32(rng.f32()).to_bits())
+            .collect();
+        let values: Vec<_> = (0..keys.len())
+            .map(|_| f16::from_f32(rng.f32()).to_bits())
+            .collect();
+        let updated = [0x3c00, 0x3800];
+        for cache in [&mut packed, &mut planar] {
+            cache.load(0, &keys, &values).unwrap();
+            assert_eq!(cache.save(0..pos).unwrap(), (keys.clone(), values.clone()));
+            cache.load(1, &updated, &[]).unwrap();
+            let (k, v) = cache.save(1..2).unwrap();
+            let stride = shape.kv_dim();
+            assert_eq!(k[..2], updated);
+            assert_eq!(k[2..], keys[stride + 2..2 * stride]);
+            assert_eq!(v, values[stride..2 * stride]);
+        }
+
+        let mut batch = Batch::new(dev, 1, 0, positions, 0).unwrap();
+        batch.set(1, pos, 0..0, None).unwrap();
+        let input: Vec<_> = (0..shape.qkv_len()).map(|_| rng.f32()).collect();
+        let mut qkv = DeviceBuffer::new(dev, input.len()).unwrap();
+        let constants = DeviceBuffer::from_slice(dev, &[0.0]).unwrap();
+        let consts = QkvConsts {
+            data: &constants,
+            q_norm: None,
+            k_norm: None,
+            bias: None,
+        };
+        let out = GemvInput::batch(dev, shape.n_head * shape.head_dim, 1).unwrap();
+        let mut attend = |cache| {
+            qkv.copy_from(&input).unwrap();
+            let mut commands = Commands::new(dev).unwrap();
+            batch.record_upload(&mut commands).unwrap();
+            gpu.kernels
+                .attention(&batch, &shape, &qkv, &consts, 0, cache, &out, &mut commands)
+                .unwrap();
+            commands.submit().unwrap();
+            out.values()
+                .to_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(attend(&packed), attend(&planar));
+        assert_eq!(
+            packed.save(0..positions).unwrap(),
+            planar.save(0..positions).unwrap()
+        );
     }
 }

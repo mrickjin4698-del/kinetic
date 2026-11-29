@@ -52,19 +52,20 @@ fn main(
         return;
     }
     let n = shape.blocks_per_row;
-    let total = shape.count * shape.rows * n;
-    let first = (expert * shape.rows + row) * n;
+    let rows = shape.count * shape.rows;
+    let total = rows * n;
+    let weights = weight_row(expert * shape.rows + row, rows, n);
     let xb = job / shape.per_input * n;
     let part = lane % LANES;
     let step = 32u / LANES;
     var sum = 0.0;
     var b = lane / LANES;
     for (; b + step < n; b += 2u * step) {
-        sum += block_dot(total, first + b, xb + b, part)
-            + block_dot(total, first + b + step, xb + b + step, part);
+        sum += block_dot(total, weights.x + b * weights.y, xb + b, part)
+            + block_dot(total, weights.x + (b + step) * weights.y, xb + b + step, part);
     }
     if b < n {
-        sum += block_dot(total, first + b, xb + b, part);
+        sum += block_dot(total, weights.x + b * weights.y, xb + b, part);
     }
     sum = subgroupAdd(sum);
     if shape.scaled != 0u {
