@@ -512,43 +512,42 @@ fn situ_matches_the_host() {
     }
 }
 
-/// A capped head: the greedy token of the capped logits, which are left
-/// capped for the host to read.
 #[test]
-fn argmax_caps_the_logits() {
-    let (vocab, cap) = (1000, 30.0f32);
+fn argmax_only_caps_positive_limits() {
+    let vocab = 1000;
     for gpu in gpus() {
         let mut rng = Lcg(13);
-        let logits: Vec<f32> = (0..2 * vocab).map(|_| rng.f32() * 80.0).collect();
-        let device_logits = DeviceBuffer::from_slice(&gpu.device, &logits).unwrap();
+        let mut logits: Vec<f32> = (0..2 * vocab).map(|_| rng.f32() * 80.0).collect();
+        logits[7] = 128.0;
+        logits[258] = 128.0;
         let best = DeviceBuffer::new(&gpu.device, 4).unwrap();
         let mut batch = Batch::new(&gpu.device, 2, 2, 64, 0).unwrap();
         batch.set(2, 0, 0..2, None).unwrap();
-        let mut commands = Commands::new(&gpu.device).unwrap();
-        batch.record_upload(&mut commands).unwrap();
-        gpu.kernels
-            .argmax(
-                &batch,
-                &device_logits,
-                vocab,
-                Some(cap),
-                &best,
-                &mut commands,
-            )
-            .unwrap();
-        commands.submit().unwrap();
-        let (capped, best) = (device_logits.to_vec().unwrap(), best.to_vec().unwrap());
-        for (i, (&l, &c)) in logits.iter().zip(&capped).enumerate() {
-            let want = cap * (l / cap).tanh();
-            assert!((c - want).abs() <= 1e-5 * cap, "{i}: {c} against {want}");
-        }
-        for (row, l) in capped.chunks_exact(vocab).enumerate() {
-            let top = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let at = l.iter().position(|&v| v == top).unwrap();
-            assert_eq!(
-                (best[2 * row], f32::from_bits(best[2 * row + 1])),
-                (at as u32, top)
-            );
+        for cap in [None, Some(0.0), Some(-1.0), Some(30.0)] {
+            let device_logits = DeviceBuffer::from_slice(&gpu.device, &logits).unwrap();
+            let mut commands = Commands::new(&gpu.device).unwrap();
+            batch.record_upload(&mut commands).unwrap();
+            gpu.kernels
+                .argmax(&batch, &device_logits, vocab, cap, &best, &mut commands)
+                .unwrap();
+            commands.submit().unwrap();
+            let (scored, best) = (device_logits.to_vec().unwrap(), best.to_vec().unwrap());
+            for (i, (&l, &s)) in logits.iter().zip(&scored).enumerate() {
+                if let Some(cap) = cap.filter(|&cap| cap > 0.0) {
+                    let want = cap * (l / cap).tanh();
+                    assert!((s - want).abs() <= 1e-5 * cap, "{i}: {s} against {want}");
+                } else {
+                    assert_eq!(s.to_bits(), l.to_bits());
+                }
+            }
+            for (row, l) in scored.chunks_exact(vocab).enumerate() {
+                let top = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let at = l.iter().position(|&v| v == top).unwrap();
+                assert_eq!(
+                    (best[2 * row], best[2 * row + 1]),
+                    (at as u32, top.to_bits())
+                );
+            }
         }
     }
 }

@@ -24,18 +24,27 @@ impl Kernels {
                 "argmax of {rows} rows of {vocab} logits"
             )));
         }
-        // SAFETY: matches argmax.wgsl: the batch, logits and output at
-        // bindings 0..2, then the vocabulary size and the cap; both buffers
-        // hold the head's rows, checked above.
+        let cap = cap.unwrap_or(0.0);
+        let push = [vocab as u32, cap.to_bits()];
+        // Uncapped heads only read logits, with no soft-capping branch
+        // inside the vocabulary scan.
+        let (kernel, shape) = if cap > 0.0 {
+            (&self.argmax_capped, &push[..])
+        } else {
+            (&self.argmax, &push[..1])
+        };
+        // SAFETY: both argmax kernels bind the batch, logits and output at
+        // 0..2 and take the vocabulary size, followed by the cap in the
+        // capped kernel. Both buffers hold the head's rows, checked above.
         unsafe {
             commands.dispatch(
-                &self.argmax,
+                kernel,
                 &[
                     batch.device().allocation(),
                     logits.allocation(),
                     best.allocation(),
                 ],
-                &[vocab as u32, cap.unwrap_or(0.0).to_bits()],
+                shape,
                 [rows.max(1) as u32, 1, 1],
             )
         };
