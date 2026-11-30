@@ -450,9 +450,22 @@ fn tool_calls_stream_as_deltas() {
         .flatten()
         .collect();
     let expected = &plain["choices"][0]["message"]["tool_calls"];
-    assert_eq!(calls.len(), expected.as_array().unwrap().len());
-    assert_eq!(calls[0]["index"], 0);
-    assert_eq!(calls[0]["function"], expected[0]["function"]);
+    let starts: Vec<_> = calls.iter().filter(|call| call["id"].is_string()).collect();
+    assert_eq!(starts.len(), expected.as_array().unwrap().len());
+    for (index, (start, original)) in starts.iter().zip(expected.as_array().unwrap()).enumerate() {
+        assert_eq!(start["index"], index);
+        assert_eq!(start["function"]["name"], original["function"]["name"]);
+        let arguments: String = calls
+            .iter()
+            .filter(|call| call["index"] == index)
+            .filter_map(|call| call["function"]["arguments"].as_str())
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            serde_json::from_str::<Value>(original["function"]["arguments"].as_str().unwrap())
+                .unwrap()
+        );
+    }
     let last = &chunks.last().unwrap()["choices"][0];
     assert_eq!(last["finish_reason"], "tool_calls");
     let text: String = chunks

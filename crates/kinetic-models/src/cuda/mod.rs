@@ -284,6 +284,11 @@ impl CudaState {
     pub fn forget_marks(&mut self) {
         self.marks.clear();
     }
+
+    /// Keeps only rewind points at or after the beginning of a recent suffix.
+    pub fn forget_marks_before(&mut self, pos: usize) {
+        self.marks.retain(|mark| mark.pos >= pos);
+    }
 }
 
 /// A recorded one-token step and the host buffers it leaves its greedy

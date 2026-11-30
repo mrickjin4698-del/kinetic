@@ -163,10 +163,12 @@ with role `tool`, and the model answers from them:
 ```
 
 Give the assistant message's `content` as a string, `""` when it has only
-calls; some chat templates fail on a `null` content. Streamed, text before the
-calls comes as it is written and the calls arrive whole in one
-`delta.tool_calls` chunk, numbered by `index`. Kinetic reads the call
-formats of Qwen3.5, Qwen3, LFM3, LFM2, Llama 3 and Mistral models.
+calls. Some chat templates fail on a `null` content. Streaming Chat Completions
+send `delta.tool_calls` indexed by `index`. XML calls send the name when it
+arrives and append JSON argument fragments as values are decoded. JSON calls
+inside `<tool_call>` are emitted when their block closes. Consumers should
+assemble each argument string and wait for the final finish reason before
+executing a call. Kinetic also reads the call formats of LFM2, Llama 3 and Mistral.
 
 `"tool_choice": "required"` and `{"type": "function", "function": {"name":
 "get_weather"}}` hold the reply to calls with a grammar in the chat
@@ -364,6 +366,11 @@ the new tokens run, and any prompt that starts like an earlier one resumes
 from where that one's state was kept, when that is faster than recomputing
 it (see [Warm Start](how-it-is-fast.md#warm-start)). `cached_tokens` in the
 usage says how many prompt tokens were reused.
+
+CUDA slots keep up to four recent rewind points on the 32-token prefill grid
+so an edit near the end of a prompt can keep more of the prefix. Streaming Chat
+Completions send SSE keep-alive comments while queued or preparing the prompt.
+A disconnected stream stops cooperatively between prefill batches.
 
 ## Ollama API
 

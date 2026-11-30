@@ -291,7 +291,21 @@ impl<'m> Warm<'m> {
     /// states must give the same results as the ones cached here, which
     /// is what [`device_id`] keeps apart.
     pub fn prefill_on<R: Runner>(&mut self, runner: &R, prompt: &[u32]) -> Prefill<R::State> {
+        self.prefill_on_while(runner, prompt, &|| true)
+            .expect("uninterruptible prefill")
+    }
+
+    /// Prefills one batch at a time while the request still has a consumer.
+    pub fn prefill_on_while<R: Runner>(
+        &mut self,
+        runner: &R,
+        prompt: &[u32],
+        live: &dyn Fn() -> bool,
+    ) -> Option<Prefill<R::State>> {
         assert!(!prompt.is_empty(), "empty prompt");
+        if !live() {
+            return None;
+        }
         let start = Instant::now();
         let disk = self
             .disk
@@ -316,18 +330,18 @@ impl<'m> Warm<'m> {
                     // Lets the entry this one grows from be dropped as covered.
                     runner.mark(&mut state);
                 }
-                let logits = self.run(runner, &mut state, &prompt[hit..], branch);
+                let logits = self.run(runner, &mut state, &prompt[hit..], branch, live)?;
                 self.rate = run.elapsed().as_secs_f64() / (prompt.len() - hit) as f64;
                 logits
             }
         };
-        Prefill {
+        Some(Prefill {
             state,
             logits,
             hit,
             elapsed: start.elapsed(),
             saved: Duration::from_secs_f64(rate * hit as f64),
-        }
+        })
     }
 
     /// The state after the longest prefix of `prompt` the cache returns to
@@ -499,11 +513,15 @@ impl<'m> Warm<'m> {
         state: &mut R::State,
         tokens: &[u32],
         branch: usize,
-    ) -> Vec<f32> {
+        live: &dyn Fn() -> bool,
+    ) -> Option<Vec<f32>> {
         let next = |len: usize, step: usize| len + step - len % step;
         let mut logits = Vec::new();
         let mut rest = tokens;
         while !rest.is_empty() {
+            if !live() {
+                return None;
+            }
             let len = runner.len(state);
             let mark = self.grid.map(|g| match next(len, g) {
                 on_grid if branch > len => on_grid.min(branch),
@@ -521,7 +539,7 @@ impl<'m> Warm<'m> {
             }
             rest = tail;
         }
-        logits
+        Some(logits)
     }
 }
 

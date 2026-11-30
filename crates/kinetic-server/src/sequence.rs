@@ -38,6 +38,7 @@ pub trait Run<M: Target> {
         prompt: &[u32],
         job: &Job,
         policy: &mut P,
+        live: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings;
 }
@@ -48,6 +49,7 @@ pub fn generate<M: Target, B: Run<M>>(
     backend: &mut B,
     prompt: &[u32],
     job: &Job,
+    live: &dyn Fn() -> bool,
     emit: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Timings {
     assert!(!prompt.is_empty(), "empty prompt");
@@ -61,12 +63,12 @@ pub fn generate<M: Target, B: Run<M>>(
     };
     if let Some((grammar, vocab)) = job.grammar {
         let mut policy = Constrained::new(grammar, vocab, prompt.len(), (!greedy).then(sampler));
-        return backend.run(prompt, job, &mut policy, emit);
+        return backend.run(prompt, job, &mut policy, live, emit);
     }
     if greedy {
-        backend.run(prompt, job, &mut Greedy, emit)
+        backend.run(prompt, job, &mut Greedy, live, emit)
     } else {
-        backend.run(prompt, job, &mut sampler(), emit)
+        backend.run(prompt, job, &mut sampler(), live, emit)
     }
 }
 
@@ -80,14 +82,22 @@ pub fn extend<M: Target, P: Policy<M>, D: Drafter<M>>(
     seq: &mut Sequence<M::State>,
     prompt: &[u32],
     chunk: usize,
-) {
+    live: &dyn Fn() -> bool,
+) -> Option<()> {
     let start = seq.tokens.len();
     let last = start + (prompt.len() - start - 1) / chunk * chunk;
     for chunk in prompt[start..last].chunks(chunk) {
+        if !live() {
+            return None;
+        }
         decoder.feed(model, &mut seq.state, chunk);
+    }
+    if !live() {
+        return None;
     }
     seq.tokens.extend_from_slice(&prompt[start..]);
     decoder.prefill(model, policy, &mut seq.state, &seq.tokens, last);
+    Some(())
 }
 
 /// Where batches run ahead of a request into a sequence that was `base`

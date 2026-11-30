@@ -59,6 +59,16 @@ pub struct Timings {
     pub decode: Duration,
 }
 
+impl Timings {
+    pub(crate) fn interrupted_prefill(prompt: &[u32], prefill: Duration) -> Self {
+        Self {
+            prompt_tokens: prompt.len(),
+            prefill,
+            ..Self::default()
+        }
+    }
+}
+
 /// Runs a model on some device. Implementations keep whatever per-sequence
 /// state they like between calls, such as the cache of the last prompt.
 pub trait Backend: Send {
@@ -71,6 +81,20 @@ pub trait Backend: Send {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings;
+
+    /// Like [`Backend::generate`], with a liveness check during prefill.
+    fn generate_while(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        live: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+    ) -> Timings {
+        if !live() {
+            return Timings::interrupted_prefill(prompt, Duration::ZERO);
+        }
+        self.generate(prompt, job, &mut |tokens| live() && emit(tokens))
+    }
 
     /// How many leading tokens of `prompt` this backend has run already and
     /// would not run again. Of several free backends, a request goes to

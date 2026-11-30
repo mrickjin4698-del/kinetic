@@ -15,6 +15,9 @@ use serde_json::{Map, Value};
 
 use crate::text::partial_suffix;
 
+mod stream;
+pub(crate) use stream::{ToolDelta, ToolProgress};
+
 /// One function call in a reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCall {
@@ -50,6 +53,10 @@ impl ToolSplitter {
             at_start: true,
             ..ToolSplitter::default()
         }
+    }
+
+    pub(crate) fn held(&self) -> Option<&str> {
+        self.held.as_deref()
     }
 
     /// Adds `text` and returns what is now certain to be text.

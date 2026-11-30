@@ -19,7 +19,7 @@ use crate::model_info::ModelInfo;
 use crate::receipt::Receipts;
 use crate::template::ChatTemplate;
 use crate::text::{opens_thinking, Split, StopStrings, ThinkSplitter};
-use crate::tool_calls::{self, ToolCall, ToolSplitter};
+use crate::tool_calls::{self, ToolCall, ToolDelta, ToolProgress, ToolSplitter};
 use crate::tool_grammar;
 use crate::{Logprobs, Sampling};
 
@@ -40,6 +40,14 @@ const END_OF_TURN: &[&str] = &[
 /// How long the backends sit idle before [`Engine::settle_while_idle`]
 /// settles them.
 const SETTLE_AFTER: Duration = Duration::from_millis(250);
+const CANCEL_POLL: Duration = Duration::from_millis(40);
+
+struct Stream<'s> {
+    visible_logprobs: bool,
+    live: Option<&'s dyn Fn() -> bool>,
+    on_delta: &'s mut dyn FnMut(&Split, usize) -> bool,
+    on_tool: Option<&'s mut dyn FnMut(ToolDelta) -> bool>,
+}
 
 const DRAFT_END: &str = "\u{F8FF}";
 
@@ -297,16 +305,39 @@ impl<'a> Engine<'a> {
 
     /// Runs `f` on a free backend, the one that reuses most of `prompt`.
     fn on_backend<T>(&self, prompt: &[u32], f: impl FnOnce(usize, &mut dyn Backend) -> T) -> T {
+        self.on_backend_while(prompt, None, f)
+            .expect("uninterruptible request")
+    }
+
+    fn on_backend_while<T>(
+        &self,
+        prompt: &[u32],
+        live: Option<&dyn Fn() -> bool>,
+        f: impl FnOnce(usize, &mut dyn Backend) -> T,
+    ) -> Option<T> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let mut free = self.lock_free();
         while free.is_empty() {
-            free = self
-                .freed
-                .wait(free)
-                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(live) = live {
+                let (guard, _) = self
+                    .freed
+                    .wait_timeout(free, CANCEL_POLL)
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(guard);
+                if !live() {
+                    self.waiting.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+                free = self.lock_free();
+            } else {
+                free = self
+                    .freed
+                    .wait(free)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        self.on_free(free, prompt, f)
+        Some(self.on_free(free, prompt, f))
     }
 
     /// [`Engine::on_backend`] that gives way to every request: `None` once
@@ -559,7 +590,42 @@ impl<'a> Engine<'a> {
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
         let ids = self.encode(&prompt.text);
-        self.complete_tokens_inner(ids, prompt, request, logprobs, true, on_delta)
+        self.complete_tokens_inner(
+            ids,
+            prompt,
+            request,
+            logprobs,
+            Stream {
+                visible_logprobs: true,
+                live: None,
+                on_delta,
+                on_tool: None,
+            },
+        )
+    }
+
+    pub(crate) fn complete_chat_while(
+        &self,
+        prompt: &Prompt,
+        request: &Request,
+        logprobs: Option<&Logprobs>,
+        live: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&Split, usize) -> bool,
+        on_tool: &mut dyn FnMut(ToolDelta) -> bool,
+    ) -> Result<Completion, RequestError> {
+        let ids = self.encode(&prompt.text);
+        self.complete_tokens_inner(
+            ids,
+            prompt,
+            request,
+            logprobs,
+            Stream {
+                visible_logprobs: true,
+                live: Some(live),
+                on_delta,
+                on_tool: Some(on_tool),
+            },
+        )
     }
 
     /// [`Engine::complete_with_logprobs`] after prompt tokens already
@@ -572,7 +638,18 @@ impl<'a> Engine<'a> {
         logprobs: Option<&Logprobs>,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
-        self.complete_tokens_inner(ids, prompt, request, logprobs, false, on_delta)
+        self.complete_tokens_inner(
+            ids,
+            prompt,
+            request,
+            logprobs,
+            Stream {
+                visible_logprobs: false,
+                live: None,
+                on_delta,
+                on_tool: None,
+            },
+        )
     }
 
     fn complete_tokens_inner(
@@ -581,9 +658,14 @@ impl<'a> Engine<'a> {
         prompt: &Prompt,
         request: &Request,
         logprobs: Option<&Logprobs>,
-        visible_logprobs: bool,
-        on_delta: &mut dyn FnMut(&Split, usize) -> bool,
+        stream: Stream<'_>,
     ) -> Result<Completion, RequestError> {
+        let Stream {
+            visible_logprobs,
+            live,
+            on_delta,
+            mut on_tool,
+        } = stream;
         if ids.is_empty() {
             return Err(RequestError("the prompt is empty".into()));
         }
@@ -611,7 +693,7 @@ impl<'a> Engine<'a> {
             }
             part
         };
-        let mut split = |text: &str| {
+        let mut split = |text: &str, tools: &mut Option<ToolSplitter>| {
             let part = match think.as_mut() {
                 Some(t) => t.push(text),
                 None => Split {
@@ -619,7 +701,21 @@ impl<'a> Engine<'a> {
                     ..Split::default()
                 },
             };
-            calls(part, &mut tools)
+            calls(part, tools)
+        };
+        let mut progress = ToolProgress::default();
+        let mut stream_calls = |tools: &Option<ToolSplitter>| {
+            if let (Some(on_tool), Some(held)) = (
+                on_tool.as_mut(),
+                tools.as_ref().and_then(ToolSplitter::held),
+            ) {
+                while let Some(delta) = progress.next(held, &prompt.tools) {
+                    if !on_tool(delta) {
+                        return false;
+                    }
+                }
+            }
+            true
         };
         let mut out = Split::default();
         let mut finish = Finish::Length;
@@ -649,10 +745,11 @@ impl<'a> Engine<'a> {
             logprobs,
         };
         let mut count = 0;
-        let timings = self.on_backend(&ids, |slot, backend| {
+        let still_live = live.unwrap_or(&|| true);
+        let timings = self.on_backend_while(&ids, live, |slot, backend| {
             self.stats
                 .start(slot, request, prompt.text.clone(), max_tokens);
-            let timings = backend.generate(&ids, &job, &mut |tokens| {
+            let timings = backend.generate_while(&ids, &job, still_live, &mut |tokens| {
                 self.stats
                     .update(slot, |s| s.decoded = generated + tokens.len());
                 for &t in tokens {
@@ -667,7 +764,8 @@ impl<'a> Engine<'a> {
                         log.push(self.tokenizer.piece(t));
                         log.emit(&text)
                     });
-                    let open = deliver(split(&text), count, &mut out);
+                    let open =
+                        deliver(split(&text, &mut tools), count, &mut out) && stream_calls(&tools);
                     if hit {
                         (finish, cut) = (Finish::Stop, true);
                         return false;
@@ -681,6 +779,9 @@ impl<'a> Engine<'a> {
             self.stats.finish(slot, &timings);
             timings
         });
+        let timings = timings
+            .filter(|_| still_live())
+            .ok_or_else(|| RequestError("client disconnected".into()))?;
         if let Some(log) = logprobs {
             log.truncate(generated - usize::from(finish == Finish::Stop && !cut));
         }
@@ -691,12 +792,13 @@ impl<'a> Engine<'a> {
             count = text_logprobs
                 .as_mut()
                 .map_or(generated, |log| log.emit(&text));
-            deliver(split(&text), count, &mut out);
+            deliver(split(&text, &mut tools), count, &mut out);
         }
         if let Some(t) = think.as_mut() {
             let part = calls(t.finish(), &mut tools);
             deliver(part, count, &mut out);
         }
+        stream_calls(&tools);
         let tool_calls = match tools {
             Some(t) => {
                 let (content, found) = t.finish(&prompt.tools);

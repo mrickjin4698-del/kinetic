@@ -77,24 +77,25 @@ impl<'a> CpuBackend<'a> {
         &mut self,
         prompt: &[u32],
         policy: &mut impl Policy<Model<'a>>,
-    ) -> (Sequence<State>, usize, Option<Keep>) {
+        live: &dyn Fn() -> bool,
+    ) -> Option<(Sequence<State>, usize, Option<Keep>)> {
         self.rewind(prompt);
         if let Some(mut seq) = self.cached.take_if(|s| s.continues(prompt)) {
             let reused = seq.tokens.len();
-            self.extend(&mut seq, prompt, policy);
-            return (seq, reused, None);
+            self.extend(&mut seq, prompt, policy, live)?;
+            return Some((seq, reused, None));
         }
         self.decoder.reset(self.model);
         // The batches a cold prefill runs before its last one.
         let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_GRID)];
         if let Some(mut seq) = self.cut_cached(head) {
             let reused = seq.tokens.len();
-            self.extend(&mut seq, prompt, policy);
-            return (seq, reused, None);
+            self.extend(&mut seq, prompt, policy, live)?;
+            return Some((seq, reused, None));
         }
         let (mut seq, reused, keep) = match self.warm.as_mut().filter(|_| !head.is_empty()) {
             Some(warm) => {
-                let p = warm.prefill(head);
+                let p = warm.prefill_on_while(self.model, head, live)?;
                 let hit = p.hit;
                 let worth = p.hit < head.len() && warm.worth_keeping(self.model, head.len());
                 let keep = worth.then(|| Keep {
@@ -116,8 +117,8 @@ impl<'a> CpuBackend<'a> {
                 (seq, 0, None)
             }
         };
-        self.extend(&mut seq, prompt, policy);
-        (seq, reused, keep)
+        self.extend(&mut seq, prompt, policy, live)?;
+        Some((seq, reused, keep))
     }
 
     /// [`sequence::extend`] that runs the prompt up to its last multiple of
@@ -130,17 +131,23 @@ impl<'a> CpuBackend<'a> {
         seq: &mut Sequence<State>,
         prompt: &[u32],
         policy: &mut impl Policy<Model<'a>>,
-    ) {
+        live: &dyn Fn() -> bool,
+    ) -> Option<()> {
         let base = seq.tokens.len();
-        while sequence::feed_ahead(
-            self.model,
-            &mut self.decoder,
-            seq,
-            base,
-            prompt,
-            PREFILL_CHUNK,
-            PREFILL_CHUNK,
-        ) {}
+        while live()
+            && sequence::feed_ahead(
+                self.model,
+                &mut self.decoder,
+                seq,
+                base,
+                prompt,
+                PREFILL_CHUNK,
+                PREFILL_CHUNK,
+            )
+        {}
+        if !live() {
+            return None;
+        }
         // two marks at most: on hybrid models each copies every recurrent state
         let whole = seq.tokens.len().is_multiple_of(PREFILL_CHUNK);
         if whole {
@@ -169,7 +176,8 @@ impl<'a> CpuBackend<'a> {
             seq,
             prompt,
             PREFILL_CHUNK,
-        );
+            live,
+        )
     }
 
     /// The cached sequence cut back to [`CpuBackend::cut_point`], if that
@@ -292,18 +300,25 @@ impl<'a> CpuBackend<'a> {
         prompt: &[u32],
         images: &[PromptImage],
         policy: &mut impl Policy<Model<'a>>,
-    ) -> Sequence<State> {
+        live: &dyn Fn() -> bool,
+    ) -> Option<Sequence<State>> {
         self.decoder.reset(self.model);
         let mut state = self.model.new_state();
         let last = prompt.len() - 1;
+        if !live() {
+            return None;
+        }
         self.model
             .run_inputs(&mut state, &image_inputs(prompt, images), false);
+        if !live() {
+            return None;
+        }
         self.decoder
             .prefill(self.model, policy, &mut state, prompt, last);
-        Sequence {
+        Some(Sequence {
             state,
             tokens: prompt.to_vec(),
-        }
+        })
     }
 }
 
@@ -313,15 +328,26 @@ impl<'a> Run<Model<'a>> for CpuBackend<'a> {
         prompt: &[u32],
         job: &Job,
         policy: &mut P,
+        live: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
         let start = Instant::now();
-        let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
-            self.prefill(prompt, policy)
+        if !live() {
+            return Timings::interrupted_prefill(prompt, start.elapsed());
+        }
+        let prepared = if job.images.is_empty() {
+            self.prefill(prompt, policy, live)
         } else {
-            (self.prefill_images(prompt, job.images, policy), 0, None)
+            self.prefill_images(prompt, job.images, policy, live)
+                .map(|seq| (seq, 0, None))
         };
         let prefill = start.elapsed();
+        let Some((mut seq, cached_tokens, keep)) = prepared else {
+            if self.cached.is_none() {
+                self.ahead = None;
+            }
+            return Timings::interrupted_prefill(prompt, prefill);
+        };
 
         let start = Instant::now();
         let generated =
@@ -355,8 +381,18 @@ impl Backend for CpuBackend<'_> {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
+        self.generate_while(prompt, job, &|| true, emit)
+    }
+
+    fn generate_while(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        live: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+    ) -> Timings {
         let _seat = self.model.seat();
-        sequence::generate(self, prompt, job, emit)
+        sequence::generate(self, prompt, job, live, &mut |t| live() && emit(t))
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

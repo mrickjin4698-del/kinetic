@@ -62,6 +62,15 @@ unsafe impl Send for CudaBackend<'_> {}
 /// this only covers recorded passes and the driver.
 const SLOT_RESERVE: usize = 256 << 20;
 
+// Keep four grid points over the end of the input. This bounds memory per slot
+// and avoids falling back to an entire prefill batch for a small suffix edit.
+const EDIT_MARK_SPAN: usize = 3 * PREFILL_GRID;
+
+fn edit_tail(prompt_len: usize) -> (usize, usize) {
+    let last = (prompt_len - 1) / PREFILL_GRID * PREFILL_GRID;
+    (last.saturating_sub(EDIT_MARK_SPAN), last)
+}
+
 fn cuda_error(e: kinetic_cuda::Error) -> LoadError {
     LoadError(format!("CUDA: {e}"))
 }
@@ -225,7 +234,8 @@ impl<'a> CudaBackend<'a> {
         &mut self,
         prompt: &[u32],
         policy: &mut impl Policy<CudaModel<'a>>,
-    ) -> (Sequence<CudaState>, usize, Option<Keep>) {
+        live: &dyn Fn() -> bool,
+    ) -> Option<(Sequence<CudaState>, usize, Option<Keep>)> {
         self.settle_for(prompt);
         if let Some(from) = self.unsettled.take() {
             self.cut(prompt, from);
@@ -234,15 +244,16 @@ impl<'a> CudaBackend<'a> {
         self.cut(prompt, usize::MAX);
         // The batches a cold prefill runs before its last one.
         let batch = self.gpu.prefill_batch();
-        let head = &prompt[..(prompt.len() - 1) / batch * batch];
+        let (first_mark, _) = edit_tail(prompt.len());
+        let head = &prompt[..first_mark / batch * batch];
         // The empty sequence made at load time leaves warm starts their go.
         let warm = self.warm.is_some() && !head.is_empty();
         let fresh = |s: &Sequence<CudaState>| s.tokens.is_empty() && warm;
         let old = match self.cached.take() {
             Some(mut seq) if seq.continues(prompt) && !fresh(&seq) => {
                 let reused = seq.tokens.len();
-                self.extend(&mut seq, prompt, policy);
-                return (seq, reused, None);
+                self.extend(&mut seq, prompt, policy, live)?;
+                return Some((seq, reused, None));
             }
             old => old,
         };
@@ -255,7 +266,7 @@ impl<'a> CudaBackend<'a> {
                     model: self.model,
                     spare: Cell::new(old.map(|s| s.state)),
                 };
-                let p = warm.prefill_on(&runner, head);
+                let p = warm.prefill_on_while(&runner, head, live)?;
                 let worth = p.hit < head.len() && warm.worth_keeping(&runner, head.len());
                 let keep = worth.then(|| Keep {
                     tokens: head.to_vec(),
@@ -276,8 +287,8 @@ impl<'a> CudaBackend<'a> {
                 (seq, 0, None)
             }
         };
-        self.extend(&mut seq, prompt, policy);
-        (seq, reused, keep)
+        self.extend(&mut seq, prompt, policy, live)?;
+        Some((seq, reused, keep))
     }
 
     /// Runs the tokens of `prompt` after `seq`, which ends on the grid, as a
@@ -288,25 +299,32 @@ impl<'a> CudaBackend<'a> {
         seq: &mut Sequence<CudaState>,
         prompt: &[u32],
         policy: &mut impl Policy<CudaModel<'a>>,
-    ) {
+        live: &dyn Fn() -> bool,
+    ) -> Option<()> {
         let start = seq.tokens.len();
-        let rest = prompt.len() - start;
-        // a cold run cuts off its last tokens past the grid only when too
-        // few for a batch of their own; see `PREFILL_GRID`
-        let step = match rest % PREFILL_GRID {
-            0 => self.gpu.prefill_batch(),
-            _ => PREFILL_GRID,
-        };
-        let last = start + (rest - 1) / step * step;
+        let (first_mark, last) = edit_tail(prompt.len());
+        let recent = start.max(first_mark);
         let call = self.prefill_call();
-        for batch in prompt[start..last].chunks(call) {
+        for batch in prompt[start..recent].chunks(call) {
+            if !live() {
+                return None;
+            }
             self.decoder.feed(&*self.gpu, &mut seq.state, batch);
         }
-        seq.tokens.extend_from_slice(&prompt[start..last]);
-        seq.state.forget_marks();
+        seq.state.forget_marks_before(first_mark);
+        for (index, batch) in prompt[recent..last].chunks(PREFILL_GRID).enumerate() {
+            if !live() {
+                return None;
+            }
+            if recent > 0 || index > 0 {
+                self.runner(None).mark(&mut seq.state);
+            }
+            self.decoder.feed(&*self.gpu, &mut seq.state, batch);
+        }
         if last > 0 {
             self.runner(None).mark(&mut seq.state);
         }
+        seq.tokens.extend_from_slice(&prompt[start..last]);
         sequence::extend(
             &*self.gpu,
             &mut self.decoder,
@@ -314,7 +332,8 @@ impl<'a> CudaBackend<'a> {
             seq,
             prompt,
             self.gpu.prefill_batch(),
-        );
+            live,
+        )
     }
 
     /// Runs the reply in `seq` again as a cold prompt runs it, from `from`,
@@ -418,22 +437,28 @@ impl<'a> CudaBackend<'a> {
         prompt: &[u32],
         images: &[PromptImage],
         policy: &mut impl Policy<CudaModel<'a>>,
-    ) -> Sequence<CudaState> {
+        live: &dyn Fn() -> bool,
+    ) -> Option<Sequence<CudaState>> {
         self.decoder.reset(&*self.gpu);
         self.unsettled = None;
         let old = self.cached.take().map(|s| s.state);
         let mut state = self.empty_state(old);
         let last = prompt.len() - 1;
-        device(
-            self.gpu
-                .run_inputs(&mut state, &image_inputs(prompt, images)),
-        );
+        for input in image_inputs(prompt, images) {
+            if !live() {
+                return None;
+            }
+            device(self.gpu.run_inputs(&mut state, &[input]));
+        }
+        if !live() {
+            return None;
+        }
         self.decoder
             .prefill(&*self.gpu, policy, &mut state, prompt, last);
-        Sequence {
+        Some(Sequence {
             state,
             tokens: prompt.to_vec(),
-        }
+        })
     }
 
     /// An empty state, in the buffers of `old` when there is one.
@@ -575,15 +600,25 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         prompt: &[u32],
         job: &Job,
         policy: &mut P,
+        live: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
         let start = Instant::now();
-        let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
-            self.prefill(prompt, policy)
+        if !live() {
+            return Timings::interrupted_prefill(prompt, start.elapsed());
+        }
+        let prepared = if job.images.is_empty() {
+            self.prefill(prompt, policy, live)
         } else {
-            (self.prefill_images(prompt, job.images, policy), 0, None)
+            self.prefill_images(prompt, job.images, policy, live)
+                .map(|seq| (seq, 0, None))
         };
         let prefill = start.elapsed();
+        let Some((mut seq, cached_tokens, keep)) = prepared else {
+            self.ahead = None;
+            self.unsettled = None;
+            return Timings::interrupted_prefill(prompt, prefill);
+        };
 
         let start = Instant::now();
         let generated =
@@ -618,8 +653,18 @@ impl Backend for CudaBackend<'_> {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
+        self.generate_while(prompt, job, &|| true, emit)
+    }
+
+    fn generate_while(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        live: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+    ) -> Timings {
         if !job.images.is_empty() && !self.gpu.takes_images() {
-            return self.cpu.generate(prompt, job, emit);
+            return self.cpu.generate_while(prompt, job, live, emit);
         }
         let gpu = Arc::clone(&self.gpu);
         let seat = gpu.seat();
@@ -629,7 +674,9 @@ impl Backend for CudaBackend<'_> {
             seats => MAX_BATCH / seats,
         };
         self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
-        sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)))
+        sequence::generate(self, prompt, job, live, &mut |t| {
+            seat.away(|| live() && emit(t))
+        })
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

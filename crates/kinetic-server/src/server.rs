@@ -1,5 +1,6 @@
 //! Routes HTTP requests to the engine.
 
+use std::cell::RefCell;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,6 +16,7 @@ use crate::embeddings::{self, Embeddings};
 use crate::engine::{Completion, Engine, Prompt, Request, RequestError};
 use crate::http::{self, Head, ReadError, Status};
 use crate::text::Split;
+use crate::tool_calls::{ToolCall, ToolDelta};
 use crate::Logprobs;
 use crate::{llama, logprobs, ollama, receipt};
 
@@ -24,6 +26,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Connections served at once, including those waiting for the model.
 const MAX_CONNECTIONS: usize = 64;
+const PREFILL_HEARTBEAT: Duration = Duration::from_millis(40);
 
 /// How the server answers, beyond the model it serves.
 #[derive(Clone, Debug, Default)]
@@ -341,10 +344,16 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
         Some(json!({"role": "assistant", "content": ""})),
         None,
     );
-    let mut events = Events::new(out, Some(first));
+    let events = RefCell::new(Events::new(out, Some(first)));
     let mut sent = 0;
-    let c = engine
-        .complete_chat_with_logprobs(&prompt, &request, log.as_ref(), &mut |part, count| {
+    let mut tools = Vec::new();
+    let completed = engine.complete_chat_while(
+        &prompt,
+        &request,
+        log.as_ref(),
+        &|| events.borrow_mut().keep_alive(),
+        &mut |part, count| {
+            let mut events = events.borrow_mut();
             let mut lp = log.as_ref().map(|log| {
                 let tokens = log.range(sent, count);
                 sent += tokens.len();
@@ -365,15 +374,22 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
                 }
             }
             ok
-        })
-        .map_err(invalid)?;
-    if !c.tool_calls.is_empty() {
-        let calls = api::tool_calls(&c.tool_calls, &call_ids(&c), true);
-        events.send(&api::chat_chunk(
-            &meta,
-            Some(json!({"tool_calls": calls})),
-            None,
-        ));
+        },
+        &mut |delta| send_tool(&mut *events.borrow_mut(), &meta, &mut tools, delta),
+    );
+    let mut events = events.into_inner();
+    let c = match completed {
+        Ok(completed) => completed,
+        Err(_) if !events.open => return Ok(()),
+        Err(error) if events.started => {
+            events.send(&invalid(error).body());
+            return Ok(());
+        }
+        Err(error) => return Err(invalid(error)),
+    };
+    if let Err(error) = finish_tools(&mut events, &meta, &mut tools, &c) {
+        events.send(&error.body());
+        return Ok(());
     }
     let mut last = api::chat_chunk(&meta, Some(json!({})), Some(c.finish.as_str()));
     add_receipt(&mut last, engine, &req.common, input(), &request, &c)?;
@@ -384,6 +400,88 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
         chunk
     });
     finish_stream(events, usage);
+    Ok(())
+}
+
+fn send_tool(
+    events: &mut Events<'_, impl Write>,
+    meta: &Meta,
+    tools: &mut Vec<ToolCall>,
+    delta: ToolDelta,
+) -> bool {
+    let mut call = json!({"index":delta.index,"function":{"arguments":delta.arguments}});
+    if let Some(name) = delta.name {
+        debug_assert_eq!(tools.len(), delta.index);
+        call["id"] = new_id("call").into();
+        call["type"] = "function".into();
+        call["function"]["name"] = name.clone().into();
+        tools.push(ToolCall {
+            name,
+            arguments: String::new(),
+        });
+    }
+    tools[delta.index].arguments.push_str(&delta.arguments);
+    events.send(&api::chat_chunk(
+        meta,
+        Some(json!({"tool_calls":[call]})),
+        None,
+    ))
+}
+
+fn finish_tools(
+    events: &mut Events<'_, impl Write>,
+    meta: &Meta,
+    sent: &mut Vec<ToolCall>,
+    completion: &Completion,
+) -> Result<(), ApiError> {
+    let mismatch =
+        || ApiError::invalid("the generated tool call did not match its streamed arguments");
+    if sent.len() > completion.tool_calls.len() && completion.finish.as_str() != "length" {
+        return Err(mismatch());
+    }
+    for (index, call) in completion.tool_calls.iter().enumerate() {
+        if let Some(previous) = sent.get(index) {
+            if previous.name != call.name {
+                return Err(mismatch());
+            }
+            let matches = |arguments: &str| {
+                arguments == call.arguments
+                    || serde_json::from_str::<Value>(arguments)
+                        .ok()
+                        .is_some_and(|value| {
+                            serde_json::from_str::<Value>(&call.arguments)
+                                .is_ok_and(|other| value == other)
+                        })
+            };
+            if matches(&previous.arguments) {
+                continue;
+            }
+            if !matches(&(previous.arguments.clone() + "}")) {
+                return Err(mismatch());
+            }
+            send_tool(
+                events,
+                meta,
+                sent,
+                ToolDelta {
+                    index,
+                    name: None,
+                    arguments: "}".into(),
+                },
+            );
+        } else {
+            send_tool(
+                events,
+                meta,
+                sent,
+                ToolDelta {
+                    index,
+                    name: Some(call.name.clone()),
+                    arguments: call.arguments.clone(),
+                },
+            );
+        }
+    }
     Ok(())
 }
 
@@ -518,6 +616,7 @@ pub(crate) struct Events<'w, W: Write> {
     opening: Option<Value>,
     started: bool,
     open: bool,
+    last_write: Option<Instant>,
 }
 
 impl<'w, W: Write> Events<'w, W> {
@@ -527,18 +626,23 @@ impl<'w, W: Write> Events<'w, W> {
             opening,
             started: false,
             open: true,
+            last_write: None,
         }
     }
 
     /// Sends one event; false once the client is gone.
     pub(crate) fn send(&mut self, data: &Value) -> bool {
         if self.open {
-            self.open = self.try_send(data).is_ok();
+            self.open = self
+                .start()
+                .and_then(|()| http::write_event(self.out, &data.to_string()))
+                .is_ok();
+            self.last_write = Some(Instant::now());
         }
         self.open
     }
 
-    fn try_send(&mut self, data: &Value) -> io::Result<()> {
+    fn start(&mut self) -> io::Result<()> {
         if !self.started {
             self.started = true;
             http::write_event_stream_head(self.out)?;
@@ -546,7 +650,27 @@ impl<'w, W: Write> Events<'w, W> {
                 http::write_event(self.out, &opening.to_string())?;
             }
         }
-        http::write_event(self.out, &data.to_string())
+        Ok(())
+    }
+
+    // SSE comments let a client close before the first generated token, and
+    // are ignored by clients parsing the regular Chat Completions events.
+    fn keep_alive(&mut self) -> bool {
+        if self.open
+            && self
+                .last_write
+                .is_none_or(|time| time.elapsed() >= PREFILL_HEARTBEAT)
+        {
+            self.open = self
+                .start()
+                .and_then(|()| {
+                    self.out.write_all(b": kinetic keep-alive\n\n")?;
+                    self.out.flush()
+                })
+                .is_ok();
+            self.last_write = Some(Instant::now());
+        }
+        self.open
     }
 }
 

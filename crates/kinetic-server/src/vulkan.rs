@@ -179,7 +179,8 @@ impl<'a> VulkanBackend<'a> {
         &mut self,
         prompt: &[u32],
         policy: &mut impl Policy<VulkanModel<'a>>,
-    ) -> (Sequence<VulkanState>, usize, Option<Keep>) {
+        live: &dyn Fn() -> bool,
+    ) -> Option<(Sequence<VulkanState>, usize, Option<Keep>)> {
         let chunk = self.prefill_chunk();
         // the empty sequence made at load time leaves warm starts their go
         let fresh = |s: &Sequence<VulkanState>| s.tokens.is_empty() && self.warm.is_some();
@@ -197,8 +198,9 @@ impl<'a> VulkanBackend<'a> {
                     &mut seq,
                     prompt,
                     chunk,
-                );
-                return (seq, reused, None);
+                    live,
+                )?;
+                return Some((seq, reused, None));
             }
             old => old,
         };
@@ -212,7 +214,7 @@ impl<'a> VulkanBackend<'a> {
                     model: self.model,
                     spare: Cell::new(old.map(|s| s.state)),
                 };
-                let p = warm.prefill_on(&runner, head);
+                let p = warm.prefill_on_while(&runner, head, live)?;
                 let keep = (p.hit < head.len()).then(|| Keep {
                     tokens: head.to_vec(),
                     state: device(self.gpu.host_state(self.model, &p.state)),
@@ -246,8 +248,9 @@ impl<'a> VulkanBackend<'a> {
             &mut seq,
             prompt,
             chunk,
-        );
-        (seq, reused, keep)
+            live,
+        )?;
+        Some((seq, reused, keep))
     }
 }
 
@@ -261,11 +264,18 @@ impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
         prompt: &[u32],
         job: &Job,
         policy: &mut P,
+        live: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
         let start = Instant::now();
-        let (mut seq, cached_tokens, keep) = self.prefill(prompt, policy);
+        if !live() {
+            return Timings::interrupted_prefill(prompt, start.elapsed());
+        }
+        let prepared = self.prefill(prompt, policy, live);
         let prefill = start.elapsed();
+        let Some((mut seq, cached_tokens, keep)) = prepared else {
+            return Timings::interrupted_prefill(prompt, prefill);
+        };
 
         let start = Instant::now();
         let generated = sequence::decode(&self.gpu, &mut self.decoder, policy, &mut seq, job, emit);
@@ -300,10 +310,20 @@ impl Backend for VulkanBackend<'_> {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
+        self.generate_while(prompt, job, &|| true, emit)
+    }
+
+    fn generate_while(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        live: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+    ) -> Timings {
         if job.images.is_empty() {
-            sequence::generate(self, prompt, job, emit)
+            sequence::generate(self, prompt, job, live, &mut |t| live() && emit(t))
         } else {
-            self.cpu.generate(prompt, job, emit)
+            self.cpu.generate_while(prompt, job, live, emit)
         }
     }
 
