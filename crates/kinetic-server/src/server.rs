@@ -213,6 +213,15 @@ fn route(engine: &Engine, head: &Head, body: &[u8], out: &mut impl Write) -> Res
             expect(head, "POST")?;
             chat(engine, parse(head, body)?, out)
         }
+        "/chat/tokenize" => {
+            expect(head, "POST")?;
+            let prompt = chat_prompt(engine, &parse(head, body)?)?;
+            let tokens = engine.prompt_token_count(&prompt).map_err(invalid)?;
+            send_json(
+                out,
+                &json!({"prompt_tokens": tokens, "context_length": engine.context_length()}),
+            )
+        }
         "/completions" => {
             expect(head, "POST")?;
             completion(engine, parse(head, body)?, out)
@@ -277,11 +286,8 @@ pub(crate) fn parse<T: DeserializeOwned>(head: &Head, body: &[u8]) -> Result<T, 
     serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))
 }
 
-fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), ApiError> {
+fn chat_prompt(engine: &Engine, req: &ChatRequest) -> Result<Prompt, ApiError> {
     api::validate_messages(&req.messages)?;
-    let mut request = req.common.request(engine.default_sampling())?;
-    let log = req.common.logprobs()?.map(Logprobs::new);
-    let piece = |id| engine.tokenizer().piece(id);
     let mut options = req.chat_template_kwargs.clone().unwrap_or_default();
     if let Some(tools) = req.tools()? {
         options.insert("tools".into(), tools.into());
@@ -290,6 +296,14 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
         .chat_prompt(&req.messages, &options)
         .map_err(invalid)?;
     prompt.images = api::images(&req.messages)?;
+    Ok(prompt)
+}
+
+fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), ApiError> {
+    let mut request = req.common.request(engine.default_sampling())?;
+    let log = req.common.logprobs()?.map(Logprobs::new);
+    let piece = |id| engine.tokenizer().piece(id);
+    let prompt = chat_prompt(engine, &req)?;
     if req.forces_call() && !prompt.tools.is_empty() {
         if request.grammar.is_some() {
             return Err(ApiError::invalid(

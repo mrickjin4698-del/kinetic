@@ -453,6 +453,13 @@ impl<'a> Engine<'a> {
         self.context_length
     }
 
+    /// Tokens the decoder would receive, including the expanded image rows.
+    pub fn prompt_token_count(&self, prompt: &Prompt) -> Result<usize, RequestError> {
+        let mut ids = self.encode(&prompt.text);
+        self.place_images(&prompt.images, &mut ids)?;
+        Ok(ids.len())
+    }
+
     /// What the model's header says about it.
     pub fn info(&self) -> &ModelInfo {
         &self.info

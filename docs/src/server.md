@@ -8,6 +8,7 @@ Any OpenAI client works: point its base URL there and give any API key.
 | `/v1/health` | GET | every model |
 | `/v1/models` | GET | every model |
 | `/v1/chat/completions` | POST | text models |
+| `/v1/chat/tokenize` | POST | text models |
 | `/v1/completions` | POST | text models |
 | `/v1/embeddings` | POST | embedding models |
 | `/v1/rerank` (or `/v1/reranking`) | POST | ranking models |
@@ -50,6 +51,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 The messages go through the model's own chat template. Content is a string
 or a list of parts of type `text` and `image_url`.
+
+Send the same request to `/v1/chat/tokenize` to get `prompt_tokens` and
+`context_length` before generation. The count uses the same template, tools,
+special tokens and image positions as `/v1/chat/completions`.
 
 | Field | Meaning |
 |---|---|
