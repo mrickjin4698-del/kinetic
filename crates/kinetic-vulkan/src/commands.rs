@@ -171,7 +171,13 @@ impl Commands {
     fn order(&mut self) {
         if self.group != Some(true) {
             // SAFETY: `cmd` is recording on this device.
-            unsafe { self.device.barrier(self.cmd) };
+            unsafe {
+                if self.timestamps == 0 {
+                    self.device.workload_barrier(self.cmd);
+                } else {
+                    self.device.barrier(self.cmd);
+                }
+            }
         }
         if let Some(recorded) = &mut self.group {
             *recorded = true;
@@ -200,6 +206,9 @@ impl Commands {
 
     /// Runs the recorded commands and waits for them.
     pub fn submit(mut self) -> Result<Timings> {
+        // SAFETY: `cmd` is still recording; make downloaded writes visible to
+        // the host before the synchronous submission returns.
+        unsafe { self.device.barrier(self.cmd) };
         let cmd = std::mem::replace(&mut self.cmd, vk::CommandBuffer::null());
         self.device.submit(cmd)?;
         let mut ticks = vec![0u64; self.timestamps as usize];

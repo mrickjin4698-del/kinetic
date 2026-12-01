@@ -220,6 +220,32 @@ impl Device {
         };
     }
 
+    /// Orders the dispatches, fills and copies in ordinary command graphs.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` must be recording and belong to this device.
+    pub(crate) unsafe fn workload_barrier(&self, cmd: vk::CommandBuffer) {
+        let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        let reads = vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(writes)
+            .dst_access_mask(reads | writes);
+        // SAFETY: the caller guarantees `cmd` is recording on this device.
+        unsafe {
+            self.raw.cmd_pipeline_barrier(
+                cmd,
+                stages,
+                stages,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
+    }
+
     pub(crate) fn free(&self, cmd: vk::CommandBuffer) {
         // SAFETY: `cmd` came from this pool and is not executing.
         unsafe { self.raw.free_command_buffers(self.pool, &[cmd]) };

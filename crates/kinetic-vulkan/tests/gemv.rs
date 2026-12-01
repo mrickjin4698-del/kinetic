@@ -8,8 +8,8 @@ use half::f16;
 use kinetic_quant::{dequantize, Matrix, TensorType};
 use kinetic_vulkan::{
     AttentionGate, AttentionShape, Batch, Commands, DeltaShape, DeltaState, DeltaWeights, Device,
-    DeviceBuffer, DeviceMatrix, Error, Gating, GemvInput, Glu, Instance, Kernels, KvCache,
-    MatrixScratch, Out, QkvConsts, Rows, SplitKvScratch,
+    DeviceBuffer, DeviceMatrix, Error, Gating, GemvInput, Glu, HostBuffer, Instance, Kernels,
+    KvCache, MatrixScratch, Out, QkvConsts, Rows, SplitKvScratch,
 };
 
 struct Gpu {
@@ -605,6 +605,44 @@ fn read_sum_adds_every_word() {
         gpu.kernels.read_sum(&buf, &out, &mut commands).unwrap();
         commands.submit().unwrap();
         assert_eq!(out.to_vec().unwrap(), [expected]);
+    }
+}
+
+#[test]
+fn commands_publish_writes_across_graphs_and_submits() {
+    for gpu in gpus() {
+        let dev = &gpu.device;
+        let first_input = DeviceBuffer::from_slice(dev, &[1, 0, 0, 0].repeat(4)).unwrap();
+        let copied = DeviceBuffer::<u8>::new(dev, 16).unwrap();
+        let sum_a = DeviceBuffer::<u32>::new(dev, 1).unwrap();
+        let sum_b = DeviceBuffer::<u32>::new(dev, 1).unwrap();
+        let mut upload = HostBuffer::<u8>::new(dev, 16).unwrap();
+        upload.as_mut_slice().copy_from_slice(&[2, 0, 0, 0].repeat(4));
+        let result = HostBuffer::<u32>::new_readback(dev, 2).unwrap();
+
+        let mut first = Commands::new(dev).unwrap();
+        first
+            .independent(|commands| {
+                commands.upload(&upload, 0, &copied, 0, 16)?;
+                gpu.kernels.read_sum(&first_input, &sum_a, commands)
+            })
+            .unwrap();
+        let first = first.finish().unwrap();
+
+        let mut second = Commands::new(dev).unwrap();
+        gpu.kernels.read_sum(&copied, &sum_b, &mut second).unwrap();
+        second.download(&sum_a, 0, &result, 0, 1).unwrap();
+        second.download(&sum_b, 0, &result, 1, 1).unwrap();
+        first.launch_then(&second.finish().unwrap()).unwrap();
+        assert_eq!(result.as_slice(), [4, 8]);
+
+        let mut direct = Commands::new(dev).unwrap();
+        direct.copy_buffer(&first_input, 0, &copied, 0, 16).unwrap();
+        gpu.kernels.read_sum(&copied, &sum_b, &mut direct).unwrap();
+        direct.download(&sum_b, 0, &result, 1, 1).unwrap();
+        direct.submit().unwrap();
+        // read_sum accumulates into the device value from the preceding graph.
+        assert_eq!(result.as_slice(), [4, 12]);
     }
 }
 
