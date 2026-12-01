@@ -120,6 +120,7 @@ pub struct Kernels {
     pub(crate) delta_prepare_norms: Rc<Kernel>,
     pub(crate) delta_rule: Rc<Kernel>,
     pub(crate) delta_rule_masked: Rc<Kernel>,
+    pub(crate) delta_rule_clustered: Option<Rc<Kernel>>,
     pub(crate) delta_rule_tiled: Option<(Rc<Kernel>, usize)>,
     pub(crate) gated_norm: Rc<Kernel>,
     pub(crate) attend_64: Rc<Kernel>,
@@ -400,6 +401,12 @@ impl Kernels {
                 4,
                 9,
             )?,
+            delta_rule_clustered: (matrix && device.info().vendor_id == 0x10de && !cfg!(metal_driver))
+                .then(|| {
+                    let shader = include_bytes!("../shaders/delta_rule_clustered.spv").as_slice();
+                    Kernel::new(device, "delta_rule_clustered", [shader; 2], 4, 9).ok()
+                })
+                .flatten(),
             delta_rule_tiled: matrix
                 .then(|| {
                     let (name, shader, rows) = if device.info().vendor_id == 0x10de && !cfg!(metal_driver) {

@@ -1,0 +1,138 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+// Each subgroup covers four state rows. Eight lanes per row reduce four
+// interleaved vec4 segments in the same order in prompt, decode, and replay.
+// Regenerate with Khronos glslang 16.6.0:
+// glslang -V --target-env vulkan1.3 -Os --spirv-val -o delta_rule_clustered.spv delta_rule_clustered.comp
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Shape {
+    uint channels;
+    uint n_k_heads;
+    uint n_v_heads;
+    uint head_v_dim;
+    uint journal_slots;
+    float eps;
+    uint replay;
+    uint journal_stride;
+    uint prepared_norms;
+} shape;
+layout(std430, binding = 0) readonly buffer Batch { uint words[]; } batch;
+layout(std430, binding = 1) readonly buffer Journal { vec4 values[]; } journal;
+layout(std430, binding = 2) buffer State { vec4 values[]; } state;
+layout(std430, binding = 3) writeonly buffer Output { float values[]; } output_data;
+
+const uint DK = 128;
+const uint LANES = DK / 4;
+const uint SUBGROUPS = 4;
+const uint ROWS_PER_SUBGROUP = 4;
+const uint TILE_STEPS = 8;
+shared uvec4 span;
+shared vec4 queries[TILE_STEPS * LANES];
+shared vec4 keys[TILE_STEPS * LANES];
+shared vec4 values[TILE_STEPS * SUBGROUPS];
+shared vec2 coefficients[TILE_STEPS];
+
+float reduce_row(vec4 dots) {
+    float part = (dots.x + dots.z) + (dots.y + dots.w);
+    part += subgroupShuffleXor(part, 4u);
+    part += subgroupShuffleXor(part, 2u);
+    part += subgroupShuffleXor(part, 1u);
+    return part;
+}
+
+void main() {
+    uint slot = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = gl_WorkGroupID.x * SUBGROUPS * ROWS_PER_SUBGROUP;
+    uint lane_in_row = lane & 7u;
+    uint row_in_warp = lane / 8u;
+    uint row = row0 + slot * ROWS_PER_SUBGROUP + row_in_warp;
+    uvec4 lanes = lane_in_row + uvec4(0u, 8u, 16u, 24u);
+    uint vh = row0 / shape.head_v_dim;
+    uint kh = vh % shape.n_k_heads;
+    uint key_dim = shape.n_k_heads * DK;
+    uint value_dim = shape.n_v_heads * shape.head_v_dim;
+    uint query_at = kh * LANES + lane;
+    uint key_at = key_dim / 4 + query_at;
+    uint value_at = (2 * key_dim + row0) / 4;
+    uint factors_at = (shape.channels + 2 * vh) / 4;
+    uint stride = shape.journal_stride / 4;
+    uint slot_mask = shape.journal_slots - 1u;
+    bool power_of_two = (shape.journal_slots & slot_mask) == 0u;
+    const float q_scale = 1.0 / sqrt(float(DK));
+
+    // Replay the checkpoint prefix before producing the pass's outputs.
+    if (gl_LocalInvocationIndex == 0) {
+        span = uvec4(batch.words[4], batch.words[1], batch.words[1] + batch.words[0], batch.words[5]);
+    }
+    barrier();
+    uint at = row * LANES;
+    vec4 s0 = state.values[at + lanes.x];
+    vec4 s1 = state.values[at + lanes.y];
+    vec4 s2 = state.values[at + lanes.z];
+    vec4 s3 = state.values[at + lanes.w];
+    for (uint start = span.x; start < span.z;) {
+        uint count = min(TILE_STEPS, span.z - start);
+        for (uint step = slot; step < count; step += SUBGROUPS) {
+            uint pos = start + step;
+            uint slot_at = power_of_two ? pos & slot_mask : pos % shape.journal_slots;
+            uint base = slot_at * stride;
+            vec2 scales = journal.values[base + stride - shape.n_k_heads + kh].xy;
+            uint shared_at = step * LANES + lane;
+            queries[shared_at] = journal.values[base + query_at] * scales.x * q_scale;
+            keys[shared_at] = journal.values[base + key_at] * scales.y;
+            if (lane < SUBGROUPS) {
+                values[step * SUBGROUPS + lane] = journal.values[base + value_at + lane];
+            }
+            if (lane == 0) {
+                vec4 word = journal.values[base + factors_at];
+                coefficients[step] = (vh & 1u) == 0 ? word.xy : word.zw;
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint step = 0; step < TILE_STEPS; ++step) {
+            if (step >= count) {
+                break;
+            }
+            uint shared_at = step * LANES;
+            vec4 k0 = keys[shared_at + lanes.x];
+            vec4 k1 = keys[shared_at + lanes.y];
+            vec4 k2 = keys[shared_at + lanes.z];
+            vec4 k3 = keys[shared_at + lanes.w];
+            float v = values[step * SUBGROUPS + slot][row_in_warp];
+            vec2 factors = coefficients[step];
+            float pred = reduce_row(vec4(dot(s0, k0), dot(s1, k1), dot(s2, k2), dot(s3, k3)));
+            float delta = (v - factors.x * pred) * factors.y;
+            s0 = s0 * factors.x + k0 * delta;
+            s1 = s1 * factors.x + k1 * delta;
+            s2 = s2 * factors.x + k2 * delta;
+            s3 = s3 * factors.x + k3 * delta;
+            uint pos = start + step;
+            if (pos >= span.y) {
+                vec4 q0 = queries[shared_at + lanes.x];
+                vec4 q1 = queries[shared_at + lanes.y];
+                vec4 q2 = queries[shared_at + lanes.z];
+                vec4 q3 = queries[shared_at + lanes.w];
+                float o = reduce_row(vec4(dot(s0, q0), dot(s1, q1), dot(s2, q2), dot(s3, q3)));
+                if (lane_in_row == 0u) {
+                    output_data.values[(pos - span.y) * value_dim + row] = o;
+                }
+            }
+        }
+        start += count;
+        barrier();
+    }
+    if (span.w != 0) {
+        state.values[at + lanes.x] = s0;
+        state.values[at + lanes.y] = s1;
+        state.values[at + lanes.z] = s2;
+        state.values[at + lanes.w] = s3;
+    }
+}
