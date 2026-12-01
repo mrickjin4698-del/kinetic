@@ -11,6 +11,7 @@ pub(crate) const NAME: &CStr = c"VK_NV_cooperative_matrix2";
 pub(crate) const TILE: (usize, usize) = (128, 128);
 pub(crate) const NARROW_TILE_ROWS: usize = 64;
 pub(crate) const NARROW_TILE_INNER: usize = 64;
+pub(crate) const Q8_NARROW_TILE_INNER: usize = 32;
 pub(crate) const TILE_INNER: usize = 32;
 const WORKGROUP_SIZE: u32 = 128;
 // Two banks of padded f16 weight rows and the batch's token count.

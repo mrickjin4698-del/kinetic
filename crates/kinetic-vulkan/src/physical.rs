@@ -31,6 +31,7 @@ pub struct PhysicalDevice {
     info: DeviceInfo,
     pub(crate) matrix2: bool,
     pub(crate) matrix_narrow_tile: bool,
+    pub(crate) matrix_q8_narrow_tile: bool,
 }
 
 impl PhysicalDevice {
@@ -73,6 +74,7 @@ impl PhysicalDevice {
         let mut driver_info = String::new();
         let mut matrix2 = false;
         let mut matrix_narrow_tile = false;
+        let mut matrix_q8_narrow_tile = false;
         if props.api_version >= API_VERSION {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
@@ -160,6 +162,13 @@ impl PhysicalDevice {
                     cooperative_matrix2::NARROW_TILE_ROWS,
                     cooperative_matrix2::NARROW_TILE_INNER,
                 );
+            matrix_q8_narrow_tile = matrix2
+                && cooperative_matrix2::has_tile(
+                    instance,
+                    raw,
+                    cooperative_matrix2::NARROW_TILE_ROWS,
+                    cooperative_matrix2::Q8_NARROW_TILE_INNER,
+                );
             driver_name = c_text(p12.driver_name_as_c_str());
             driver_info = c_text(p12.driver_info_as_c_str());
         }
@@ -197,6 +206,7 @@ impl PhysicalDevice {
             info,
             matrix2,
             matrix_narrow_tile,
+            matrix_q8_narrow_tile,
         })
     }
 }

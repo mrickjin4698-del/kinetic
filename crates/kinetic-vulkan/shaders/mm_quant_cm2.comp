@@ -11,6 +11,7 @@
 // glslang -V --target-env vulkan1.3 -Os --spirv-val -DWEIGHT_BITS=8 -o mm_q8_0_cm2.spv mm_quant_cm2.comp
 // Use WEIGHT_BITS=4 and WEIGHT_BITS=6 for mm_q4_k_cm2.spv and mm_q6_k_cm2.spv.
 // Add WEIGHT_ROWS=64 for mm_q{4_k,6_k,8_0}_cm2_narrow.spv.
+// Add WEIGHT_ROWS=64 and INNER_TILE=32 for mm_q8_0_cm2_narrow32.spv.
 // Add WEIGHT_ROWS=64 and FUSED_SWIGLU for mm_q4_k_cm2_swiglu.spv.
 
 #ifndef WEIGHT_ROWS
@@ -43,7 +44,10 @@ layout(std430, binding = 3) readonly buffer Scales { vec2 values[]; } inv_scale;
 layout(std430, binding = 4) writeonly buffer Output { float values[]; } output_data;
 layout(std430, binding = 5) readonly buffer Batch { uint words[]; } batch;
 
-const uint K_STEP = ROWS == 64 ? 64 : 32;
+#ifndef INNER_TILE
+#define INNER_TILE (ROWS == 64 ? 64 : 32)
+#endif
+const uint K_STEP = INNER_TILE;
 const uint SUBSTEPS = K_STEP / 32;
 const uint BLOCK_VALUES = WEIGHT_BITS == 8 ? 32 : 256;
 const uint STEPS_PER_BLOCK = BLOCK_VALUES / 32;

@@ -258,7 +258,20 @@ impl Kernels {
             // Prefer the narrow tile. Unsupported shapes fall back through
             // the wider CM2 and KHR paths.
             mm_cm2: if matrix && device.matrix2() {
-                use crate::cooperative_matrix2::{NARROW_TILE_INNER, NARROW_TILE_ROWS, TILE, TILE_INNER};
+                use crate::cooperative_matrix2::{
+                    NARROW_TILE_INNER, NARROW_TILE_ROWS, Q8_NARROW_TILE_INNER, TILE, TILE_INNER,
+                };
+                let q8_tile = device.matrix_q8_narrow_tile().then(|| {
+                    let shader = include_bytes!("../shaders/mm_q8_0_cm2_narrow32.spv").as_slice();
+                    gemv("mm_q8_0_cm2_narrow32", [shader; 2])
+                        .ok()
+                        .map(|kernel| WorkgroupProjection {
+                            ty: TensorType::Q8_0,
+                            kernel,
+                            rows: NARROW_TILE_ROWS,
+                            inner: Q8_NARROW_TILE_INNER,
+                        })
+                }).flatten();
                 let shaders = [
                     (
                         TensorType::Q8_0,
@@ -282,7 +295,7 @@ impl Kernels {
                         include_bytes!("../shaders/mm_q6_k_cm2_narrow.spv").as_slice(),
                     ),
                 ];
-                shaders.into_iter().flat_map(|(ty, wide_name, wide, narrow_name, narrow)| {
+                let legacy = shaders.into_iter().flat_map(|(ty, wide_name, wide, narrow_name, narrow)| {
                     let narrow = device.matrix_narrow_tile().then(|| {
                         gemv(narrow_name, [narrow; 2]).ok().map(|kernel| WorkgroupProjection {
                             ty, kernel, rows: NARROW_TILE_ROWS, inner: NARROW_TILE_INNER,
@@ -292,7 +305,8 @@ impl Kernels {
                         ty, kernel, rows: TILE.0, inner: TILE_INNER,
                     });
                     narrow.into_iter().chain(wide)
-                }).collect()
+                });
+                q8_tile.into_iter().chain(legacy).collect()
             } else {
                 Vec::new()
             },
