@@ -13,6 +13,7 @@
 // the head's one gate value at `gate_at` in the token's row.
 
 const TOKEN_ROWS: u32 = 1u;
+const KV_SPLITS: u32 = SUBGROUPS;
 
 @compute @workgroup_size(THREADS * HEADS)
 fn main(

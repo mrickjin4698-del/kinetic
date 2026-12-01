@@ -154,3 +154,50 @@ fn prompts_give_the_same_bits_however_cut() {
         );
     }
 }
+
+/// A batch crossing the split threshold must agree with one-token decoding.
+/// Draft verification also uses the same reduction before a rollback.
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF and a Vulkan device"]
+fn long_decode_matches_batched_and_drafted_rows() {
+    let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+    let file = GgufFile::open(&path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let gpu = VulkanModel::load(&model, 8192, true).unwrap();
+    assert!(gpu.matrix(), "needs Vulkan cooperative matrices");
+    let ids = prompt(gpu.n_vocab());
+    let prefix: Vec<u32> = ids.iter().copied().cycle().take(4092).collect();
+    let draft = &ids[31..47];
+    let mut state = gpu.new_state().unwrap();
+    let prefill = |state: &mut VulkanState| {
+        gpu.reset(state).unwrap();
+        gpu.set_prompt(state, true);
+        gpu.advance_state(state, &prefix).unwrap();
+        gpu.set_prompt(state, false);
+    };
+
+    prefill(&mut state);
+    let mut expected = Vec::new();
+    for token in draft {
+        expected.extend(
+            gpu.run(&mut state, std::slice::from_ref(token), false)
+                .unwrap()
+                .logits,
+        );
+    }
+    prefill(&mut state);
+    assert_eq!(
+        bits(&gpu.run(&mut state, draft, true).unwrap().logits),
+        bits(&expected)
+    );
+
+    prefill(&mut state);
+    gpu.checkpoint(&mut state).unwrap();
+    assert_eq!(
+        bits(&gpu.run(&mut state, draft, true).unwrap().logits),
+        bits(&expected)
+    );
+    gpu.rollback(&mut state, 7).unwrap();
+    let resumed = gpu.run(&mut state, &draft[7..], true).unwrap().logits;
+    assert_eq!(bits(&resumed), bits(&expected[7 * gpu.n_vocab()..]));
+}

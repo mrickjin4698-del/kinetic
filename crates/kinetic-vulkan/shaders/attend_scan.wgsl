@@ -27,15 +27,15 @@ fn scan(t: u32, head: u32, slot: u32, lane: u32, interleave: bool) -> AttentionP
     let first = kv_head * HD / 2u + lane;
     let first_pos = start + slot;
     // Walk the ring in words, wrapping once if the stride crosses its end.
-    let cache_step = SUBGROUPS % shape.slots;
+    let cache_step = KV_SPLITS % shape.slots;
     let word_step = cache_step * row_words;
     let wrap_at = (shape.slots - cache_step) * row_words;
     var cache_offset = (first_pos % shape.slots) * row_words;
     var p = first_pos;
     if interleave {
         // Interleave two reads, then apply the two softmax updates in order.
-        let pair_end = len - min(len, SUBGROUPS);
-        for (; p < pair_end; p += 2u * SUBGROUPS) {
+        let pair_end = len - min(len, KV_SPLITS);
+        for (; p < pair_end; p += 2u * KV_SPLITS) {
             let offset1 = next_offset(cache_offset, word_step, wrap_at);
             let row0 = cache_offset + first;
             let row1 = offset1 + first;
@@ -72,7 +72,7 @@ fn scan(t: u32, head: u32, slot: u32, lane: u32, interleave: bool) -> AttentionP
             cache_offset = next_offset(offset1, word_step, wrap_at);
         }
     }
-    for (; p < len; p += SUBGROUPS) {
+    for (; p < len; p += KV_SPLITS) {
         let row = cache_offset + first;
         var qk = 0.0;
         var values: array<u32, PAIRS>;

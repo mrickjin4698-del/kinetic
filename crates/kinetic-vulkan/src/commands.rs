@@ -85,7 +85,7 @@ impl Commands {
         self.prompt = prompt;
     }
 
-    /// Uses separate workgroups for the four partials of packed attention,
+    /// Uses separate workgroups for the partials of packed attention,
     /// when the scratch fits the batch. Successive layers reuse the scratch.
     pub fn set_split_kv(&mut self, scratch: Rc<SplitKvScratch>) {
         self.split_kv = Some(scratch);

@@ -89,28 +89,45 @@ impl AttentionShape {
     }
 }
 
+// Match the two split-attention variants in build.rs.
 const KV_SPLITS: usize = 4;
+const LONG_KV_SPLITS: usize = 32;
 
-/// Device storage for the four partials of each head in packed 256-wide attention.
-pub struct SplitKvScratch(DeviceBuffer<f32>);
+/// Device storage for the partials of each head in packed 256-wide attention.
+pub struct SplitKvScratch {
+    partials: DeviceBuffer<f32>,
+    splits: usize,
+}
 
 impl SplitKvScratch {
-    fn words(rows: usize, heads: usize) -> Option<usize> {
+    fn words(rows: usize, heads: usize, splits: usize) -> Option<usize> {
         rows.checked_mul(heads)?
-            .checked_mul(KV_SPLITS * (256 + 2))
+            .checked_mul(splits * (256 + 2))
             .filter(|&n| n != 0 && u32::try_from(n).is_ok())
     }
 
-    /// Holds the partials for up to `rows` queries of `heads` heads each.
+    /// Holds four partials for each query and head.
     pub fn new(device: &Rc<Device>, rows: usize, heads: usize) -> Result<Self> {
-        let words = Self::words(rows, heads)
+        Self::with_splits(device, rows, heads, KV_SPLITS)
+    }
+
+    /// Holds the 32 partials used by the long-context decoder.
+    pub fn for_long_decode(device: &Rc<Device>, rows: usize, heads: usize) -> Result<Self> {
+        Self::with_splits(device, rows, heads, LONG_KV_SPLITS)
+    }
+
+    fn with_splits(device: &Rc<Device>, rows: usize, heads: usize, splits: usize) -> Result<Self> {
+        let words = Self::words(rows, heads, splits)
             .ok_or_else(|| Error::Shape("split attention scratch size".into()))?;
-        Ok(Self(DeviceBuffer::new(device, words)?))
+        Ok(Self {
+            partials: DeviceBuffer::new(device, words)?,
+            splits,
+        })
     }
 
     /// Device bytes held.
     pub fn size_bytes(&self) -> usize {
-        self.0.len() * size_of::<f32>()
+        self.partials.len() * size_of::<f32>()
     }
 }
 
@@ -518,18 +535,27 @@ impl Kernels {
                     packed
                         && hd == 256
                         && shape.window.is_none()
-                        && shape.n_head <= MAX_GROUPS as usize / KV_SPLITS
+                        && cache.slots >= batch.positions()
+                        && shape.n_head <= MAX_GROUPS as usize / scratch.splits
                         && !commands.prompt()
-                        && SplitKvScratch::words(rows, shape.n_head)
-                            .is_some_and(|words| scratch.0.len() >= words)
+                        && SplitKvScratch::words(rows, shape.n_head, scratch.splits)
+                            .is_some_and(|words| scratch.partials.len() >= words)
                 })
                 .cloned();
-            if let Some((scratch, [scan, merge])) = split.zip(self.attend_256_split.as_ref()) {
+            let split = split.and_then(|scratch| {
+                let kernels = if scratch.splits == LONG_KV_SPLITS {
+                    &self.attend_256_split_wide
+                } else {
+                    &self.attend_256_split
+                };
+                kernels.as_ref().map(|kernels| (scratch, kernels))
+            });
+            if let Some((scratch, [scan, merge])) = split {
                 let common = [
                     batch_words,
                     qkv.allocation(),
                     cache.data.allocation(),
-                    scratch.0.allocation(),
+                    scratch.partials.allocation(),
                 ];
                 let grid = [shape.n_head as u32, rows as u32, 1];
                 // SAFETY: shapes, outputs and scratch cover the recorded batch.
@@ -539,7 +565,7 @@ impl Kernels {
                         scan,
                         &common,
                         &constants,
-                        [grid[0] * KV_SPLITS as u32, grid[1], 1],
+                        [grid[0] * scratch.splits as u32, grid[1], 1],
                     );
                     commands.dispatch(
                         merge,

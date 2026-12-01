@@ -193,7 +193,7 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "attend_256_split",
-        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const KV_SPLITS: u32 = 4u;",
         &[
             "attend_packed",
             "attend_shared",
@@ -205,11 +205,33 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "attend_256_split_merge",
-        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const KV_SPLITS: u32 = 4u;",
         &[
             "attend_shared",
             "attend_split_buffer",
             "attend_split_merge",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_split_wide",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const KV_SPLITS: u32 = 32u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_split_buffer",
+            "attend_split",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_split_merge_wide",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const KV_SPLITS: u32 = 32u;",
+        &[
+            "attend_shared",
+            "attend_split_buffer",
+            "attend_split_merge_wide",
             "put_q8",
         ],
     ),

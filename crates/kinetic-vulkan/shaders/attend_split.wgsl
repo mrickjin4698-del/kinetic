@@ -9,8 +9,8 @@ fn main(
     if t >= batch[0] {
         return;
     }
-    let head = group.x / SUBGROUPS;
-    let slot = group.x % SUBGROUPS;
+    let head = group.x / KV_SPLITS;
+    let slot = group.x % KV_SPLITS;
     let p = scan(t, head, slot, lane, true);
     let at = split_at(t, head, slot);
     if lane == 0u {

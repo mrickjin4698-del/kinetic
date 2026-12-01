@@ -1033,7 +1033,8 @@ fn paired_prompt_attention_matches_single_queries() {
             let rows = 80;
             let tokens = 73;
             let start = 509;
-            let positions = start + rows;
+            let long_start = 4096;
+            let positions = long_start + rows;
             let shape = AttentionShape {
                 n_head,
                 n_head_kv: 2,
@@ -1062,15 +1063,15 @@ fn paired_prompt_attention_matches_single_queries() {
             batch.set(tokens, start, 0..0, None).unwrap();
 
             let split_scratch = Rc::new(SplitKvScratch::new(dev, rows, n_head).unwrap());
-            let run = |shape, prompt, split| {
+            let run = |batch: &Batch, shape, prompt, scratch: Option<&Rc<SplitKvScratch>>| {
                 let mut commands = Commands::new(dev).unwrap();
                 commands.set_prompt(prompt);
-                if split {
-                    commands.set_split_kv(Rc::clone(&split_scratch));
+                if let Some(scratch) = scratch {
+                    commands.set_split_kv(Rc::clone(scratch));
                 }
                 batch.record_upload(&mut commands).unwrap();
                 gpu.kernels
-                    .attend_prepared(&batch, shape, &qkv, &cache, &out, &mut commands)
+                    .attend_prepared(batch, shape, &qkv, &cache, &out, &mut commands)
                     .unwrap();
                 commands.submit().unwrap();
                 out.values().to_vec().unwrap()[..tokens * width].to_vec()
@@ -1079,10 +1080,10 @@ fn paired_prompt_attention_matches_single_queries() {
                 window: Some(positions),
                 ..shape.clone()
             };
-            let single = run(&shape, false, false);
-            let grouped = run(&window, true, false);
-            let paired = run(&shape, true, false);
-            let split = run(&shape, false, true);
+            let single = run(&batch, &shape, false, None);
+            let grouped = run(&batch, &window, true, None);
+            let paired = run(&batch, &shape, true, None);
+            let split = run(&batch, &shape, false, Some(&split_scratch));
             for (kind, got) in [("grouped", grouped), ("paired", paired), ("split", split)] {
                 for (i, (&a, b)) in single.iter().zip(got).enumerate() {
                     assert!(a.is_finite());
@@ -1092,6 +1093,17 @@ fn paired_prompt_attention_matches_single_queries() {
                         "{kind} attention with {n_head} heads at element {i}"
                     );
                 }
+            }
+
+            batch.set(tokens, long_start, 0..0, None).unwrap();
+            let single = run(&batch, &shape, false, None);
+            let wide_scratch = Rc::new(SplitKvScratch::for_long_decode(dev, rows, n_head).unwrap());
+            let split = run(&batch, &shape, false, Some(&wide_scratch));
+            for (i, (&a, b)) in single.iter().zip(split).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "long split attention with {n_head} heads at element {i}: {a} vs {b}"
+                );
             }
         }
     }
