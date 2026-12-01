@@ -132,6 +132,35 @@ impl DeltaState {
         self.state.zero()
     }
 
+    /// Empties every recurrent state in a single queue submission on Vulkan.
+    pub fn clear_all<'a>(
+        device: &Rc<Device>,
+        states: impl Iterator<Item = &'a mut Self>,
+    ) -> Result<()> {
+        #[cfg(metal_driver)]
+        {
+            let _ = device;
+            for state in states {
+                state.clear()?;
+            }
+        }
+        #[cfg(not(metal_driver))]
+        {
+            let mut states = states.peekable();
+            if states.peek().is_some() {
+                let mut commands = Commands::new(device)?;
+                commands.independent(|commands| {
+                    for state in states {
+                        commands.zero(&state.state)?;
+                    }
+                    Ok(())
+                })?;
+                commands.submit()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Device bytes held.
     pub fn size_bytes(&self) -> usize {
         4 * (self.state.len() + self.journal.len()) + self.ring.size_bytes()

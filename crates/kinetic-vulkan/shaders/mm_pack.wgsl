@@ -1,7 +1,7 @@
 enable f16;
 
-// Pack one token per workgroup. The f16 blocks of 32 inputs are laid out
-// as [block][token][word of four f16s] for the matrix staging loops.
+// Pack one contiguous f16 row per token. Workgroup matrix loads can read
+// each K tile directly, using the input width as the row stride.
 struct Shape {
     blocks: u32,
 }
@@ -48,7 +48,7 @@ fn main(
         inv_scale[row] = vec2<f32>(1.0 / sx, 0.0);
     }
     for (var i = tid; i < steps * 8u; i += THREADS) {
-        let at = (i / 8u * tokens + row) * 8u + i % 8u;
-        packed[at] = vec4<f16>(x[row * steps * 8u + i] * sx);
+        let at = row * steps * 8u + i;
+        packed[at] = vec4<f16>(x[at] * sx);
     }
 }

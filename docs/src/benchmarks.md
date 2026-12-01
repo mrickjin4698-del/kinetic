@@ -69,6 +69,40 @@ kinetic bench model.gguf --device cuda -r 3
 llama-bench -m model.gguf -p 512 -n 128 -r 3 -ngl 99 -fa on
 ```
 
+## Local Vulkan comparison
+
+Windows, RTX 5070 Ti Laptop GPU, NVIDIA driver 610.88, and eight CPU
+threads. Both engines used the same GGUF for each comparison and placed
+all model layers on the Vulkan device. Each result is the best of five
+measured runs after a warm-up, in tokens per second. The generation tests
+run one token at a time from an empty context. The Kinetic values for
+`tg128` are from the run that measured `pp512`.
+
+| Model | Test | Kinetic `916f71a` | Optimized Kinetic | llama.cpp Vulkan `b12858` |
+|---|---|---:|---:|---:|
+| Qwen3.5 4B Q8_0 | pp512 | 3,452.0 | 3,803.2 | 4,787.8 |
+| | pp2048 | 3,052.2 | 3,356.5 | 4,041.1 |
+| | tg128 | 83.3 | 83.0 | 79.0 |
+| Qwen3.5 9B Q4_K_M | pp512 | 1,570.6 | 1,827.9 | 2,662.0 |
+| | pp2048 | 1,495.0 | 1,781.9 | 2,106.8 |
+| | tg128 | 71.6 | 73.3 | 62.1 |
+
+Prefill throughput improved by 10% on Q8_0 and 16–19% on Q4_K_M. The
+remaining prefill gap ranges from 15% to 31% in these workloads.
+
+Build this version of `vulkan_bench.rs` in each Kinetic checkout to use
+the same warm-up and prompt lengths. The example measures prefill before
+any prompt cache is applied. Use the example's device index and the
+matching device name from `llama-bench --list-devices`.
+
+```powershell
+$env:RAYON_NUM_THREADS = '8'
+cargo build --locked --release -p kinetic-models --features vulkan --example vulkan_bench
+.\target\release\examples\vulkan_bench.exe $model 0 512 5
+.\target\release\examples\vulkan_bench.exe $model 0 2048 5
+llama-bench -m $model -dev Vulkan1 -ngl 99 -t 8 -b 512 -ub 512 -fa on -p 512,2048 -n 128 -r 5 -o json
+```
+
 ## Results
 
 Kinetic 0.1.0 against llama.cpp build b12001, tokens per second, higher is

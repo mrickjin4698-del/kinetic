@@ -184,7 +184,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         &self.alloc
     }
 
-    fn device(&self) -> &Rc<Device> {
+    pub(crate) fn device(&self) -> &Rc<Device> {
         &self.alloc.device
     }
 

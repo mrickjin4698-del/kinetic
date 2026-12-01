@@ -38,8 +38,8 @@ use std::rc::Rc;
 
 use kinetic_quant::{dequantize_row, Matrix, TensorType};
 use kinetic_vulkan::{
-    Batch, Commands, Device, DeviceBuffer, DeviceMatrix, Graph, HostBuffer, Instance, Kernels, Out,
-    PhysicalDevice, Rows, SplitKvScratch,
+    Batch, Commands, DeltaState, Device, DeviceBuffer, DeviceMatrix, Graph, HostBuffer, Instance,
+    Kernels, Out, PhysicalDevice, Rows, SplitKvScratch,
 };
 
 use crate::model::{embed_into, Mark};
@@ -485,13 +485,17 @@ impl<'m> VulkanModel<'m> {
 
     /// Empties `state` for a new sequence, keeping its buffers.
     pub fn reset(&self, state: &mut VulkanState) -> kinetic_vulkan::Result<()> {
+        // A new sequence overwrites its KV cache and convolution slots
+        // before reading them. Only the recurrent matrices need clearing.
+        let recurrent = state.layers.iter_mut().filter_map(|layer| match layer {
+            LayerState::DeltaNet(state) => Some(state),
+            _ => None,
+        });
+        DeltaState::clear_all(&self.gpu.device, recurrent)?;
         state.pos = 0;
         state.checkpoint = None;
         state.prompt = false;
         state.marks.clear();
-        for (layer, s) in self.slot_layers().zip(&mut state.layers) {
-            layer.clear(s)?;
-        }
         Ok(())
     }
 
