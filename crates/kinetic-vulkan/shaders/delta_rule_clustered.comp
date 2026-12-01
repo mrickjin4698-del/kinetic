@@ -10,6 +10,7 @@
 // interleaved vec4 segments in the same order in prompt, decode, and replay.
 // Regenerate with Khronos glslang 16.6.0:
 // glslang -V --target-env vulkan1.3 -Os --spirv-val -o delta_rule_clustered.spv delta_rule_clustered.comp
+// Add -DINLINE_NORMS for delta_rule_clustered_inline.spv.
 layout(local_size_x = 128) in;
 layout(push_constant) uniform Shape {
     uint channels;
@@ -45,6 +46,13 @@ float reduce_row(vec4 dots) {
     part += subgroupShuffleXor(part, 1u);
     return part;
 }
+
+#ifdef INLINE_NORMS
+float delta_norm_scale(vec4 x, float eps) {
+    float norm = sqrt(subgroupAdd(dot(x, x)));
+    return 1.0 / max(norm, eps);
+}
+#endif
 
 void main() {
     uint slot = gl_SubgroupID;
@@ -83,10 +91,19 @@ void main() {
             uint pos = start + step;
             uint slot_at = power_of_two ? pos & slot_mask : pos % shape.journal_slots;
             uint base = slot_at * stride;
-            vec2 scales = journal.values[base + stride - shape.n_k_heads + kh].xy;
             uint shared_at = step * LANES + lane;
+#ifdef INLINE_NORMS
+            vec4 raw_k = journal.values[base + key_at];
+            keys[shared_at] = raw_k * delta_norm_scale(raw_k, shape.eps);
+            if (pos >= span.y) {
+                vec4 raw_q = journal.values[base + query_at];
+                queries[shared_at] = raw_q * delta_norm_scale(raw_q, shape.eps) * q_scale;
+            }
+#else
+            vec2 scales = journal.values[base + stride - shape.n_k_heads + kh].xy;
             queries[shared_at] = journal.values[base + query_at] * scales.x * q_scale;
             keys[shared_at] = journal.values[base + key_at] * scales.y;
+#endif
             if (lane < SUBGROUPS) {
                 values[step * SUBGROUPS + lane] = journal.values[base + value_at + lane];
             }

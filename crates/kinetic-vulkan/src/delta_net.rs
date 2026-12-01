@@ -418,7 +418,12 @@ impl Kernels {
         // including any tokens after the checkpoint that precede the pass.
         // Each head writes its own vector at the end of its journal row.
         let clustered = self.delta_rule_clustered.as_ref();
-        let prepared = clustered.is_some() || (!replay && commands.prompt() && batch.rows() > 64);
+        // Short passes can normalize inside the recurrence without an extra dispatch.
+        let inline = clustered
+            .and_then(|(_, inline)| inline.as_ref())
+            .filter(|_| batch.rows() <= 16);
+        let prepared = inline.is_none()
+            && (clustered.is_some() || (!replay && commands.prompt() && batch.rows() > 64));
         if prepared {
             unsafe {
                 commands.dispatch(
@@ -441,7 +446,7 @@ impl Kernels {
             .filter(|_| prepared && masked);
         // A layer that uses the clustered reduction also uses it to replay.
         let (rule, rows_per_group) = match (clustered, tiled) {
-            (Some(rule), _) => (rule, 16),
+            (Some((rule, _)), _) => (inline.unwrap_or(rule), 16),
             (None, Some((rule, rows))) => (rule, *rows),
             (None, None) if masked => (&self.delta_rule_masked, 4),
             (None, None) => (&self.delta_rule, 4),
