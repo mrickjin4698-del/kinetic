@@ -1,0 +1,171 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+// Workgroup matrix projections for packed f16 prompt inputs. The weight
+// formats use the same Vulkan layout as their GEMV and KHR matrix kernels.
+// Regenerate each SPIR-V binary with Khronos glslang 16.6.0:
+// glslang -V --target-env vulkan1.3 -Os --spirv-val -DWEIGHT_BITS=8 -o mm_q8_0_cm2.spv mm_quant_cm2.comp
+// Use WEIGHT_BITS=4 for mm_q4_k_cm2.spv and 6 for mm_q6_k_cm2.spv.
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Shape {
+    uint rows;
+    uint blocks;
+    uint stride;
+    uint offset;
+    uint packed_rows;
+} shape;
+layout(std430, binding = 0) readonly buffer Weights { uvec4 words[]; } weight;
+layout(std430, binding = 2) readonly buffer Packed { float16_t values[]; } packed;
+layout(std430, binding = 3) readonly buffer Scales { vec2 values[]; } inv_scale;
+layout(std430, binding = 4) writeonly buffer Output { float values[]; } output_data;
+layout(std430, binding = 5) readonly buffer Batch { uint words[]; } batch;
+
+const uint ROWS = 128;
+const uint TOKENS = 128;
+const uint K_STEP = 32;
+const uint BLOCK_VALUES = WEIGHT_BITS == 8 ? 32 : 256;
+const uint STEPS_PER_BLOCK = BLOCK_VALUES / K_STEP;
+// Eight vectors of data and four of padding keep the rows 32-byte aligned.
+const uint WEIGHT_STRIDE = 12;
+const uint BANK_SIZE = ROWS * WEIGHT_STRIDE;
+
+shared uvec4 active_tokens;
+shared f16vec4 weight_tile[2 * BANK_SIZE];
+
+#if WEIGHT_BITS == 8
+f16vec4 unpack_quants(uint quants) {
+    // Bias each signed byte into the exact integer range of a half.
+    uvec2 bits = (uvec2(quants, quants >> 8) & 0x00ff00ffu) ^ 0x64806480u;
+    f16vec2 even = unpackFloat2x16(bits.x);
+    f16vec2 odd = unpackFloat2x16(bits.y);
+    return f16vec4(even.x, odd.x, even.y, odd.y) - f16vec4(1152.0);
+}
+
+void stage_weights(uint row, uint step, uint dst) {
+    const uint GROUP_ROWS = 4;
+    uint index = (row / GROUP_ROWS * shape.blocks + step) * GROUP_ROWS + row % GROUP_ROWS;
+    uint pair = weight.words[shape.rows * shape.blocks * 2 + index / 8][(index / 2) & 3];
+    float16_t scale = unpackFloat2x16(pair)[index & 1];
+    uvec4 low = weight.words[index * 2];
+    uvec4 high = weight.words[index * 2 + 1];
+    for (uint i = 0; i < 4; ++i) {
+        weight_tile[dst + i] = unpack_quants(low[i]) * scale;
+        weight_tile[dst + 4 + i] = unpack_quants(high[i]) * scale;
+    }
+}
+#else
+vec4 unpack_bytes(uint word) {
+    return vec4(uvec4(word, word >> 8, word >> 16, word >> 24) & 255u);
+}
+
+void stage_weights(uint row, uint step, uint dst) {
+    uint sub = step % STEPS_PER_BLOCK;
+    uint block = row * shape.blocks + step / STEPS_PER_BLOCK;
+#if WEIGHT_BITS == 4
+    uvec4 header = weight.words[block * 9];
+    uint shift = (sub & 3) * 8;
+    uvec2 factors = header.yz >> shift;
+    if (sub < 4) {
+        factors &= 63;
+    } else {
+        uint tail = header.w >> shift;
+        factors = ((factors >> 2) & 48) | (uvec2(tail, tail >> 4) & 15);
+    }
+    vec2 dm = unpackHalf2x16(header.x) * vec2(factors);
+    uint first = block * 9 + 1 + 2 * (sub / 2);
+    for (uint half_row = 0; half_row < 2; ++half_row) {
+        uvec4 quants = weight.words[first + half_row];
+        for (uint i = 0; i < 4; ++i) {
+            uint word = (quants[i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
+            precise vec4 decoded = dm.x * unpack_bytes(word) - dm.y;
+            weight_tile[dst + half_row * 4 + i] = f16vec4(decoded);
+        }
+    }
+#elif WEIGHT_BITS == 6
+    uint total = shape.rows * shape.blocks;
+    uint half_block = sub / 4;
+    uint group = sub & 3;
+    uint pair = weight.words[total * 13 + block / 8][(block / 2) & 3];
+    float d = unpackHalf2x16(pair)[block & 1];
+    uvec4 scales = weight.words[total * 12 + block];
+    for (uint half_row = 0; half_row < 2; ++half_row) {
+        uint s = 2 * sub + half_row;
+        float scale = d * float(bitfieldExtract(int(scales[s / 4]), int(s & 3) * 8, 8));
+        uvec4 low = weight.words[block * 8 + 4 * half_block + 2 * (group & 1) + half_row];
+        uvec4 high = weight.words[total * 8 + block * 4 + 2 * half_block + half_row];
+        for (uint i = 0; i < 4; ++i) {
+            uint word = ((low[i] >> (4 * (group / 2))) & 0x0f0f0f0fu) |
+                        (((high[i] >> (2 * group)) & 0x03030303u) << 4);
+            weight_tile[dst + half_row * 4 + i] = f16vec4(scale * (unpack_bytes(word) - 32.0));
+        }
+    }
+#else
+#error Unsupported weight format
+#endif
+}
+#endif
+
+float scale_output(const in uint row, const in uint token, const in float value,
+                   const in uint origin, const in uint count) {
+    return value * inv_scale.values[min(origin + token, count - 1)].x;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0) {
+        active_tokens = uvec4(batch.words[0], 0, 0, 0);
+    }
+    barrier();
+
+    uint count = active_tokens.x;
+    uint row = gl_WorkGroupID.x * ROWS;
+    uint token = gl_WorkGroupID.y * TOKENS;
+    if (token >= count) {
+        return;
+    }
+
+    // The host ensures every token tile fits the packed buffer. Columns
+    // beyond the active token count are independent and are discarded below.
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeUndefinedNV> inputs =
+        createTensorLayoutNV(2, gl_CooperativeMatrixClampModeUndefinedNV);
+    inputs = setTensorLayoutDimensionNV(inputs, shape.packed_rows, shape.blocks * BLOCK_VALUES);
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<float, gl_ScopeWorkgroup, ROWS, TOKENS, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeWorkgroup, ROWS, TOKENS, gl_MatrixUseAccumulator>(0.0);
+    for (uint step = 0; step < shape.blocks * STEPS_PER_BLOCK; ++step) {
+        // Stage into the other bank while the next invocation may still be
+        // loading the previous one. The barrier also retires those loads.
+        uint bank = (step & 1) * BANK_SIZE;
+        stage_weights(row + lane, step, bank + lane * WEIGHT_STRIDE);
+        barrier();
+        coopmat<float16_t, gl_ScopeWorkgroup, ROWS, K_STEP, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeWorkgroup, K_STEP, TOKENS, gl_MatrixUseB> b;
+        coopMatLoad(a, weight_tile, bank, WEIGHT_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoadTensorNV(b, packed.values, 0,
+            sliceTensorLayoutNV(inputs, int(token), TOKENS, int(step * K_STEP), K_STEP), transpose);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    coopMatPerElementNV(sum, sum, scale_output, token, count);
+
+    if (count - token >= TOKENS) {
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeUndefinedNV> outputs =
+            createTensorLayoutNV(2, gl_CooperativeMatrixClampModeUndefinedNV);
+        outputs = setTensorLayoutDimensionNV(outputs, count, shape.rows);
+        outputs = setTensorLayoutStrideNV(outputs, shape.stride, 1);
+        coopMatStoreTensorNV(sum, output_data.values, shape.offset,
+            sliceTensorLayoutNV(outputs, int(token), TOKENS, int(row), ROWS), transpose);
+    } else {
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> outputs =
+            createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+        outputs = setTensorLayoutDimensionNV(outputs, count, shape.rows);
+        outputs = setTensorLayoutStrideNV(outputs, shape.stride, 1);
+        coopMatStoreTensorNV(sum, output_data.values, shape.offset,
+            sliceTensorLayoutNV(outputs, int(token), TOKENS, int(row), ROWS), transpose);
+    }
+}

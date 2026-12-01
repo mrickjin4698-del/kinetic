@@ -5,7 +5,7 @@ use ash::vk;
 use crate::attention::SplitKvScratch;
 use crate::device::Device;
 use crate::error::{Check, Error, Result};
-use crate::memory::Allocation;
+use crate::memory::{Allocation, DeviceBuffer, DeviceCopy};
 use crate::pipeline::Kernel;
 
 /// Timestamps one command list can record.
@@ -252,6 +252,25 @@ impl Commands {
         }
         self.kernels.push(Rc::clone(kernel));
         self.buffers.extend(buffers.iter().map(|&b| Rc::clone(b)));
+    }
+
+    /// Records a fill of a device buffer with zeros.
+    pub(crate) fn zero<T: DeviceCopy>(&mut self, buffer: &DeviceBuffer<T>) -> Result<()> {
+        if !Rc::ptr_eq(&self.device, buffer.device()) {
+            return Err(Error::Shape(
+                "buffer to clear belongs to another device".into(),
+            ));
+        }
+        self.order();
+        // SAFETY: the device buffer has transfer destination usage and its
+        // allocation is held by the graph until the fill has completed.
+        unsafe {
+            self.device
+                .raw
+                .cmd_fill_buffer(self.cmd, buffer.raw(), 0, vk::WHOLE_SIZE, 0);
+        }
+        self.buffers.push(Rc::clone(buffer.allocation()));
+        Ok(())
     }
 
     /// Records a copy of `bytes` bytes from `src` at byte `src_offset` to

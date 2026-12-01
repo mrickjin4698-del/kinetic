@@ -201,15 +201,6 @@ impl VulkanLayer {
         })
     }
 
-    /// Empties `state` for a new sequence. Caches and rings need nothing:
-    /// every slot a pass reads was written before it.
-    pub fn clear(&self, state: &mut LayerState) -> R {
-        match state {
-            LayerState::DeltaNet(s) => s.clear(),
-            LayerState::Attention(_) | LayerState::ShortConv(_) | LayerState::Relative(_) => Ok(()),
-        }
-    }
-
     /// Records the layer over the batch, whose input `w.h` holds the stream
     /// `w.x` after this layer's input norm. Leaves `w.h` holding `x` after
     /// the layer, normalized by `next`, the following layer's input norm or

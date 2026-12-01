@@ -69,7 +69,7 @@ pub struct Kernels {
     #[cfg(not(metal_driver))]
     pub(crate) mm_q8_0_packed_narrow: Option<Rc<Kernel>>,
     #[cfg(not(metal_driver))]
-    pub(crate) mm_q8_0_cm2: Option<Rc<Kernel>>,
+    pub(crate) mm_cm2: Vec<(TensorType, Rc<Kernel>)>,
     #[cfg(not(metal_driver))]
     pub(crate) mm_pack: Option<Rc<Kernel>>,
     pub(crate) experts_f32: Rc<Kernel>,
@@ -234,15 +234,18 @@ impl Kernels {
                 .then(|| gemv("mm_q8_0_packed_narrow", [matrix_spirv!("mm_q8_0_packed_narrow").as_slice(); 2]))
                 .transpose()?,
             #[cfg(not(metal_driver))]
-            // Keep the KHR pipeline available if the optional NV one cannot be created.
-            mm_q8_0_cm2: if matrix && device.matrix2() {
-                gemv(
-                    "mm_q8_0_cm2",
-                    [include_bytes!("../shaders/mm_q8_0_cm2.spv").as_slice(); 2],
-                )
-                .ok()
+            // A failed optional pipeline leaves that format on the KHR path.
+            mm_cm2: if matrix && device.matrix2() {
+                [
+                    (TensorType::Q8_0, "mm_q8_0_cm2", include_bytes!("../shaders/mm_q8_0_cm2.spv").as_slice()),
+                    (TensorType::Q4K, "mm_q4_k_cm2", include_bytes!("../shaders/mm_q4_k_cm2.spv").as_slice()),
+                    (TensorType::Q6K, "mm_q6_k_cm2", include_bytes!("../shaders/mm_q6_k_cm2.spv").as_slice()),
+                ]
+                .into_iter()
+                .filter_map(|(ty, name, shader)| gemv(name, [shader; 2]).ok().map(|kernel| (ty, kernel)))
+                .collect()
             } else {
-                None
+                Vec::new()
             },
             #[cfg(not(metal_driver))]
             mm_pack: matrix

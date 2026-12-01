@@ -7,11 +7,12 @@ use crate::instance::Instance;
 
 pub(crate) const NAME: &CStr = c"VK_NV_cooperative_matrix2";
 
-// Match mm_q8_0_cm2.comp.
-pub(crate) const TILE: (usize, usize) = (64, 128);
+// Match mm_quant_cm2.comp.
+pub(crate) const TILE: (usize, usize) = (128, 128);
 const K: u32 = 32;
 const WORKGROUP_SIZE: u32 = 128;
-const SHARED_BYTES: u32 = 16 + TILE.0 as u32 * 12 * 8;
+// Two banks of padded f16 weight rows and the batch's token count.
+const SHARED_BYTES: u32 = 16 + 2 * TILE.0 as u32 * 12 * 8;
 
 // These types mirror Vulkan-Headers. Ash 0.38 predates the extension.
 #[repr(C)]

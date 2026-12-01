@@ -629,6 +629,7 @@ fn mismatched_shapes_are_rejected() {
 /// they were. With `big`, every third token's inputs go past what f16
 /// holds.
 fn check_matrix_pass(
+    gpus: &[Gpu],
     ty: TensorType,
     rows: usize,
     cols: usize,
@@ -636,7 +637,7 @@ fn check_matrix_pass(
     tokens: usize,
     big: bool,
 ) {
-    for gpu in gpus() {
+    for gpu in gpus {
         let name = &gpu.device.info().name;
         if !gpu.device.info().features.matrix_f16 {
             eprintln!("skipped {name}: no cooperative f16 matrices");
@@ -672,7 +673,9 @@ fn check_matrix_pass(
 
         if held > 64 {
             let scratch = MatrixScratch::new(&gpu.device, cols, held).unwrap();
-            let offsets = [3, rows + 6];
+            // The first projection is aligned for CM2 tensor stores. The
+            // second exercises the unaligned fallback in the same pass.
+            let offsets = [4, rows + 6];
             let stride = 2 * rows + 10;
             let grouped =
                 DeviceBuffer::from_slice(&gpu.device, &vec![-7.5f32; held * stride]).unwrap();
@@ -746,35 +749,39 @@ fn check_matrix_pass(
 // three tiles of tokens.
 #[test]
 fn q8_0_matrix_pass_matches_reference() {
-    check_matrix_pass(TensorType::Q8_0, 37, 2 * 256, 32, 21, false);
-    check_matrix_pass(TensorType::Q8_0, 128, 3 * 256, 160, 130, false);
+    let gpus = gpus();
+    check_matrix_pass(&gpus, TensorType::Q8_0, 37, 2 * 256, 32, 21, false);
+    check_matrix_pass(&gpus, TensorType::Q8_0, 128, 3 * 256, 160, 130, false);
     // The CM2 workgroup path takes a partial final token tile and the same
     // power-of-two input scaling as the KHR matrix pass.
-    check_matrix_pass(TensorType::Q8_0, 128, 2048, 160, 130, true);
+    check_matrix_pass(&gpus, TensorType::Q8_0, 128, 2048, 256, 130, true);
     // The packed narrow pass has partial weight and token tiles and must
     // match the wider unpacked pass, including tokens scaled to fit f16.
-    check_matrix_pass(TensorType::Q8_0, 29, 3 * 256, 160, 130, true);
+    check_matrix_pass(&gpus, TensorType::Q8_0, 29, 3 * 256, 160, 130, true);
 }
 
 /// Inputs past f16's range are scaled into it, not turned to infinity.
 #[test]
 fn matrix_passes_take_inputs_past_f16() {
+    let gpus = gpus();
     for ty in [
         TensorType::Q8_0,
         TensorType::Q4K,
         TensorType::Q5K,
         TensorType::Q6K,
     ] {
-        check_matrix_pass(ty, 64, 2 * 256, 64, 40, true);
-        check_matrix_pass(ty, 65, 2 * 256, 160, 100, true);
+        check_matrix_pass(&gpus, ty, 64, 2 * 256, 64, 40, true);
+        check_matrix_pass(&gpus, ty, 65, 2 * 256, 160, 100, true);
     }
 }
 
 #[test]
 fn k_quant_matrix_passes_match_reference() {
+    let gpus = gpus();
     for ty in [TensorType::Q4K, TensorType::Q5K, TensorType::Q6K] {
-        check_matrix_pass(ty, 37, 5 * 256, 32, 21, false);
-        check_matrix_pass(ty, 128, 3 * 256, 160, 130, false);
+        check_matrix_pass(&gpus, ty, 37, 5 * 256, 32, 21, false);
+        check_matrix_pass(&gpus, ty, 128, 3 * 256, 160, 130, false);
+        check_matrix_pass(&gpus, ty, 128, 4 * 256, 256, 130, true);
     }
 }
 

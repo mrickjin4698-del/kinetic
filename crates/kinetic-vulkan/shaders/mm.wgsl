@@ -169,7 +169,7 @@ fn main(
         }
         let at = xr * LD + xh * INPUT_VECTORS;
         if PACKED {
-            let xi = (ks * count + xrow) * 8u + xh * INPUT_VECTORS;
+            let xi = (xrow * steps + ks) * 8u + xh * INPUT_VECTORS;
             for (var j = 0u; j < INPUT_VECTORS; j++) {
                 xb[at + j] = xp[xi + j];
             }

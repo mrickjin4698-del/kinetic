@@ -492,30 +492,27 @@ impl Kernels {
         if many {
             if let Some(kernels) = self.matrix_kernels(w.ty) {
                 let capacity = batch.rows();
-                let (kernel, tile, input) = match prepared {
+                let (kernel, tile, packed_rows, input) = match prepared {
                     Some(scratch) => {
                         use crate::cooperative_matrix2::TILE;
-                        // The CM2 tile reuses packed inputs for Q8 projections
-                        // with a long product dimension, such as FFN down.
-                        let (kernel, tile) = match (&self.mm_q8_0_cm2, &self.mm_q8_0_packed_narrow)
-                        {
-                            (Some(cm2), _)
-                                if w.ty == TensorType::Q8_0
-                                    && w.rows.is_multiple_of(TILE.0)
-                                    && w.cols >= w.rows
-                                    && w.cols >= 2048
-                                    && capacity >= TILE.1 =>
+                        let cm2 = self.mm_cm2.iter().find(|(ty, _)| *ty == w.ty);
+                        let (kernel, tile, packed_rows) = match (cm2, &self.mm_q8_0_packed_narrow) {
+                            (Some((_, kernel)), _)
+                                if w.rows.is_multiple_of(TILE.0)
+                                    && capacity.is_multiple_of(TILE.1)
+                                    && out.offset.is_multiple_of(4) =>
                             {
-                                (cm2, TILE)
+                                (kernel, TILE, capacity as u32)
                             }
                             (_, Some(narrow)) if w.ty == TensorType::Q8_0 && w.rows <= 32 => {
-                                (narrow, MATRIX_NARROW_TILE)
+                                (narrow, MATRIX_NARROW_TILE, 0)
                             }
-                            _ => (&kernels[2], MATRIX_WIDE_TILE),
+                            _ => (&kernels[2], MATRIX_WIDE_TILE, 0),
                         };
                         (
                             kernel,
                             tile,
+                            packed_rows,
                             [
                                 x.x.allocation(),
                                 scratch.values.allocation(),
@@ -524,14 +521,25 @@ impl Kernels {
                         )
                     }
                     None if capacity > MATRIX_TILE.1 => {
-                        (&kernels[1], MATRIX_WIDE_TILE, x.outputs())
+                        (&kernels[1], MATRIX_WIDE_TILE, 0, x.outputs())
                     }
-                    None => (&kernels[0], MATRIX_TILE, x.outputs()),
+                    None => (&kernels[0], MATRIX_TILE, 0, x.outputs()),
                 };
                 // SAFETY: as below, with f16 blocks and per-token scales when
                 // prepare wrote them, and the original input buffers otherwise.
                 unsafe {
-                    self.record_matrix(kernel, w, input, y, out, capacity, tile, batch, commands)
+                    self.record_matrix(
+                        kernel,
+                        w,
+                        input,
+                        y,
+                        out,
+                        capacity,
+                        tile,
+                        packed_rows,
+                        batch,
+                        commands,
+                    )
                 };
                 return Ok(());
             }
@@ -642,14 +650,14 @@ impl Kernels {
         out: Out,
         capacity: usize,
         tile: (usize, usize),
+        packed_rows: u32,
         batch: &Batch,
         commands: &mut Commands,
     ) {
         let block = block_len(w.ty).expect("matrix kernels take types with GEMV kernels");
-        // SAFETY: matches mm_*.wgsl, which takes gemv.wgsl's bindings and
-        // push constants; it reads the rows and writes the outputs of the
-        // tokens the batch selects, which the caller vouches for, and
-        // tiles past them return early.
+        // SAFETY: the matrix kernels share the GEMV bindings. In a CM2
+        // pass the last word is the padded input row count. The caller
+        // checked that the tile fits it and the output base is aligned.
         unsafe {
             commands.dispatch(
                 kernel,
@@ -666,7 +674,7 @@ impl Kernels {
                     (w.cols / block) as u32,
                     out.stride as u32,
                     out.offset as u32,
-                    0,
+                    packed_rows,
                 ],
                 [
                     w.rows.div_ceil(tile.0) as u32,
