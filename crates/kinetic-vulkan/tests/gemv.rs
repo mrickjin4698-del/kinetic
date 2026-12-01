@@ -1028,7 +1028,7 @@ fn paired_prompt_attention_matches_single_queries() {
         if !gpu.kernels.matrix() {
             continue;
         }
-        for n_head in [4, 6] {
+        for n_head in [4, 6, 8] {
             let dev = &gpu.device;
             let rows = 80;
             let tokens = 73;
@@ -1097,7 +1097,11 @@ fn paired_prompt_attention_matches_single_queries() {
 
             batch.set(tokens, long_start, 0..0, None).unwrap();
             let single = run(&batch, &shape, false, None);
-            let wide_scratch = Rc::new(SplitKvScratch::for_long_decode(dev, rows, n_head).unwrap());
+            let wide_scratch = Rc::new(
+                gpu.kernels
+                    .long_decode_scratch(dev, rows, n_head, shape.supports_grouped_split())
+                    .unwrap(),
+            );
             let split = run(&batch, &shape, false, Some(&wide_scratch));
             for (i, (&a, b)) in single.iter().zip(split).enumerate() {
                 assert!(

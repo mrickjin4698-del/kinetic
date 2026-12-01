@@ -74,6 +74,15 @@ impl AttentionShape {
         self.n_head * self.q_head_len() + 2 * self.kv_dim()
     }
 
+    /// Whether four query heads can share a workgroup in split attention.
+    pub fn supports_grouped_split(&self) -> bool {
+        self.head_dim == 256
+            && self.window.is_none()
+            && self.n_head_kv != 0
+            && self.n_head.is_multiple_of(self.n_head_kv)
+            && (self.n_head / self.n_head_kv).is_multiple_of(GQA_HEADS_PER_GROUP)
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         let fits = matches!(self.head_dim, 64 | 128 | 256)
             && self.n_head_kv > 0
@@ -89,9 +98,12 @@ impl AttentionShape {
     }
 }
 
-// Match the two split-attention variants in build.rs.
+// Match the split-attention variants in build.rs.
 const KV_SPLITS: usize = 4;
 const LONG_KV_SPLITS: usize = 32;
+#[cfg(not(metal_driver))]
+const GQA_KV_SPLITS: usize = 128;
+const GQA_HEADS_PER_GROUP: usize = 4;
 
 /// Device storage for the partials of each head in packed 256-wide attention.
 pub struct SplitKvScratch {
@@ -323,6 +335,29 @@ pub struct QkvConsts<'a> {
 }
 
 impl Kernels {
+    /// Allocates split attention partials for all eligible layers of a model.
+    pub fn long_decode_scratch(
+        &self,
+        device: &Rc<Device>,
+        rows: usize,
+        heads: usize,
+        grouped: bool,
+    ) -> Result<SplitKvScratch> {
+        #[cfg(not(metal_driver))]
+        if grouped
+            && self.attend_256_split_gqa.is_some()
+            && SplitKvScratch::words(rows, heads, GQA_KV_SPLITS).is_some()
+        {
+            match SplitKvScratch::with_splits(device, rows, heads, GQA_KV_SPLITS) {
+                Err(error) if error.does_not_fit() => {}
+                result => return result,
+            }
+        }
+        #[cfg(metal_driver)]
+        let _ = grouped;
+        SplitKvScratch::for_long_decode(device, rows, heads)
+    }
+
     /// Records attention for every token of the batch. `qkv` holds each
     /// token's projections as [`AttentionShape::qkv_len`] says; their
     /// queries and keys are readied in place, keys and values stored in
@@ -600,28 +635,42 @@ impl Kernels {
                 }
             }
 
-            let split = commands
-                .split_kv()
-                .filter(|scratch| {
-                    packed
-                        && hd == 256
-                        && shape.window.is_none()
-                        && cache.slots >= batch.positions()
-                        && shape.n_head <= MAX_GROUPS as usize / scratch.splits
-                        && !commands.prompt()
-                        && SplitKvScratch::words(rows, shape.n_head, scratch.splits)
-                            .is_some_and(|words| scratch.partials.len() >= words)
-                })
-                .cloned();
-            let split = split.and_then(|scratch| {
-                let kernels = if scratch.splits == LONG_KV_SPLITS {
-                    &self.attend_256_split_wide
+            let split = commands.split_kv().cloned().and_then(|scratch| {
+                if !packed
+                    || hd != 256
+                    || shape.window.is_some()
+                    || cache.slots < batch.positions()
+                    || commands.prompt()
+                {
+                    return None;
+                }
+                let variant = if scratch.splits >= LONG_KV_SPLITS {
+                    (&self.attend_256_split_wide, LONG_KV_SPLITS, 1)
                 } else {
-                    &self.attend_256_split
+                    (&self.attend_256_split, KV_SPLITS, 1)
                 };
-                kernels.as_ref().map(|kernels| (scratch, kernels))
+                #[cfg(not(metal_driver))]
+                let variant = if self.attend_256_split_gqa.is_some()
+                    && scratch.splits >= GQA_KV_SPLITS
+                    && shape.supports_grouped_split()
+                {
+                    (
+                        &self.attend_256_split_gqa,
+                        GQA_KV_SPLITS,
+                        GQA_HEADS_PER_GROUP,
+                    )
+                } else {
+                    variant
+                };
+                let (kernels, splits, heads_per_group) = variant;
+                let scan_groups = (shape.n_head / heads_per_group) * splits;
+                let words = SplitKvScratch::words(rows, shape.n_head, splits)?;
+                if scan_groups > MAX_GROUPS as usize || scratch.partials.len() < words {
+                    return None;
+                }
+                Some((scratch, kernels.as_ref()?, scan_groups as u32))
             });
-            if let Some((scratch, [scan, merge])) = split {
+            if let Some((scratch, [scan, merge], scan_groups)) = split {
                 let common = [
                     batch_words,
                     qkv.allocation(),
@@ -632,12 +681,7 @@ impl Kernels {
                 // SAFETY: shapes, outputs and scratch cover the recorded batch.
                 // The scan writes disjoint partials and the merge reads them in order.
                 unsafe {
-                    commands.dispatch(
-                        scan,
-                        &common,
-                        &constants,
-                        [grid[0] * scratch.splits as u32, grid[1], 1],
-                    );
+                    commands.dispatch(scan, &common, &constants, [scan_groups, grid[1], 1]);
                     commands.dispatch(
                         merge,
                         &[common[0], common[1], common[2], common[3], ox, oq, od],

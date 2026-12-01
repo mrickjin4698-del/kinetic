@@ -244,6 +244,28 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "attend_256_split_gqa",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const KV_SPLITS: u32 = 128u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_scan",
+            "attend_split_buffer",
+            "attend_split_gqa",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_split_merge_gqa",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const KV_SPLITS: u32 = 128u;",
+        &[
+            "attend_shared",
+            "attend_split_buffer",
+            "attend_split_merge_gqa",
+            "put_q8",
+        ],
+    ),
+    (
         "attend_256_paired_tokens",
         "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
         &[
@@ -408,8 +430,11 @@ fn main() {
         let (module, info) = parse(name, &vulkan);
         fs::write(out.join(format!("{name}.spv")), spirv(name, &module, &info))
             .expect("write SPIR-V");
-        // The coalesced kernel explicitly reduces a 32-lane NVIDIA warp.
-        if name == "gemv_q8_coalesced" {
+        // These paths are enabled only on devices with 32-lane NVIDIA subgroups.
+        if matches!(
+            name,
+            "gemv_q8_coalesced" | "attend_256_split_gqa" | "attend_256_split_merge_gqa"
+        ) {
             continue;
         }
         let (module, info) = parse_wide(name, &wide_source(name, &vulkan));

@@ -173,6 +173,11 @@ impl VulkanLayer {
         }
     }
 
+    /// Whether this layer can use grouped split attention.
+    pub fn supports_grouped_split(&self) -> bool {
+        matches!(&self.mixer, VulkanMixer::Attention(a) if a.shape.supports_grouped_split())
+    }
+
     /// Key/value width needed by the planar prompt kernels.
     pub fn planar_kv_width(&self) -> usize {
         match &self.mixer {

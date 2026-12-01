@@ -134,6 +134,8 @@ pub struct Kernels {
     pub(crate) attend_256_split: Option<[Rc<Kernel>; 2]>,
     pub(crate) attend_256_split_wide: Option<[Rc<Kernel>; 2]>,
     #[cfg(not(metal_driver))]
+    pub(crate) attend_256_split_gqa: Option<[Rc<Kernel>; 2]>,
+    #[cfg(not(metal_driver))]
     pub(crate) attend_256_planar: Option<[Rc<Kernel>; 2]>,
     read_sum: Rc<Kernel>,
     /// The batch words of a pass of one token, for GEMVs outside a model.
@@ -445,6 +447,24 @@ impl Kernels {
                     ])
                 })
                 .transpose()?,
+            #[cfg(not(metal_driver))]
+            attend_256_split_gqa: (matrix && device.matrix2())
+                .then(|| -> Result<_> {
+                    Ok([
+                        Kernel::new(
+                            device,
+                            "attend_256_split_gqa",
+                            [matrix_spirv!("attend_256_split_gqa").as_slice(); 2],
+                            4,
+                            9,
+                        )?,
+                        attend(
+                            "attend_256_split_merge_gqa",
+                            [matrix_spirv!("attend_256_split_merge_gqa").as_slice(); 2],
+                        )?,
+                    ])
+                })
+                .and_then(Result::ok),
             attend_256_split_wide: matrix
                 .then(|| -> Result<_> {
                     Ok([

@@ -392,7 +392,11 @@ impl<'m> VulkanModel<'m> {
                 if heads == 0 {
                     None
                 } else {
-                    match SplitKvScratch::for_long_decode(&gpu.device, MAX_BATCH, heads) {
+                    let grouped = layers.iter().any(VulkanLayer::supports_grouped_split);
+                    match gpu
+                        .kernels
+                        .long_decode_scratch(&gpu.device, MAX_BATCH, heads, grouped)
+                    {
                         Ok(scratch) => Some(Rc::new(scratch)),
                         Err(error) if error.out_of_memory() => None,
                         Err(error) => return Err(vulkan_error(error)),
