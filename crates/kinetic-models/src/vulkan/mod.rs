@@ -76,6 +76,9 @@ const PROMPT_WIDE: usize = 2048;
 /// A long-context model can use split attention for every decoder path.
 const SPLIT_KV_MIN_CONTEXT: usize = 4096;
 const PLANAR_KV_MIN_CONTEXT: usize = 2048;
+// First query position that uses planar attention. Keep the cutoff fixed
+// across prompt cuts, independently of the context needed for scratch.
+const PLANAR_KV_START: usize = 1023;
 
 /// The device and its kernels.
 struct Gpu {
@@ -1122,7 +1125,7 @@ impl<'m> VulkanModel<'m> {
                 (false, _) => MAX_BATCH,
             });
             let (long_at, has_long) = if prompt {
-                (PLANAR_KV_MIN_CONTEXT - 1, self.planar_kv.is_some())
+                (PLANAR_KV_START, self.planar_kv.is_some())
             } else {
                 (SPLIT_KV_MIN_CONTEXT - 1, state.decode.long.is_some())
             };

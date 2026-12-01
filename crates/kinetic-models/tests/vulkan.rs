@@ -218,7 +218,7 @@ fn long_prompt_matches_across_attention_boundary() {
     let expected = run_cut(&gpu, &mut state, &tokens, tokens.len());
     // The 209 tokens after cut 2050 land on the prompt's previous tail
     // slots when the decode ring has 19 slots.
-    for cut in [512, 2047, 2050, 2058, 2190] {
+    for cut in [512, 1022, 1023, 1024, 2047, 2050, 2058, 2190] {
         let got = run_cut(&gpu, &mut state, &tokens, cut);
         let first = got.iter().zip(&expected).position(|(a, b)| a != b);
         assert_eq!(first, None, "different logit for prompt cut {cut}");
