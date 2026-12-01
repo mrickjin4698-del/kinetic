@@ -87,11 +87,6 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
         "",
         &["delta_qk_scale", "delta_rule_common", "delta_rule_paired"],
     ),
-    (
-        "delta_rule_quad",
-        "",
-        &["delta_qk_scale", "delta_rule_common", "delta_rule_quad"],
-    ),
     ("gated_norm", "", &["gated_norm", "put_q8"]),
     (
         "attend_relative_64",
@@ -351,9 +346,25 @@ fn main() {
             .expect("write SPIR-V");
         }
     }
-    let pack = source("", &["mm_pack", "mm_scale"], &["shaders"]);
-    let (module, info) = parse_with("mm_pack", &pack, MATRIX_CAPABILITIES);
-    fs::write(out.join("mm_pack.spv"), spirv("mm_pack", &module, &info)).expect("write SPIR-V");
+    for (name, constants) in [
+        (
+            "mm_pack",
+            "enable f16; const PACK_FLOAT: bool = false; const PACK_GLU: bool = false;",
+        ),
+        (
+            "mm_pack_float",
+            "enable f16; const PACK_FLOAT: bool = true; const PACK_GLU: bool = false;",
+        ),
+        (
+            "mm_pack_glu",
+            "enable f16; const PACK_FLOAT: bool = false; const PACK_GLU: bool = true;",
+        ),
+    ] {
+        let pack = source(constants, &["mm_pack", "mm_scale"], &["shaders"]);
+        let (module, info) = parse_with(name, &pack, MATRIX_CAPABILITIES);
+        fs::write(out.join(format!("{name}.spv")), spirv(name, &module, &info))
+            .expect("write SPIR-V");
+    }
     for &(name, constants, parts) in KERNELS {
         let uses_weights = matches!(parts[0], "gemv" | "experts");
         let vulkan = if uses_weights {

@@ -49,15 +49,18 @@ impl Rope {
     /// by `pos[i % 3]`.
     fn grid_angles(&self, pos: [usize; 3]) -> Vec<(f32, f32)> {
         (0..self.dims / 2)
-            .map(|i| {
-                let factor = self.factors.as_ref().map_or(1.0, |f| f[i]);
-                let theta = pos[i % 3] as f32
-                    * self.base.powf(-((2 * i) as f32) / self.dims as f32)
-                    / factor;
-                let (sin, cos) = theta.sin_cos();
-                (sin * self.mscale, cos * self.mscale)
-            })
+            .map(|i| self.pair_angle(i, pos[i % 3], self.frequency(i)))
             .collect()
+    }
+
+    pub(crate) fn frequency(&self, pair: usize) -> f32 {
+        self.base.powf(-((2 * pair) as f32) / self.dims as f32)
+    }
+
+    pub(crate) fn pair_angle(&self, pair: usize, pos: usize, frequency: f32) -> (f32, f32) {
+        let factor = self.factors.as_ref().map_or(1.0, |f| f[pair]);
+        let (sin, cos) = (pos as f32 * frequency / factor).sin_cos();
+        (sin * self.mscale, cos * self.mscale)
     }
 
     fn rotate(&self, x: &mut [f32], angles: &[(f32, f32)]) {

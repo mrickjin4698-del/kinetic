@@ -792,6 +792,105 @@ fn k_quant_matrix_passes_match_reference() {
     check_matrix_pass(&gpus, TensorType::Q4K, 29, 3 * 256, 160, 130, true);
 }
 
+#[test]
+fn matrix_swiglu_matches_unfused_with_partial_rows_and_scaling() {
+    const WIDTH: usize = 256;
+    const HELD: usize = 256;
+    const TOKENS: usize = 130;
+    const SENTINEL: f32 = -7.5;
+
+    for gpu in gpus() {
+        for ty in [TensorType::Q4K, TensorType::Q8_0] {
+            let (device, kernels) = (&gpu.device, &gpu.kernels);
+            let mut rng = Lcg(47);
+            let mut matrix = || {
+                let data = random_matrix(ty, WIDTH, WIDTH, &mut rng);
+                DeviceMatrix::upload(device, &Matrix::new(ty, &data, WIDTH, WIDTH)).unwrap()
+            };
+            let (gate, up, down) = (matrix(), matrix(), matrix());
+            let mut batch = Batch::new(device, HELD, 1, HELD, 0).unwrap();
+            batch.set(TOKENS, 0, 0..0, None).unwrap();
+            let mut input = GemvInput::batch(device, WIDTH, HELD).unwrap();
+            let act = GemvInput::batch(device, WIDTH, HELD).unwrap();
+            let gu = DeviceBuffer::new(device, 2 * HELD * WIDTH).unwrap();
+            let scratch = MatrixScratch::new(device, WIDTH, HELD).unwrap();
+            let mut x = vec![0.0; HELD * WIDTH];
+            for (t, row) in x.chunks_exact_mut(WIDTH).take(TOKENS).enumerate() {
+                let amplitude = match (t, t % 3) {
+                    (0, _) => 80_000.0,
+                    (_, 0) => 512.0,
+                    _ => 1.0,
+                };
+                row.fill_with(|| rng.f32() * amplitude);
+            }
+            let blank = vec![SENTINEL; HELD * WIDTH];
+            let actual = DeviceBuffer::from_slice(device, &blank).unwrap();
+            let expected = DeviceBuffer::from_slice(device, &blank).unwrap();
+            let mut commands = Commands::new(device).unwrap();
+            commands.set_prompt(true);
+            batch.record_upload(&mut commands).unwrap();
+            input.upload(kernels, &x, &mut commands).unwrap();
+            if !kernels
+                .matrix_swiglu(
+                    &batch,
+                    &gate,
+                    &up,
+                    &down,
+                    &input,
+                    &gu,
+                    &act,
+                    &actual,
+                    WIDTH,
+                    Some(&scratch),
+                    &mut commands,
+                )
+                .unwrap()
+            {
+                eprintln!("{}: no optimized {ty} SwiGLU kernel", device.info().name);
+                continue;
+            }
+            kernels
+                .gemv_projections(
+                    &[(&gate, 0), (&up, WIDTH)],
+                    &input,
+                    &gu,
+                    2 * WIDTH,
+                    &batch,
+                    Some(&scratch),
+                    &mut commands,
+                )
+                .unwrap();
+            kernels
+                .swiglu(&batch, 1, Glu::Silu, &gu, &act, &mut commands)
+                .unwrap();
+            kernels
+                .gemv_projections(
+                    &[(&down, 0)],
+                    &act,
+                    &expected,
+                    WIDTH,
+                    &batch,
+                    Some(&scratch),
+                    &mut commands,
+                )
+                .unwrap();
+            commands.submit().unwrap();
+            let input_scales = input.block_scales().to_vec().unwrap();
+            assert!(input_scales.iter().step_by(2).any(|d| d * 127.0 > 32768.0));
+            let scales = act.block_scales().to_vec().unwrap();
+            assert!(scales.iter().step_by(2).any(|d| d * 127.0 > 32768.0));
+            let actual = actual.to_vec().unwrap();
+            let expected = expected.to_vec().unwrap();
+            for (i, (&got, want)) in actual.iter().zip(expected).enumerate() {
+                assert!(got.is_finite(), "{ty} output {i} overflowed");
+                assert_eq!(got.to_bits(), want.to_bits(), "{ty} output {i}");
+            }
+            assert!(actual[TOKENS * WIDTH..].iter().all(|&v| v == SENTINEL));
+            eprintln!("{}: {ty} SwiGLU matched exactly", device.info().name);
+        }
+    }
+}
+
 /// Expert products with a scale per expert give the unscaled products
 /// times their expert's scale.
 #[test]

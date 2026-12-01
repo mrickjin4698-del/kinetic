@@ -33,6 +33,22 @@ impl VulkanFfn {
     pub fn record(&self, gpu: &Gpu, w: &Work, c: &mut Commands) -> R {
         let k = &gpu.kernels;
         let n_ff = self.gate.rows();
+        let act = w.activations(n_ff);
+        if k.matrix_swiglu(
+            &w.batch,
+            &self.gate,
+            &self.up,
+            &self.down,
+            &w.h,
+            &w.gu,
+            act,
+            &w.y,
+            w.d,
+            w.matrix_scratch.as_ref(),
+            c,
+        )? {
+            return Ok(());
+        }
         w.project(
             k,
             &w.h,
@@ -41,7 +57,6 @@ impl VulkanFfn {
             &[(&self.gate, 0), (&self.up, n_ff)],
             c,
         )?;
-        let act = w.activations(n_ff);
         k.swiglu(&w.batch, 1, Glu::Silu, &w.gu, act, c)?;
         w.project(k, act, &w.y, w.d, &[(&self.down, 0)], c)
     }
