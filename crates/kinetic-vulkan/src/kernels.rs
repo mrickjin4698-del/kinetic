@@ -53,6 +53,8 @@ pub struct Kernels {
     pub(crate) gemv_f32: Rc<Kernel>,
     pub(crate) gemv_f16: Rc<Kernel>,
     pub(crate) gemv_q8_0: Rc<Kernel>,
+    #[cfg(not(metal_driver))]
+    pub(crate) gemv_q8_coalesced: Option<Rc<Kernel>>,
     pub(crate) gemv_q4_k: Rc<Kernel>,
     /// The same sums for a pass of many tokens; see `shaders/metal`.
     #[cfg(metal_driver)]
@@ -204,6 +206,14 @@ impl Kernels {
             gemv_f32: gemv("gemv_f32", spirv!("gemv_f32"))?,
             gemv_f16: gemv("gemv_f16", spirv!("gemv_f16"))?,
             gemv_q8_0: gemv("gemv_q8_0", spirv!("gemv_q8_0"))?,
+            #[cfg(not(metal_driver))]
+            gemv_q8_coalesced: (device.info().vendor_id == 0x10de
+                && device.info().features.subgroup_width() == 32)
+                .then(|| {
+                    let shader = matrix_spirv!("gemv_q8_coalesced").as_slice();
+                    gemv("gemv_q8_coalesced", [shader; 2]).ok()
+                })
+                .flatten(),
             gemv_q4_k: gemv("gemv_q4_k", spirv!("gemv_q4_k"))?,
             #[cfg(metal_driver)]
             gemv_q4_k_many: gemv(

@@ -744,6 +744,18 @@ impl Kernels {
     ) -> Result<()> {
         let block = block_len(w.ty).ok_or(Error::Unsupported(w.ty))?;
         let (kernel, rows_per_group) = self.gemv_kernel(w.ty, many);
+        #[cfg(not(metal_driver))]
+        let (kernel, rows_per_group) = match self.gemv_q8_coalesced.as_ref() {
+            Some(coalesced)
+                if w.ty == TensorType::Q8_0
+                    && !commands.prompt()
+                    && w.rows.is_multiple_of(8)
+                    && w.cols.is_multiple_of(16 * block) =>
+            {
+                (coalesced, 8)
+            }
+            _ => (kernel, rows_per_group),
+        };
         let groups = w.rows.div_ceil(rows_per_group);
         let wide = groups.min(MAX_GROUPS as usize);
         let tall = groups.div_ceil(wide.max(1));

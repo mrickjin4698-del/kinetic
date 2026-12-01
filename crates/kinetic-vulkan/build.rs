@@ -18,6 +18,7 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("gemv_f32", "", &["gemv", "gemv_f32"]),
     ("gemv_f16", "", &["gemv", "gemv_f16"]),
     ("gemv_q8_0", "", &["gemv", "gemv_q8_0"]),
+    ("gemv_q8_coalesced", "", &["gemv_q8_coalesced", "gemv_q8_0"]),
     ("gemv_q4_k", "", &["gemv", "k4", "gemv_q4_k"]),
     ("gemv_q5_k", "", &["gemv", "k4", "gemv_q5_k"]),
     ("gemv_q6_k", "", &["gemv", "gemv_q6_k"]),
@@ -337,6 +338,9 @@ fn vulkan_weight_source(constants: &str, parts: &[&str]) -> String {
 
 fn weight_source(constants: &str, parts: &[&str], dirs: &[&str], rows: usize) -> String {
     let mut parts = parts.to_vec();
+    if dirs == ["shaders"] && matches!(parts[0], "gemv" | "gemv_q8_coalesced") {
+        parts.insert(0, "gemv_io");
+    }
     parts.push("weight_rows");
     let source = source(constants, &parts, dirs);
     format!("{source}\nconst WEIGHT_ROWS: u32 = {rows}u;\n")
@@ -395,7 +399,7 @@ fn main() {
             .expect("write SPIR-V");
     }
     for &(name, constants, parts) in KERNELS {
-        let uses_weights = matches!(parts[0], "gemv" | "experts");
+        let uses_weights = matches!(parts[0], "gemv" | "gemv_q8_coalesced" | "experts");
         let vulkan = if uses_weights {
             vulkan_weight_source(constants, parts)
         } else {
@@ -404,6 +408,10 @@ fn main() {
         let (module, info) = parse(name, &vulkan);
         fs::write(out.join(format!("{name}.spv")), spirv(name, &module, &info))
             .expect("write SPIR-V");
+        // The coalesced kernel explicitly reduces a 32-lane NVIDIA warp.
+        if name == "gemv_q8_coalesced" {
+            continue;
+        }
         let (module, info) = parse_wide(name, &wide_source(name, &vulkan));
         fs::write(
             out.join(format!("{name}_64.spv")),
