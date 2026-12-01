@@ -13,6 +13,9 @@ pub(crate) const NARROW_TILE_ROWS: usize = 64;
 pub(crate) const NARROW_TILE_INNER: usize = 64;
 pub(crate) const Q8_NARROW_TILE_INNER: usize = 32;
 pub(crate) const TILE_INNER: usize = 32;
+// Match attend_flash_planar_cm2.comp. Both products use this shape.
+pub(crate) const FLASH_QUERY_ROWS: usize = 32;
+pub(crate) const FLASH_KEY_ROWS: usize = 64;
 const WORKGROUP_SIZE: u32 = 128;
 // Two banks of padded f16 weight rows and the batch's token count.
 const SHARED_BYTES: u32 = 16 + 2 * TILE.0 as u32 * 12 * 8;
@@ -37,19 +40,23 @@ unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Features {}
 unsafe impl vk::ExtendsDeviceCreateInfo for Features {}
 
 impl Features {
-    pub(crate) fn new(enable: bool) -> Self {
+    pub(crate) fn new(enable: bool, flash: bool) -> Self {
         let on = vk::Bool32::from(enable);
         Self {
             s_type: vk::StructureType::from_raw(1_000_593_000),
             p_next: ptr::null_mut(),
             workgroup_scope: on,
             flexible_dimensions: on,
-            reductions: vk::FALSE,
-            conversions: vk::FALSE,
+            reductions: vk::Bool32::from(flash),
+            conversions: vk::Bool32::from(flash),
             per_element_operations: on,
             tensor_addressing: on,
             block_loads: vk::FALSE,
         }
+    }
+
+    pub(crate) fn flash_supported(&self) -> bool {
+        self.reductions == vk::TRUE && self.conversions == vk::TRUE
     }
 
     pub(crate) fn supported(&self) -> bool {
@@ -133,6 +140,7 @@ pub(crate) fn has_tile(
     instance: &Instance,
     raw: vk::PhysicalDevice,
     rows: usize,
+    columns: usize,
     k: usize,
 ) -> bool {
     type GetShapes =
@@ -170,7 +178,7 @@ pub(crate) fn has_tile(
             && p.result_type == vk::ComponentTypeKHR::FLOAT32
             && p.saturating_accumulation == vk::FALSE
             && (rows as u32).is_multiple_of(p.m)
-            && (TILE.1 as u32).is_multiple_of(p.n)
+            && (columns as u32).is_multiple_of(p.n)
             && (k as u32).is_multiple_of(p.k)
     })
 }

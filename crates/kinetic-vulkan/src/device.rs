@@ -56,7 +56,7 @@ impl Device {
             .uniform_and_storage_buffer16_bit_access(matrix);
         let mut coop =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
-        let mut cm2 = cooperative_matrix2::Features::new(true);
+        let mut cm2 = cooperative_matrix2::Features::new(true, physical.matrix_flash);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut features13)
@@ -114,6 +114,10 @@ impl Device {
 
     pub(crate) fn matrix2(&self) -> bool {
         self.physical.matrix2
+    }
+
+    pub(crate) fn matrix_flash(&self) -> bool {
+        self.physical.matrix_flash
     }
 
     pub(crate) fn matrix_narrow_tile(&self) -> bool {

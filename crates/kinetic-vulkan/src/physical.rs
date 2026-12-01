@@ -30,6 +30,7 @@ pub struct PhysicalDevice {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     pub(crate) matrix2: bool,
+    pub(crate) matrix_flash: bool,
     pub(crate) matrix_narrow_tile: bool,
     pub(crate) matrix_q8_narrow_tile: bool,
 }
@@ -73,6 +74,7 @@ impl PhysicalDevice {
         let mut driver_name = String::new();
         let mut driver_info = String::new();
         let mut matrix2 = false;
+        let mut matrix_flash = false;
         let mut matrix_narrow_tile = false;
         let mut matrix_q8_narrow_tile = false;
         if props.api_version >= API_VERSION {
@@ -89,7 +91,7 @@ impl PhysicalDevice {
             let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let has_coop = has_extension(ash::khr::cooperative_matrix::NAME);
             let has_cm2 = has_coop && has_extension(cooperative_matrix2::NAME);
-            let mut cm2 = cooperative_matrix2::Features::new(false);
+            let mut cm2 = cooperative_matrix2::Features::new(false, false);
             let mut cm2_props = cooperative_matrix2::Properties::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut f11)
@@ -153,6 +155,7 @@ impl PhysicalDevice {
                     instance,
                     raw,
                     cooperative_matrix2::TILE.0,
+                    cooperative_matrix2::TILE.1,
                     cooperative_matrix2::TILE_INNER,
                 );
             matrix_narrow_tile = matrix2
@@ -160,6 +163,7 @@ impl PhysicalDevice {
                     instance,
                     raw,
                     cooperative_matrix2::NARROW_TILE_ROWS,
+                    cooperative_matrix2::TILE.1,
                     cooperative_matrix2::NARROW_TILE_INNER,
                 );
             matrix_q8_narrow_tile = matrix2
@@ -167,7 +171,17 @@ impl PhysicalDevice {
                     instance,
                     raw,
                     cooperative_matrix2::NARROW_TILE_ROWS,
+                    cooperative_matrix2::TILE.1,
                     cooperative_matrix2::Q8_NARROW_TILE_INNER,
+                );
+            matrix_flash = matrix2
+                && cm2.flash_supported()
+                && cooperative_matrix2::has_tile(
+                    instance,
+                    raw,
+                    cooperative_matrix2::FLASH_QUERY_ROWS,
+                    cooperative_matrix2::FLASH_KEY_ROWS,
+                    cooperative_matrix2::FLASH_KEY_ROWS,
                 );
             driver_name = c_text(p12.driver_name_as_c_str());
             driver_info = c_text(p12.driver_info_as_c_str());
@@ -205,6 +219,7 @@ impl PhysicalDevice {
             memory,
             info,
             matrix2,
+            matrix_flash,
             matrix_narrow_tile,
             matrix_q8_narrow_tile,
         })

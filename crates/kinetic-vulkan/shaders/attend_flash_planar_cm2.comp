@@ -1,0 +1,205 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+
+// Workgroup-scope Flash Attention over planar f16 keys and values.
+// Regenerate with glslang -V --target-env vulkan1.3 -Os --spirv-val.
+const uint HEAD_DIM = 256;
+const uint QUERIES = 32;
+const uint KEYS = 64;
+const uint INNER = 64;
+const uint WORKERS = 128;
+const uint STAGED = HEAD_DIM + 8;
+const float LOWEST = -3.4e38;
+
+layout(local_size_x = WORKERS) in;
+layout(push_constant) uniform Shape {
+    uint heads;
+    uint kv_heads;
+    uint stride;
+    uint query_stride;
+    float scale;
+    uint gate;
+    uint gate_at;
+    uint window;
+    uint slots;
+} shape;
+layout(std430, binding = 0) readonly buffer Batch { uint words[]; } batch;
+layout(std430, binding = 1) readonly buffer Projections { float values[]; } qkv;
+layout(std430, binding = 2) readonly buffer Keys { float16_t values[]; } keys;
+layout(std430, binding = 3) readonly buffer Values { float16_t values[]; } values;
+layout(std430, binding = 4) coherent buffer Output { float values[]; } result;
+layout(std430, binding = 5) writeonly buffer Quants { uint words[]; } quantized;
+layout(std430, binding = 6) writeonly buffer Scales { vec2 values[]; } scales;
+
+shared float16_t query_tile[QUERIES * STAGED];
+
+#define QUERY_A coopmat<float16_t, gl_ScopeWorkgroup, QUERIES, INNER, gl_MatrixUseA>
+#define KEY_B coopmat<float16_t, gl_ScopeWorkgroup, INNER, KEYS, gl_MatrixUseB>
+#define PROB_A coopmat<float16_t, gl_ScopeWorkgroup, QUERIES, KEYS, gl_MatrixUseA>
+#define VALUE_B coopmat<float16_t, gl_ScopeWorkgroup, KEYS, KEYS, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeWorkgroup, QUERIES, KEYS, gl_MatrixUseAccumulator>
+#define KV_LAYOUT tensorLayoutNV<2, gl_CooperativeMatrixClampModeUndefinedNV>
+#define OUTPUT_LAYOUT tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV>
+#define TRANSPOSE tensorViewNV<2, false, 1, 0>
+
+float max_score(const in float a, const in float b) {
+    return max(a, b);
+}
+
+float sum_score(const in float a, const in float b) {
+    return a + b;
+}
+
+float mask_score(const in uint row, const in uint col, const in float score,
+                 const in uint query0, const in uint key0, const in uint active_rows) {
+    return key0 + col <= query0 + min(row, active_rows - 1) ? score : LOWEST;
+}
+
+float normalize_probability(const in uint row, const in uint col, const in float score,
+                            const in float peak) {
+    return exp(score - peak);
+}
+
+float max_element(const in uint row, const in uint col, const in float a, const in float b) {
+    return max(a, b);
+}
+
+ACC add_value(ACC accum, ACC correction, PROB_A probabilities, KV_LAYOUT tile_layout,
+              uint base, uint key0, uint col) {
+    VALUE_B value;
+    coopMatLoadTensorNV(value, values.values, base,
+        sliceTensorLayoutNV(tile_layout, int(key0), KEYS, int(col), KEYS));
+    return coopMatMulAdd(probabilities, value, accum * correction);
+}
+
+void write_result(uint index, float value) {
+    float peak = subgroupMax(abs(value));
+    float scale = peak / 127.0;
+    int quant = int(roundEven(value * (peak > 0.0 ? 1.0 / scale : 0.0)));
+    int sum = subgroupAdd(quant);
+    uint lane = gl_SubgroupInvocationID;
+    uint b0 = uint(quant) & 255;
+    uint b1 = uint(subgroupShuffleDown(quant, 1)) & 255;
+    uint b2 = uint(subgroupShuffleDown(quant, 2)) & 255;
+    uint b3 = uint(subgroupShuffleDown(quant, 3)) & 255;
+    if ((lane & 3) == 0) {
+        quantized.words[index / 4] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    if (lane == 0) {
+        scales.values[index / 32] = vec2(scale, scale * float(sum));
+    }
+}
+
+float finalize(const in uint row, const in uint col, const in float value, const in float mass,
+               const in uint first, const in uint active_rows, const in uint column,
+               const in uint head, const in uint head_offset) {
+    if (row >= active_rows) {
+        return 0.0;
+    }
+    uint token = first + row;
+    float norm = value / mass;
+    if (shape.gate == 1) {
+        norm /= 1.0 + exp(-qkv.values[token * shape.stride + head_offset + HEAD_DIM + column + col]);
+    } else if (shape.gate == 2) {
+        norm /= 1.0 + exp(-qkv.values[token * shape.stride + shape.gate_at + head]);
+    }
+    return norm;
+}
+
+void store_result(ACC value, ACC mass, OUTPUT_LAYOUT tile_layout, uint column, uint first,
+                  uint active_rows, uint head, uint head_offset) {
+    coopMatPerElementNV(value, value, finalize, mass, first, active_rows, column, head, head_offset);
+    coopMatStoreTensorNV(value, result.values, head * HEAD_DIM,
+        sliceTensorLayoutNV(tile_layout, int(first), QUERIES, int(column), KEYS));
+}
+
+void main() {
+    uint count = batch.words[0];
+    uint first = gl_WorkGroupID.y * QUERIES;
+    if (first >= count) {
+        return;
+    }
+    uint lane = gl_LocalInvocationIndex;
+    uint head = gl_WorkGroupID.x;
+    uint active_rows = min(count - first, QUERIES);
+    uint pos = batch.words[1] + first;
+    uint end = pos + active_rows;
+    uint kv_head = head / (shape.heads / shape.kv_heads);
+    uint cache_stride = shape.kv_heads * HEAD_DIM;
+    uint base = kv_head * HEAD_DIM;
+    uint head_offset = head * shape.query_stride;
+
+    for (uint i = lane; i < QUERIES * HEAD_DIM; i += WORKERS) {
+        uint row = min(i / HEAD_DIM, active_rows - 1);
+        uint address = (first + row) * shape.stride + head_offset + i % HEAD_DIM;
+        query_tile[i / HEAD_DIM * STAGED + i % HEAD_DIM] = float16_t(qkv.values[address] * shape.scale);
+    }
+    barrier();
+
+    KV_LAYOUT kv_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeUndefinedNV);
+    // attend_planar_pack zero fills the final 64-key tile.
+    uint slots = (shape.slots + KEYS - 1) / KEYS * KEYS;
+    kv_layout = setTensorLayoutDimensionNV(kv_layout, slots, HEAD_DIM);
+    kv_layout = setTensorLayoutStrideNV(kv_layout, cache_stride, 1);
+    TRANSPOSE transpose = createTensorViewNV(2, false, 1, 0);
+
+    ACC peak = ACC(LOWEST);
+    ACC total = ACC(0.0);
+    ACC accum0 = ACC(0.0);
+    ACC accum1 = ACC(0.0);
+    ACC accum2 = ACC(0.0);
+    ACC accum3 = ACC(0.0);
+    QUERY_A stored_query[HEAD_DIM / INNER];
+    [[unroll]] for (uint column = 0; column < HEAD_DIM; column += INNER) {
+        coopMatLoad(stored_query[column / INNER], query_tile, column, STAGED, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    for (uint key0 = 0; key0 < end; key0 += KEYS) {
+        ACC score = ACC(0.0);
+        [[unroll]] for (uint column = 0; column < HEAD_DIM; column += INNER) {
+            KEY_B key;
+            coopMatLoadTensorNV(key, keys.values, base,
+                sliceTensorLayoutNV(kv_layout, int(key0), KEYS, int(column), INNER), transpose);
+            score = coopMatMulAdd(stored_query[column / INNER], key, score);
+        }
+        coopMatPerElementNV(score, score, mask_score, pos, key0, active_rows);
+        ACC tile_peak;
+        coopMatReduceNV(tile_peak, score, gl_CooperativeMatrixReduceRowNV, max_score);
+        ACC next;
+        coopMatPerElementNV(next, peak, max_element, tile_peak);
+        ACC correction;
+        coopMatPerElementNV(correction, peak, normalize_probability, next);
+        peak = next;
+        ACC probability;
+        coopMatPerElementNV(probability, score, normalize_probability, peak);
+        ACC mass;
+        coopMatReduceNV(mass, probability, gl_CooperativeMatrixReduceRowNV, sum_score);
+        total = total * correction + mass;
+        PROB_A half_probability = PROB_A(probability);
+        accum0 = add_value(accum0, correction, half_probability, kv_layout, base, key0, 0);
+        accum1 = add_value(accum1, correction, half_probability, kv_layout, base, key0, 64);
+        accum2 = add_value(accum2, correction, half_probability, kv_layout, base, key0, 128);
+        accum3 = add_value(accum3, correction, half_probability, kv_layout, base, key0, 192);
+    }
+
+    OUTPUT_LAYOUT output_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    output_layout = setTensorLayoutDimensionNV(output_layout, count, HEAD_DIM);
+    output_layout = setTensorLayoutStrideNV(output_layout, shape.heads * HEAD_DIM, 1);
+    store_result(accum0, total, output_layout, 0, first, active_rows, head, head_offset);
+    store_result(accum1, total, output_layout, 64, first, active_rows, head, head_offset);
+    store_result(accum2, total, output_layout, 128, first, active_rows, head, head_offset);
+    store_result(accum3, total, output_layout, 192, first, active_rows, head, head_offset);
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    for (uint i = lane; i < active_rows * HEAD_DIM; i += WORKERS) {
+        uint token = first + i / HEAD_DIM;
+        uint index = (token * shape.heads + head) * HEAD_DIM + i % HEAD_DIM;
+        write_result(index, result.values[index]);
+    }
+}

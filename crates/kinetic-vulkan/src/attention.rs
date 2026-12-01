@@ -605,7 +605,7 @@ impl Kernels {
                     .planar_kv()
                     .cloned()
                     .zip(self.attend_256_planar.as_ref());
-                if let Some((scratch, [pack, flash])) = planar {
+                if let Some((scratch, (pack, flash, query_rows))) = planar {
                     let row_width = shape.kv_dim();
                     if let Some(words) = PlanarKvScratch::words(cache.slots, row_width)
                         .filter(|&words| words <= scratch.keys.len())
@@ -627,7 +627,7 @@ impl Kernels {
                                 flash,
                                 &[batch_words, qkv.allocation(), keys, values, ox, oq, od],
                                 &constants,
-                                [shape.n_head as u32, (rows / 16) as u32, 1],
+                                [shape.n_head as u32, rows.div_ceil(*query_rows) as u32, 1],
                             );
                         }
                         return Ok(());

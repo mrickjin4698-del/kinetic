@@ -136,7 +136,8 @@ pub struct Kernels {
     #[cfg(not(metal_driver))]
     pub(crate) attend_256_split_gqa: Option<[Rc<Kernel>; 2]>,
     #[cfg(not(metal_driver))]
-    pub(crate) attend_256_planar: Option<[Rc<Kernel>; 2]>,
+    // KV pack, Flash Attention, and query rows per workgroup.
+    pub(crate) attend_256_planar: Option<(Rc<Kernel>, Rc<Kernel>, usize)>,
     read_sum: Rc<Kernel>,
     /// The batch words of a pass of one token, for GEMVs outside a model.
     pub(crate) single: DeviceBuffer<u32>,
@@ -481,11 +482,22 @@ impl Kernels {
                 .transpose()?,
             #[cfg(not(metal_driver))]
             attend_256_planar: if matrix && device.matrix2() {
-                let shader = include_bytes!("../shaders/attend_flash_planar.spv").as_slice();
-                attend("attend_256_planar", [shader; 2]).ok().map(|flash| {
-                    Kernel::new(device, "attend_planar_pack", spirv!("attend_planar_pack"), 4, 1)
-                        .map(|pack| [pack, flash])
-                }).transpose()?
+                let workgroup = device.matrix_flash().then(|| {
+                    let shader = include_bytes!("../shaders/attend_flash_planar_cm2.spv").as_slice();
+                    attend("attend_256_planar_cm2", [shader; 2])
+                        .ok()
+                        .map(|flash| (flash, crate::cooperative_matrix2::FLASH_QUERY_ROWS))
+                }).flatten();
+                let flash = workgroup.or_else(|| {
+                    let shader = include_bytes!("../shaders/attend_flash_planar.spv").as_slice();
+                    attend("attend_256_planar", [shader; 2]).ok().map(|flash| (flash, 16))
+                });
+                flash
+                    .map(|(flash, rows)| {
+                        Kernel::new(device, "attend_planar_pack", spirv!("attend_planar_pack"), 4, 1)
+                            .map(|pack| (pack, flash, rows))
+                    })
+                    .transpose()?
             } else {
                 None
             },
