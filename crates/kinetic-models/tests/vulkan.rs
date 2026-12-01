@@ -201,3 +201,38 @@ fn long_decode_matches_batched_and_drafted_rows() {
     let resumed = gpu.run(&mut state, &draft[7..], true).unwrap().logits;
     assert_eq!(bits(&resumed), bits(&expected[7 * gpu.n_vocab()..]));
 }
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF and a Vulkan device"]
+fn long_prompt_matches_across_attention_boundary() {
+    let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+    let file = GgufFile::open(&path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let gpu = VulkanModel::load(&model, 4096, true).unwrap();
+    let tokens: Vec<u32> = prompt(gpu.n_vocab())
+        .into_iter()
+        .cycle()
+        .take(2259)
+        .collect();
+    let mut state = gpu.new_state().unwrap();
+    let expected = run_cut(&gpu, &mut state, &tokens, tokens.len());
+    for cut in [512, 2047, 2058, 2190] {
+        let got = run_cut(&gpu, &mut state, &tokens, cut);
+        let first = got.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(first, None, "different logit for prompt cut {cut}");
+    }
+
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    let expected_top = gpu.run_top1(&mut state, &tokens, false).unwrap().logits;
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    let top = gpu.prompt_logits(&mut state, &tokens, Some(1));
+    assert_eq!(state.len(), tokens.len());
+    assert_eq!(top.len(), expected_top.len());
+    let first = bits(&top)
+        .iter()
+        .zip(bits(&expected_top))
+        .position(|(&a, b)| a != b);
+    assert_eq!(first, None, "different logit on the top-1 prompt path");
+}

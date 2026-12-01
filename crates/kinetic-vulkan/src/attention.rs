@@ -131,6 +131,36 @@ impl SplitKvScratch {
     }
 }
 
+/// Flat f16 key and value planes reused by the prompt command graphs.
+pub struct PlanarKvScratch {
+    keys: DeviceBuffer<u32>,
+    values: DeviceBuffer<u32>,
+}
+
+impl PlanarKvScratch {
+    fn words(positions: usize, width: usize) -> Option<usize> {
+        positions
+            .checked_next_multiple_of(64)?
+            .checked_mul(width / 2)
+            .filter(|&n| n != 0 && u32::try_from(n).is_ok())
+    }
+
+    /// Reserves both planes and padding for the last key tile.
+    pub fn new(device: &Rc<Device>, positions: usize, width: usize) -> Result<Self> {
+        let words = Self::words(positions, width)
+            .ok_or_else(|| Error::Shape("planar attention scratch size".into()))?;
+        Ok(Self {
+            keys: DeviceBuffer::new(device, words)?,
+            values: DeviceBuffer::new(device, words)?,
+        })
+    }
+
+    /// Device bytes held.
+    pub fn size_bytes(&self) -> usize {
+        (self.keys.len() + self.values.len()) * size_of::<u32>()
+    }
+}
+
 /// Keys and values of one attention layer, as f16: every position, or for
 /// a window the last ones in a ring with room for a batch more, so a pass
 /// and a rollback never overwrite a position still seen.
@@ -529,6 +559,47 @@ impl Kernels {
                 shape.window.map_or(u32::MAX, |w| w as u32),
                 cache.slots as u32,
             ];
+            #[cfg(not(metal_driver))]
+            if packed
+                && wide_prompt
+                && shape.window.is_none()
+                && cache.slots >= batch.positions()
+                && rows.is_multiple_of(16)
+            {
+                let planar = commands
+                    .planar_kv()
+                    .cloned()
+                    .zip(self.attend_256_planar.as_ref());
+                if let Some((scratch, [pack, flash])) = planar {
+                    let row_width = shape.kv_dim();
+                    if let Some(words) = PlanarKvScratch::words(cache.slots, row_width)
+                        .filter(|&words| words <= scratch.keys.len())
+                    {
+                        let groups = words.div_ceil(128) as u32;
+                        let x = groups.min(MAX_GROUPS);
+                        let keys = scratch.keys.allocation();
+                        let values = scratch.values.allocation();
+                        // SAFETY: the full cache is packed and the checked
+                        // scratch also covers the padding of the last key tile.
+                        unsafe {
+                            commands.dispatch(
+                                pack,
+                                &[cache.data.allocation(), keys, values, batch_words],
+                                &[(row_width / 2) as u32],
+                                [x, groups.div_ceil(x), 1],
+                            );
+                            commands.dispatch(
+                                flash,
+                                &[batch_words, qkv.allocation(), keys, values, ox, oq, od],
+                                &constants,
+                                [shape.n_head as u32, (rows / 16) as u32, 1],
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
             let split = commands
                 .split_kv()
                 .filter(|scratch| {

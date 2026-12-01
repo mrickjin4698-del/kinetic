@@ -130,6 +130,8 @@ pub struct Kernels {
     pub(crate) attend_256_paired_tokens: Option<[Rc<Kernel>; 2]>,
     pub(crate) attend_256_split: Option<[Rc<Kernel>; 2]>,
     pub(crate) attend_256_split_wide: Option<[Rc<Kernel>; 2]>,
+    #[cfg(not(metal_driver))]
+    pub(crate) attend_256_planar: Option<[Rc<Kernel>; 2]>,
     read_sum: Rc<Kernel>,
     /// The batch words of a pass of one token, for GEMVs outside a model.
     pub(crate) single: DeviceBuffer<u32>,
@@ -424,6 +426,16 @@ impl Kernels {
                     ])
                 })
                 .transpose()?,
+            #[cfg(not(metal_driver))]
+            attend_256_planar: if matrix && device.matrix2() {
+                let shader = include_bytes!("../shaders/attend_flash_planar.spv").as_slice();
+                attend("attend_256_planar", [shader; 2]).ok().map(|flash| {
+                    Kernel::new(device, "attend_planar_pack", spirv!("attend_planar_pack"), 4, 1)
+                        .map(|pack| [pack, flash])
+                }).transpose()?
+            } else {
+                None
+            },
             attend_256_quad_tokens: (matrix && device.info().vendor_id == 0x10de)
                 .then(|| attend("attend_256_quad_tokens", spirv!("attend_256_quad_tokens")))
                 .transpose()?,
@@ -454,6 +466,14 @@ impl Kernels {
         return false;
         #[cfg(not(metal_driver))]
         !self.mm.is_empty()
+    }
+
+    /// Whether the device has the planar matrix-attention kernels.
+    pub fn planar_attention(&self) -> bool {
+        #[cfg(metal_driver)]
+        return false;
+        #[cfg(not(metal_driver))]
+        self.attend_256_planar.is_some()
     }
 
     /// Most tokens worth running as one prompt pass, or 0 where the device

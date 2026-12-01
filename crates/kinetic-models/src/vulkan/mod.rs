@@ -39,7 +39,7 @@ use std::rc::Rc;
 use kinetic_quant::{dequantize_row, Matrix, TensorType};
 use kinetic_vulkan::{
     Batch, Commands, DeltaState, Device, DeviceBuffer, DeviceMatrix, Graph, HostBuffer, Instance,
-    Kernels, Out, PhysicalDevice, Rows, SplitKvScratch,
+    Kernels, Out, PhysicalDevice, PlanarKvScratch, Rows, SplitKvScratch,
 };
 use rayon::prelude::*;
 
@@ -72,6 +72,7 @@ const PROMPT_SHORT: usize = 64;
 
 /// A long-context model can use split attention for every decoder path.
 const SPLIT_KV_MIN_CONTEXT: usize = 4096;
+const PLANAR_KV_MIN_CONTEXT: usize = 2048;
 
 /// The device and its kernels.
 struct Gpu {
@@ -150,6 +151,7 @@ pub struct VulkanModel<'m> {
     offload: Option<VulkanOffload<'m>>,
     /// Synchronous command graphs share these attention partials across states.
     split_kv: Option<Rc<SplitKvScratch>>,
+    planar_kv: Option<Rc<PlanarKvScratch>>,
     mtp: Option<VulkanMtp>,
     ropes: RopeTables,
     /// Most tokens a prompt pass runs: what the device's kernels ask for,
@@ -196,7 +198,7 @@ impl VulkanState {
 struct Pass {
     work: Work,
     regular: PassGraphs,
-    split: Option<PassGraphs>,
+    long: Option<PassGraphs>,
 }
 
 struct PassGraphs {
@@ -241,6 +243,23 @@ impl PassGraphs {
             }
         };
         self.logits.launch_then(copy)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttentionPass<'a> {
+    Standard,
+    Split(&'a Rc<SplitKvScratch>),
+    Planar(&'a Rc<PlanarKvScratch>),
+}
+
+impl AttentionPass<'_> {
+    fn configure(self, commands: &mut Commands) {
+        match self {
+            Self::Standard => (),
+            Self::Split(scratch) => commands.set_split_kv(Rc::clone(scratch)),
+            Self::Planar(scratch) => commands.set_planar_kv(Rc::clone(scratch)),
+        }
     }
 }
 
@@ -361,6 +380,28 @@ impl<'m> VulkanModel<'m> {
             } else {
                 None
             };
+        let planar_kv = if context >= PLANAR_KV_MIN_CONTEXT
+            && gpu.kernels.planar_attention()
+            && network.is_none()
+            && offload.is_none()
+        {
+            let width = layers
+                .iter()
+                .map(VulkanLayer::planar_kv_width)
+                .max()
+                .unwrap_or(0);
+            if width == 0 {
+                None
+            } else {
+                match PlanarKvScratch::new(&gpu.device, context, width) {
+                    Ok(scratch) => Some(Rc::new(scratch)),
+                    Err(error) if error.out_of_memory() => None,
+                    Err(error) => return Err(vulkan_error(error)),
+                }
+            }
+        } else {
+            None
+        };
         let mtp = model
             .mtp
             .as_ref()
@@ -390,6 +431,7 @@ impl<'m> VulkanModel<'m> {
             network,
             offload,
             split_kv,
+            planar_kv,
             ropes,
             prompt_batch,
             matrix: gpu.kernels.matrix(),
@@ -415,6 +457,7 @@ impl<'m> VulkanModel<'m> {
             self.matrix = false;
             self.prompt_batch = MAX_BATCH;
             self.split_kv = None;
+            self.planar_kv = None;
         }
     }
 
@@ -456,7 +499,11 @@ impl<'m> VulkanModel<'m> {
             .split_kv
             .as_deref()
             .map_or(0, SplitKvScratch::size_bytes);
-        layers + mtp + self.output.size_bytes() + split
+        let planar = self
+            .planar_kv
+            .as_deref()
+            .map_or(0, PlanarKvScratch::size_bytes);
+        layers + mtp + self.output.size_bytes() + split + planar
     }
 
     /// An empty state for a new sequence.
@@ -541,17 +588,19 @@ impl<'m> VulkanModel<'m> {
         states: &[LayerState],
         decode: Option<&Work>,
     ) -> kinetic_vulkan::Result<Pass> {
-        let regular = self.record_pass_graphs(&work, states, decode, None)?;
-        let split = self
-            .split_kv
-            .as_ref()
-            .filter(|_| decode.is_none())
-            .map(|scratch| self.record_pass_graphs(&work, states, None, Some(scratch)))
+        let regular = self.record_pass_graphs(&work, states, decode, AttentionPass::Standard)?;
+        let attention = if decode.is_some() {
+            self.planar_kv.as_ref().map(AttentionPass::Planar)
+        } else {
+            self.split_kv.as_ref().map(AttentionPass::Split)
+        };
+        let long = attention
+            .map(|attention| self.record_pass_graphs(&work, states, decode, attention))
             .transpose()?;
         Ok(Pass {
             work,
             regular,
-            split,
+            long,
         })
     }
 
@@ -560,7 +609,7 @@ impl<'m> VulkanModel<'m> {
         work: &Work,
         states: &[LayerState],
         decode: Option<&Work>,
-        split: Option<&Rc<SplitKvScratch>>,
+        attention: AttentionPass<'_>,
     ) -> kinetic_vulkan::Result<PassGraphs> {
         let prompt = decode.is_some();
         let last = self.layers.len() - 1;
@@ -573,9 +622,7 @@ impl<'m> VulkanModel<'m> {
                 return Ok(());
             }
             c.set_prompt(prompt);
-            if let Some(scratch) = split {
-                c.set_split_kv(Rc::clone(scratch));
-            }
+            attention.configure(c);
             let layer = &self.layers[last];
             if defer_queries {
                 layer.record_queries(&self.gpu, work, &states[last], c)?;
@@ -638,7 +685,7 @@ impl<'m> VulkanModel<'m> {
             Head::None,
             prompt,
             defer_queries,
-            split,
+            attention,
             None,
             cuts()?.as_mut(),
         )?;
@@ -648,7 +695,7 @@ impl<'m> VulkanModel<'m> {
             Head::Greedy,
             prompt,
             false,
-            split,
+            attention,
             None,
             segments.as_mut(),
         )?;
@@ -658,7 +705,7 @@ impl<'m> VulkanModel<'m> {
             Head::Logits,
             prompt,
             false,
-            split,
+            attention,
             None,
             cuts()?.as_mut(),
         )?;
@@ -684,16 +731,14 @@ impl<'m> VulkanModel<'m> {
         head: Head,
         prompt: bool,
         defer_queries: bool,
-        split: Option<&Rc<SplitKvScratch>>,
+        attention: AttentionPass<'_>,
         trace: Option<&HostBuffer<f32>>,
         cuts: Option<&mut Segments>,
     ) -> kinetic_vulkan::Result<Graph> {
         let d = self.n_embd;
         let mut c = Commands::new(&self.gpu.device)?;
         c.set_prompt(prompt);
-        if let Some(scratch) = split {
-            c.set_split_kv(Rc::clone(scratch));
-        }
+        attention.configure(&mut c);
         let rows = w.batch.rows();
         c.independent(|c| {
             w.batch.record_upload(c)?;
@@ -821,7 +866,7 @@ impl<'m> VulkanModel<'m> {
             Head::None,
             false,
             false,
-            None,
+            AttentionPass::Standard,
             Some(&trace),
             cuts.as_mut(),
         )?;
@@ -1023,11 +1068,15 @@ impl<'m> VulkanModel<'m> {
                 (true, false) => self.prompt_batch,
                 (false, _) => MAX_BATCH,
             });
-            let split_at = SPLIT_KV_MIN_CONTEXT - 1;
-            if !prompt && state.decode.split.is_some() && state.pos < split_at {
+            let (long_at, has_long) = if prompt {
+                (PLANAR_KV_MIN_CONTEXT - 1, self.planar_kv.is_some())
+            } else {
+                (SPLIT_KV_MIN_CONTEXT - 1, state.decode.long.is_some())
+            };
+            if has_long && state.pos < long_at {
                 // Drafts crossing the boundary take the same graphs as
                 // stepping through those tokens one at a time.
-                n = n.min(split_at - state.pos);
+                n = n.min(long_at - state.pos);
             }
             let chunk;
             (chunk, rest) = rest.split_at(n);
@@ -1052,10 +1101,10 @@ impl<'m> VulkanModel<'m> {
             let Pass {
                 work: w,
                 regular,
-                split,
+                long,
             } = pass;
-            let graphs = if state.pos >= split_at {
-                split.as_mut().unwrap_or(regular)
+            let graphs = if state.pos >= long_at {
+                long.as_mut().unwrap_or(regular)
             } else {
                 regular
             };

@@ -9,7 +9,7 @@ use objc2_metal::{
     MTLComputeCommandEncoder, MTLSize,
 };
 
-use crate::attention::SplitKvScratch;
+use crate::attention::{PlanarKvScratch, SplitKvScratch};
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::memory::Allocation;
@@ -83,6 +83,9 @@ impl Commands {
 
     /// Supplies scratch for split packed attention. Metal uses planar caches.
     pub fn set_split_kv(&mut self, _scratch: Rc<SplitKvScratch>) {}
+
+    /// Planar matrix attention is handled by the Vulkan driver.
+    pub fn set_planar_kv(&mut self, _scratch: Rc<PlanarKvScratch>) {}
 
     pub(crate) fn split_kv(&self) -> Option<&Rc<SplitKvScratch>> {
         None

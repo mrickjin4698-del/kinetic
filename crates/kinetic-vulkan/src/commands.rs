@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use ash::vk;
 
-use crate::attention::SplitKvScratch;
+use crate::attention::{PlanarKvScratch, SplitKvScratch};
 use crate::device::Device;
 use crate::error::{Check, Error, Result};
 use crate::memory::{Allocation, DeviceBuffer, DeviceCopy};
@@ -28,6 +28,7 @@ pub struct Commands {
     group: Option<bool>,
     prompt: bool,
     split_kv: Option<Rc<SplitKvScratch>>,
+    planar_kv: Option<Rc<PlanarKvScratch>>,
 }
 
 /// A timestamp recorded in a [`Commands`] list.
@@ -59,6 +60,7 @@ impl Commands {
             group: None,
             prompt: false,
             split_kv: None,
+            planar_kv: None,
         };
         if device.info().features.timestamps {
             let info = vk::QueryPoolCreateInfo::default()
@@ -89,6 +91,19 @@ impl Commands {
     /// when the scratch fits the batch. Successive layers reuse the scratch.
     pub fn set_split_kv(&mut self, scratch: Rc<SplitKvScratch>) {
         self.split_kv = Some(scratch);
+    }
+
+    /// Allows a prompt recording to unpack each layer's cache before scoring it.
+    pub fn set_planar_kv(&mut self, scratch: Rc<PlanarKvScratch>) {
+        self.planar_kv = Some(scratch);
+    }
+
+    pub(crate) fn planar_kv(&self) -> Option<&Rc<PlanarKvScratch>> {
+        // The attention read must wait for the unpacking dispatch.
+        if self.group.is_some() {
+            return None;
+        }
+        self.planar_kv.as_ref()
     }
 
     pub(crate) fn split_kv(&self) -> Option<&Rc<SplitKvScratch>> {

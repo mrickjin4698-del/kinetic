@@ -88,6 +88,7 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
         &["delta_qk_scale", "delta_rule_common", "delta_rule_paired"],
     ),
     ("gated_norm", "", &["gated_norm", "put_q8"]),
+    ("attend_planar_pack", "", &["attend_planar_pack"]),
     (
         "attend_relative_64",
         "const PAIRS: u32 = 1u;",

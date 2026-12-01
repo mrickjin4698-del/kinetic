@@ -1,0 +1,214 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+
+// Tiled causal attention over planar f16 keys and values. Key tiles begin
+// at fixed absolute positions, so a query visits the same tiles across cuts.
+// Regenerate with glslang -V --target-env vulkan1.3 -Os --spirv-val.
+const uint HEAD_DIM = 256;
+const uint QUERIES = 16;
+const uint KEYS = 64;
+const uint WORKERS = 128;
+const uint STAGED = HEAD_DIM + 8;
+const uint SCORE_STRIDE = KEYS + 4;
+const uint PROB_STRIDE = KEYS + 8;
+const float LOWEST = -3.4e38;
+
+layout(local_size_x = WORKERS) in;
+layout(push_constant) uniform Shape {
+    uint heads;
+    uint kv_heads;
+    uint stride;
+    uint query_stride;
+    float scale;
+    uint gate;
+    uint gate_at;
+    uint window;
+    uint slots;
+} shape;
+layout(std430, binding = 0) readonly buffer Batch { uint words[]; } batch;
+layout(std430, binding = 1) readonly buffer Projections { float values[]; } qkv;
+layout(std430, binding = 2) readonly buffer Keys { float16_t values[]; } keys;
+layout(std430, binding = 3) readonly buffer Values { float16_t values[]; } values;
+layout(std430, binding = 4) coherent buffer Output { float values[]; } result;
+layout(std430, binding = 5) writeonly buffer Quants { uint words[]; } quantized;
+layout(std430, binding = 6) writeonly buffer Scales { vec2 values[]; } scales;
+
+shared float16_t query_tile[QUERIES * STAGED];
+shared float logits[QUERIES * SCORE_STRIDE];
+shared float16_t probabilities[QUERIES * PROB_STRIDE];
+shared float top[2 * QUERIES];
+shared float total[QUERIES];
+shared float decay[QUERIES];
+
+#define INPUT_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define INPUT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void score_tile(uint subgroup, uint start, uint base, uint stride) {
+    ACC score = ACC(0.0);
+    [[unroll]] for (uint column = 0; column < HEAD_DIM; column += 16) {
+        INPUT_A query;
+        INPUT_B key;
+        coopMatLoad(query, query_tile, column, STAGED, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(key, keys.values, (start + subgroup * 16) * stride + base + column, stride,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+        score = coopMatMulAdd(query, key, score);
+    }
+    coopMatStore(score, logits, subgroup * 16, SCORE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+}
+
+float rescale(const in uint row, const in uint column, const in float value) {
+    return value * decay[row];
+}
+
+void accumulate(inout ACC acc, uint column, uint start, uint base, uint stride) {
+    coopMatPerElementNV(acc, acc, rescale);
+    [[unroll]] for (uint k = 0; k < KEYS; k += 16) {
+        INPUT_A p;
+        INPUT_B v;
+        coopMatLoad(p, probabilities, k, PROB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(v, values.values, (start + k) * stride + base + column, stride, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(p, v, acc);
+    }
+}
+
+void write_result(uint index, float value) {
+    float peak = subgroupMax(abs(value));
+    float scale = peak / 127.0;
+    int quant = int(roundEven(value * (peak > 0.0 ? 1.0 / scale : 0.0)));
+    int sum = subgroupAdd(quant);
+    uint lane = gl_SubgroupInvocationID;
+    uint b0 = uint(quant) & 255;
+    uint b1 = uint(subgroupShuffleDown(quant, 1)) & 255;
+    uint b2 = uint(subgroupShuffleDown(quant, 2)) & 255;
+    uint b3 = uint(subgroupShuffleDown(quant, 3)) & 255;
+    if ((lane & 3) == 0) {
+        quantized.words[index / 4] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    if (lane == 0) {
+        scales.values[index / 32] = vec2(scale, scale * float(sum));
+    }
+}
+
+float finalize(const in uint row, const in uint col, const in float value,
+               const in uint first, const in uint active_rows, const in uint base,
+               const in uint head, const in uint head_offset) {
+    if (row >= active_rows) {
+        return 0.0;
+    }
+    uint token = first + row;
+    float norm = value / total[row];
+    if (shape.gate == 1) {
+        norm /= 1.0 + exp(-qkv.values[token * shape.stride + head_offset + HEAD_DIM + base + col]);
+    } else if (shape.gate == 2) {
+        norm /= 1.0 + exp(-qkv.values[token * shape.stride + shape.gate_at + head]);
+    }
+    return norm;
+}
+
+void store_result(inout ACC value, uint column, uint first, uint active_rows, uint head, uint head_offset) {
+    coopMatPerElementNV(value, value, finalize, first, active_rows, column, head, head_offset);
+    uint offset = (first * shape.heads + head) * HEAD_DIM + column;
+    coopMatStore(value, result.values, offset, shape.heads * HEAD_DIM, gl_CooperativeMatrixLayoutRowMajor);
+}
+
+void main() {
+    uint count = batch.words[0];
+    uint first = gl_WorkGroupID.y * QUERIES;
+    if (first >= count) {
+        return;
+    }
+    uint thread = gl_LocalInvocationIndex;
+    uint subgroup = gl_SubgroupID;
+    uint head = gl_WorkGroupID.x;
+    uint active_rows = min(count - first, QUERIES);
+    uint pos = batch.words[1] + first;
+    uint end = pos + active_rows;
+    uint kv_head = head / (shape.heads / shape.kv_heads);
+    uint cache_stride = shape.kv_heads * HEAD_DIM;
+    uint base = kv_head * HEAD_DIM;
+    uint head_offset = head * shape.query_stride;
+
+    for (uint i = thread; i < QUERIES * HEAD_DIM; i += WORKERS) {
+        uint row = min(i / HEAD_DIM, active_rows - 1);
+        uint address = (first + row) * shape.stride + head_offset + i % HEAD_DIM;
+        query_tile[i / HEAD_DIM * STAGED + i % HEAD_DIM] = float16_t(qkv.values[address] * shape.scale);
+    }
+    if (thread < QUERIES) {
+        top[thread] = LOWEST;
+        total[thread] = 0.0;
+    }
+    barrier();
+
+    ACC output0 = ACC(0.0);
+    ACC output1 = ACC(0.0);
+    ACC output2 = ACC(0.0);
+    ACC output3 = ACC(0.0);
+    for (uint key0 = 0; key0 < end; key0 += KEYS) {
+        score_tile(subgroup, key0, base, cache_stride);
+        barrier();
+
+        // Eight consecutive lanes share one query's row of the score tile.
+        uint row = thread / 8;
+        uint part = (thread % 8) * (KEYS / 8);
+        uint visible = row < active_rows ? pos + row + 1 : 0;
+        float score[KEYS / 8];
+        bool allowed[KEYS / 8];
+        float peak = LOWEST;
+        [[unroll]] for (uint i = 0; i < KEYS / 8; ++i) {
+            allowed[i] = key0 + part + i < visible;
+            score[i] = allowed[i] ? logits[row * SCORE_STRIDE + part + i] : LOWEST;
+            peak = max(peak, score[i]);
+        }
+        [[unroll]] for (uint lane = 4; lane > 0; lane /= 2) {
+            peak = max(peak, subgroupShuffleXor(peak, lane));
+        }
+        uint bank = (key0 / KEYS) & 1;
+        float previous = top[bank * QUERIES + row];
+        float next = max(previous, peak);
+        float correction = exp(previous - next);
+        float mass = 0.0;
+        [[unroll]] for (uint i = 0; i < KEYS / 8; ++i) {
+            float p = allowed[i] ? exp(score[i] - next) : 0.0;
+            probabilities[row * PROB_STRIDE + part + i] = float16_t(p);
+            mass += p;
+        }
+        [[unroll]] for (uint lane = 4; lane > 0; lane /= 2) {
+            mass += subgroupShuffleXor(mass, lane);
+        }
+        if (part == 0) {
+            decay[row] = correction;
+            top[(bank ^ 1) * QUERIES + row] = next;
+            total[row] = total[row] * correction + mass;
+        }
+
+        barrier();
+        uint column = subgroup * 64;
+        accumulate(output0, column, key0, base, cache_stride);
+        accumulate(output1, column + 16, key0, base, cache_stride);
+        accumulate(output2, column + 32, key0, base, cache_stride);
+        accumulate(output3, column + 48, key0, base, cache_stride);
+    }
+    uint column = subgroup * 64;
+    store_result(output0, column, first, active_rows, head, head_offset);
+    store_result(output1, column + 16, first, active_rows, head, head_offset);
+    store_result(output2, column + 32, first, active_rows, head, head_offset);
+    store_result(output3, column + 48, first, active_rows, head, head_offset);
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    for (uint i = thread; i < active_rows * HEAD_DIM; i += WORKERS) {
+        uint row = i / HEAD_DIM;
+        uint element = i % HEAD_DIM;
+        uint token = first + row;
+        uint index = (token * shape.heads + head) * HEAD_DIM + element;
+        write_result(index, result.values[index]);
+    }
+}

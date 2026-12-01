@@ -172,6 +172,16 @@ impl VulkanLayer {
         }
     }
 
+    /// Key/value width needed by the planar prompt kernels.
+    pub fn planar_kv_width(&self) -> usize {
+        match &self.mixer {
+            VulkanMixer::Attention(a) if a.shape.head_dim == 256 && a.shape.window.is_none() => {
+                a.shape.kv_dim()
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether a rollback must replay the layer's kept tokens.
     pub fn replays(&self) -> bool {
         matches!(self.mixer, VulkanMixer::DeltaNet(_))
