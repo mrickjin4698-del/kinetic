@@ -462,6 +462,9 @@ file; `/image` alone takes the image on the clipboard.
 
 <img src="assets/demos/image.gif" alt="kinetic chat with Gemma 4 describing an image attached with /image" width="100%">
 
+**Engine.** `/engine` opens the device and context panel with prompt and
+generation timings from the last answer. Press Esc to return to chat.
+
 **Commands.** `/think` turns a model's reasoning on or off, `/system` sets
 the system prompt, `/clear` starts over, Ctrl+C stops an answer. Sampling
 defaults come from the model file; `--temp 0` always takes the likeliest

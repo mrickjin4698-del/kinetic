@@ -692,7 +692,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 (first, prompt) => first.or(prompt).or(prompt_flag),
             };
-            with_engine(&model, None, &gen.runtime, Some(1), |engine, device, _| {
+            with_engine(&model, None, &gen.runtime, Some(1), |engine, device, _, _| {
                 let prompt = match prompt {
                     Some(p) => p,
                     None => std::io::read_to_string(std::io::stdin())?,
@@ -715,8 +715,14 @@ fn run(cli: Cli) -> Result<()> {
                     projector.as_deref(),
                     &gen.runtime,
                     Some(1),
-                    |engine, device, _| {
-                        next = chat::chat(engine, &gen, device)?;
+                    |engine, device, _, kind| {
+                        let backend = match kind {
+                            Device::Cuda => "CUDA",
+                            Device::Vulkan if cfg!(target_os = "macos") => "Metal",
+                            Device::Vulkan => "Vulkan",
+                            _ => "CPU",
+                        };
+                        next = chat::chat(engine, &gen, backend, device)?;
                         Ok(())
                     },
                 )?;
@@ -770,7 +776,7 @@ fn run(cli: Cli) -> Result<()> {
                 mmproj.as_deref(),
                 &runtime,
                 parallel,
-                |engine, device, technologies| {
+                |engine, device, technologies, _| {
                     let listener = listen(engine.name(), device)?;
                     eprintln!("Speed technologies {technologies}");
                     kinetic_server::serve_with(engine, listener, &options);
@@ -904,14 +910,14 @@ fn set_threads(threads: Option<usize>) -> Result<()> {
 
 /// Loads `model`, with the vision projector at `mmproj` if given, onto the
 /// device `runtime` asks for, to answer `parallel` requests at once or as
-/// many as memory allows, and hands the engine, the device's description
-/// and which speed technologies run to `f`.
+/// many as memory allows, and hands the engine, the device description,
+/// the enabled speed technologies and the selected backend to `f`.
 fn with_engine(
     model: &Local,
     mmproj: Option<&Path>,
     runtime: &RuntimeArgs,
     parallel: Option<usize>,
-    f: impl FnOnce(&Engine, &str, &str) -> Result<()>,
+    f: impl FnOnce(&Engine, &str, &str, Device) -> Result<()>,
 ) -> Result<()> {
     set_threads(runtime.threads)?;
     let path = &model.path;
@@ -1009,6 +1015,7 @@ fn with_engine(
         &engine,
         &device,
         &tech::status(&runtime.turned_off(), kind, &Tech::ALL),
+        kind,
     )
 }
 

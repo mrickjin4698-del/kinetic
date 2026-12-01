@@ -6,6 +6,7 @@ pub mod actions;
 mod art;
 mod canvas;
 pub mod commands;
+pub mod engine;
 mod folder;
 pub mod home;
 mod keys;

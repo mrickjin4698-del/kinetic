@@ -23,9 +23,10 @@ use crate::render::Markdown;
 use crate::{sampling_command, GenArgs, Result};
 
 // name, what it takes, what it does; /help and the hints both read this
-const COMMANDS: [(&str, &str, &str); 17] = [
+const COMMANDS: [(&str, &str, &str); 18] = [
     ("/clear", "", "start a new conversation"),
     ("/model", "", "switch to another model"),
+    ("/engine", "", "show the device, context and answer timings"),
     (
         "/settings",
         "",
@@ -131,20 +132,31 @@ static CHATTING: AtomicBool = AtomicBool::new(false);
 
 /// Chats until the user leaves, or picks another model with `/model`,
 /// whose file this returns.
-pub fn chat(engine: &Engine, gen: &GenArgs, device: &str) -> Result<Option<PathBuf>> {
+pub fn chat(
+    engine: &Engine,
+    gen: &GenArgs,
+    backend: &str,
+    device: &str,
+) -> Result<Option<PathBuf>> {
     if !io::stdin().is_terminal() {
         return plain(engine, gen).map(|()| None);
     }
     let typing = Typing::default();
     std::thread::scope(|s| {
         s.spawn(|| typing.run(engine));
-        let talked = talk(engine, gen, device, &typing);
+        let talked = talk(engine, gen, backend, device, &typing);
         typing.finish();
         talked
     })
 }
 
-fn talk(engine: &Engine, gen: &GenArgs, device: &str, typing: &Typing) -> Result<Option<PathBuf>> {
+fn talk(
+    engine: &Engine,
+    gen: &GenArgs,
+    backend: &str,
+    device: &str,
+    typing: &Typing,
+) -> Result<Option<PathBuf>> {
     let style = Style::detect();
     static HANDLER: Once = Once::new();
     let mut handler = Ok(());
@@ -157,7 +169,7 @@ fn talk(engine: &Engine, gen: &GenArgs, device: &str, typing: &Typing) -> Result
     });
     handler?;
     CHATTING.store(true, Ordering::Relaxed);
-    let talked = conversation(engine, gen, device, typing, style);
+    let talked = conversation(engine, gen, backend, device, typing, style);
     CHATTING.store(false, Ordering::Relaxed);
     talked
 }
@@ -165,6 +177,7 @@ fn talk(engine: &Engine, gen: &GenArgs, device: &str, typing: &Typing) -> Result
 fn conversation(
     engine: &Engine,
     gen: &GenArgs,
+    backend: &str,
     device: &str,
     typing: &Typing,
     style: Style,
@@ -253,6 +266,22 @@ fn conversation(
                 request.max_tokens = saved.get("--n-predict").and_then(|n| n.parse().ok());
                 think = saved.get("--reasoning") != Some("off");
                 "Sampling and reasoning from Settings apply to the next answers, the rest from the next start.".to_owned()
+            }
+            "/engine" => {
+                let recent = messages
+                    .last()
+                    .filter(|message| message["role"] == "assistant")
+                    .and(last.as_ref())
+                    .map(|(_, _, completion)| completion);
+                crate::tui::engine::show(
+                    engine.name(),
+                    backend,
+                    device,
+                    engine.context_length(),
+                    recent,
+                    style.cursor_control,
+                )?;
+                continue;
             }
             "/help" => help(),
             // not in /help on purpose
@@ -385,6 +414,11 @@ fn header(style: &Style, name: &str, device: &str, context: usize, images: bool,
         style.bright(name),
         style.dim(&format!("on {device}, {} context", tokens(context)))
     );
+    println!(
+        "  {}  {}",
+        style.accent("/engine"),
+        style.dim("device and timings"),
+    );
     if images {
         println!(
             "  {}{}{}{}{}",
@@ -515,24 +549,46 @@ fn answer(
     prompt.images = images.to_vec();
     let mut out = io::stdout().lock();
     writeln!(out)?;
+    const PREPARING: &str = "Preparing prompt...";
+    let mut pending =
+        style.cursor_control && columns().is_some_and(|width| width > PREPARING.len());
+    if pending {
+        write!(out, "{}", style.dim(PREPARING))?;
+        out.flush()?;
+    }
     let mut shown = Shown {
         markdown: Markdown::new(style.color && !raw),
         ..Shown::default()
     };
     let mut failed = None;
-    let c = engine.complete(&prompt, request, &mut |part, _| {
-        if let Err(e) = shown.show(&mut out, style, part) {
+    let completion = engine.complete(&prompt, request, &mut |part, _| {
+        let printed =
+            clear_pending(&mut out, &mut pending).and_then(|()| shown.show(&mut out, style, part));
+        if let Err(e) = printed {
             failed = Some(e);
             return false;
         }
         !stop.load(Ordering::Relaxed)
-    })?;
+    });
+    if pending {
+        clear_pending(&mut out, &mut pending)?;
+        out.flush()?;
+    }
+    let c = completion?;
     if let Some(e) = failed {
         return Err(e.into());
     }
     shown.end_reasoning(&mut out, style)?;
     shown.markdown.finish(&mut out)?;
     Ok(c)
+}
+
+/// Removes the transient status before streaming or returning an error.
+fn clear_pending(out: &mut impl Write, pending: &mut bool) -> io::Result<()> {
+    if std::mem::take(pending) {
+        out.write_all(b"\r\x1b[2K")?;
+    }
+    Ok(())
 }
 
 fn options(think: bool) -> Map<String, Value> {
@@ -691,19 +747,20 @@ impl Shown {
     }
 }
 
-/// The colours of the Kinetic mark, or none when stdout is not a terminal
-/// or `NO_COLOR` is set.
-#[derive(Clone, Copy)]
+/// The cursor controls and colours supported by the chat's output.
+#[derive(Clone, Copy, Default)]
 struct Style {
     color: bool,
+    cursor_control: bool,
 }
 
 impl Style {
     fn detect() -> Self {
+        let dumb = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+        let cursor_control = io::stdout().is_terminal() && !dumb && enable_escapes();
         Style {
-            color: io::stdout().is_terminal()
-                && std::env::var_os("NO_COLOR").is_none()
-                && enable_escapes(),
+            color: cursor_control && std::env::var_os("NO_COLOR").is_none(),
+            cursor_control,
         }
     }
 
@@ -921,7 +978,7 @@ fn plain(engine: &Engine, gen: &GenArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{commands_for, help, is_command, tokens, Shown, Style, COMMANDS};
+    use super::{clear_pending, commands_for, help, is_command, tokens, Shown, Style, COMMANDS};
     use kinetic_server::Split;
 
     #[test]
@@ -961,8 +1018,17 @@ mod tests {
     }
 
     #[test]
+    fn preparing_status_is_erased_once() {
+        let mut out = Vec::new();
+        let mut pending = true;
+        clear_pending(&mut out, &mut pending).unwrap();
+        clear_pending(&mut out, &mut pending).unwrap();
+        assert_eq!(out, b"\r\x1b[2K");
+    }
+
+    #[test]
     fn leading_whitespace_is_held_back_once() {
-        let style = Style { color: false };
+        let style = Style::default();
         let mut out = Vec::new();
         let mut shown = Shown::default();
         for p in [part("", "\n\n"), part("", " Hi"), part("", "\n there")] {
@@ -973,7 +1039,7 @@ mod tests {
 
     #[test]
     fn reasoning_comes_first_and_apart() {
-        let style = Style { color: false };
+        let style = Style::default();
         let mut out = Vec::new();
         let mut shown = Shown::default();
         for p in [part("\nhmm", ""), part("", "\nYes.")] {

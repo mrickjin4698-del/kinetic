@@ -237,7 +237,7 @@ pub fn verify(
         &here.blake3[..16]
     );
     let runtime = rerun_runtime(&r, device, threads)?;
-    with_engine(&local, None, &runtime, Some(1), |engine, _, _| {
+    with_engine(&local, None, &runtime, Some(1), |engine, _, _, _| {
         let request = r.request()?;
         let c = engine.complete_tokens(
             r.prompt.ids.clone(),
