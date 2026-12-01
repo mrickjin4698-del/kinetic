@@ -11,6 +11,12 @@ use super::paint::{Colors, Ink, Line};
 use super::{frame, inner, Term};
 
 /// Opens the engine panel over the conversation.
+pub enum Action {
+    Back,
+    Model,
+    Backend,
+}
+
 pub fn show(
     model: &str,
     backend: &str,
@@ -18,14 +24,15 @@ pub fn show(
     context: usize,
     last: Option<&Completion>,
     cursor_control: bool,
-) -> crate::Result<()> {
+) -> crate::Result<Action> {
     if !cursor_control {
         let mut out = io::stdout().lock();
         writeln!(out, "Engine")?;
         for line in details(model, backend, device, context, last, 80) {
             writeln!(out, "{}", line.render(80, Colors::None))?;
         }
-        return Ok(());
+        writeln!(out, "/model NAME   /backend cuda|vulkan|cpu|auto")?;
+        return Ok(Action::Back);
     }
     let mut term = Term::enter()?;
     let mut top = 0usize;
@@ -36,15 +43,17 @@ pub fn show(
         let end = rows.len().saturating_sub(visible);
         top = top.min(end);
         let keys = if end > 0 {
-            "Esc back   ↑↓ scroll"
+            "M model   B backend   ↑↓ scroll   Esc back"
         } else {
-            "Esc back"
+            "M model   B backend   Esc back"
         };
         let body = rows.into_iter().skip(top).take(visible).collect();
         let title = vec![Line::new(Ink::Bright, "  Engine")];
         term.draw(&frame(&term, title, body, "", keys))?;
         match term.key()? {
-            Key::Esc | Key::Enter | Key::Char('q') | Key::CtrlC => return Ok(()),
+            Key::Char('m' | 'M') => return Ok(Action::Model),
+            Key::Char('b' | 'B') => return Ok(Action::Backend),
+            Key::Esc | Key::Enter | Key::Char('q') | Key::CtrlC => return Ok(Action::Back),
             Key::Up => top = top.saturating_sub(1),
             Key::Down => top = top.saturating_add(1),
             Key::PageUp => top = top.saturating_sub(visible.max(1)),

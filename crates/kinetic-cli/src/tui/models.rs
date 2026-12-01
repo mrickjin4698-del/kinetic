@@ -127,7 +127,7 @@ impl Here {
                 let why = h.support();
                 Fit::Unsupported(why.strip_prefix("no, ").unwrap_or(&h.arch).to_owned())
             }
-            Ok(_) if crate::is_embedding_model(&l.path).unwrap_or(false) => Fit::Embeddings,
+            Ok(h) if h.embedding => Fit::Embeddings,
             Ok(_) => match self.speeds.file(&l.path) {
                 Ok(runs) => Fit::Runs(self.place(runs)),
                 Err(_) => Fit::Unsupported("unreadable".into()),
@@ -203,7 +203,7 @@ pub enum Target {
 
 /// A drafter, a prediction block or another file that only runs beside
 /// a model.
-fn is_drafter(l: &Local) -> bool {
+pub(super) fn is_drafter(l: &Local) -> bool {
     let stem = library::model_stem(&l.path).to_lowercase();
     let arch = l.header.as_ref().map_or("", |h| h.arch.as_str());
     ["dspark-", "dflash-", "mtp-", "draft-"]
@@ -333,7 +333,7 @@ pub fn pick(term: &mut Term, here: &Here, title: &str) -> io::Result<Option<Mode
             "Browse a folder...".into(),
             String::new(),
             String::new(),
-            "any .gguf file".into(),
+            "GGUF or KTC".into(),
         ],
         Ink::Muted,
     );

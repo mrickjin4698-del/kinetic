@@ -15,6 +15,16 @@ pub use roots::{kinetic_dir, state_dir};
 
 use crate::Result;
 
+/// Model files that can be opened directly from a folder.
+pub fn is_model_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("ktc"))
+}
+
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Who put a model where it was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Store {
@@ -40,6 +50,7 @@ impl Store {
 }
 
 /// A model found on this computer.
+#[derive(Clone)]
 pub struct Local {
     /// The name it is asked for by, as its store names it.
     pub name: String,
@@ -171,10 +182,7 @@ pub fn locate(arg: &Path) -> Result<Local> {
             header: Header::read(arg),
         });
     }
-    let looks_like_file = arg
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("ktc"));
-    if looks_like_file {
+    if is_model_path(arg) {
         return Err(format!("{}: no such file", arg.display()).into());
     }
     pick(discover(), &arg.to_string_lossy())

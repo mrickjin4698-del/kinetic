@@ -700,38 +700,7 @@ fn run(cli: Cli) -> Result<()> {
                 generate::answer(engine, &gen, &prompt, device, receipt.as_deref())
             })
         }
-        Command::Chat { model, mmproj, gen } => {
-            let mut model = model.locate()?;
-            let mut mmproj = mmproj;
-            loop {
-                if std::io::stdin().is_terminal() {
-                    tui::last::remember(&model.path);
-                }
-                read_ahead(&model.path);
-                let projector = mmproj.take().or_else(|| model.projector.clone());
-                let mut next = None;
-                with_engine(
-                    &model,
-                    projector.as_deref(),
-                    &gen.runtime,
-                    Some(1),
-                    |engine, device, _, kind| {
-                        let backend = match kind {
-                            Device::Cuda => "CUDA",
-                            Device::Vulkan if cfg!(target_os = "macos") => "Metal",
-                            Device::Vulkan => "Vulkan",
-                            _ => "CPU",
-                        };
-                        next = chat::chat(engine, &gen, backend, device)?;
-                        Ok(())
-                    },
-                )?;
-                match next {
-                    Some(path) => model = library::locate(&path)?,
-                    None => return Ok(()),
-                }
-            }
-        }
+        Command::Chat { model, mmproj, gen } => chat::run(model.locate()?, mmproj, gen),
         Command::Serve {
             model,
             host,

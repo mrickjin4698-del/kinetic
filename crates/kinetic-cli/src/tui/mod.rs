@@ -16,6 +16,7 @@ pub mod models;
 mod paint;
 mod scene;
 pub mod settings;
+pub mod switcher;
 mod term;
 
 use std::io::{self, IsTerminal, Write};
@@ -102,6 +103,15 @@ pub fn choose(title: &str, rows: Vec<Vec<String>>) -> crate::Result<Option<usize
             .map(|cells| list::Item::new(cells, Ink::Plain))
             .collect(),
     );
+    Ok(choose_item(&mut term, title, &mut list, "")?)
+}
+
+fn choose_item(
+    term: &mut Term,
+    title: &str,
+    list: &mut list::List,
+    note: &str,
+) -> io::Result<Option<usize>> {
     loop {
         let (cols, height) = inner(term.size());
         let filter = match list.filter.is_empty() {
@@ -116,7 +126,7 @@ pub fn choose(title: &str, rows: Vec<Vec<String>>) -> crate::Result<Option<usize
         ];
         let body = list.lines(height.saturating_sub(head.len() + 3), cols);
         let keys = "↑↓ move   Enter pick   type to filter   Esc back";
-        term.draw(&frame(&term, head, body, "", keys))?;
+        term.draw(&frame(term, head, body, note, keys))?;
         let key = term.key()?;
         if list.handle(key) {
             continue;
@@ -153,8 +163,14 @@ pub fn pick_model(title: &str) -> crate::Result<Option<PathBuf>> {
 /// The file of `model`, downloaded as `kinetic pull` does when it is not on
 /// disk yet, remembered as the last model.
 pub fn fetch(model: &Model) -> crate::Result<PathBuf> {
-    let path = match &model.target {
-        Target::Disk(path) => path.clone(),
+    let path = resolve_model_file(model)?;
+    last::remember(&path);
+    Ok(path)
+}
+
+fn resolve_model_file(model: &Model) -> crate::Result<PathBuf> {
+    match &model.target {
+        Target::Disk(path) => Ok(path.clone()),
         Target::Hub(spec) => {
             println!("Downloading {}; this happens only once.", model.name);
             crate::pull::run(&crate::pull::Pull {
@@ -162,11 +178,9 @@ pub fn fetch(model: &Model) -> crate::Result<PathBuf> {
                 file: None,
                 projector: true,
                 dir: None,
-            })?
+            })
         }
-    };
-    last::remember(&path);
-    Ok(path)
+    }
 }
 
 /// The model `arg` names, as [`library::locate`] finds it; when it finds

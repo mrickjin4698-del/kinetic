@@ -91,10 +91,7 @@ fn gguf_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
             if depth > 0 {
                 files.extend(gguf_files(&path, depth - 1));
             }
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        {
+        } else if super::is_model_path(&path) {
             files.push(path);
         }
     }

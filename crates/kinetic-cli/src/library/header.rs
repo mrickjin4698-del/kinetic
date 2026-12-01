@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use kinetic_gguf::GgufFile;
+use crate::model_file::ModelFile;
 
 /// The facts `kinetic models` shows.
 #[derive(Clone, Debug)]
@@ -17,13 +17,15 @@ pub struct Header {
     pub parts: u32,
     /// Only a prediction (MTP) block that drafts for another model.
     pub mtp_only: bool,
+    /// The model produces embeddings rather than chat completions.
+    pub embedding: bool,
 }
 
 impl Header {
     pub fn read(path: &Path) -> Result<Header, String> {
         // the header is parsed from the mapped file; the weights stay on disk
-        let file = GgufFile::open(path).map_err(|e| e.to_string())?;
-        let g = file.header();
+        let file = ModelFile::open(path)?;
+        let g = file.source().header();
         let arch = g.architecture().unwrap_or("unknown").to_owned();
         let quant = g.quantization();
         let (size, parts) = match shard(path) {
@@ -37,12 +39,14 @@ impl Header {
                 .and_then(|v| v.as_u64())
                 .is_some_and(|n| n > 0)
                 && g.tensor("blk.0.attn_norm.weight").is_none());
+        let embedding = kinetic_models::is_encoder(&arch) || g.arch_key("pooling_type").is_some();
         Ok(Header {
             arch,
             quant,
             size,
             parts,
             mtp_only,
+            embedding,
         })
     }
 

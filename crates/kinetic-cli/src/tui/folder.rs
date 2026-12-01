@@ -1,4 +1,4 @@
-//! Walking folders with the arrows to a .gguf file anywhere on disk.
+//! Walking folders with the arrows to a model file anywhere on disk.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,10 +26,7 @@ fn entries(dir: Option<&Path>) -> Vec<Entry> {
         let path = entry.path();
         if path.is_dir() {
             dirs.push(path);
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        {
+        } else if crate::library::is_model_path(&path) {
             files.push(path);
         }
     }
@@ -77,7 +74,13 @@ fn item(entry: &Entry) -> Item {
 /// Lets the user walk to a model file from the current folder; `None` when
 /// they go back.
 pub fn browse(term: &mut Term) -> io::Result<Option<PathBuf>> {
-    let mut dir = std::env::current_dir().ok();
+    browse_from(term, std::env::current_dir().ok())
+}
+
+pub(super) fn browse_from(
+    term: &mut Term,
+    mut dir: Option<PathBuf>,
+) -> io::Result<Option<PathBuf>> {
     let mut came_from: Option<PathBuf> = None;
     loop {
         let found = entries(dir.as_deref());
@@ -108,7 +111,7 @@ pub fn browse(term: &mut Term) -> io::Result<Option<PathBuf>> {
             ];
             let mut body = list.lines(rows.saturating_sub(head.len() + 3), cols);
             if found.iter().all(|e| matches!(e, Entry::Up)) {
-                body.push(Line::new(Ink::Dim, "    No folders or .gguf files here."));
+                body.push(Line::new(Ink::Dim, "    No folders or model files here."));
             }
             let keys = "↑↓ move   Enter open   ← up a folder   type to filter   Esc back";
             term.draw(&frame(term, head, body, "", keys))?;

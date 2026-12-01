@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use kinetic_gguf::{Gguf, GgufFile};
+use kinetic_gguf::Gguf;
 
 use crate::library::{self, Local};
 use crate::system::{self, Gpu};
@@ -34,7 +34,9 @@ pub struct Weights {
 
 impl Weights {
     fn read(path: &Path) -> Result<Weights> {
-        Ok(Weights::of(GgufFile::open(path)?.header()))
+        Ok(Weights::of(
+            crate::model_file::ModelFile::open(path)?.source().header(),
+        ))
     }
 
     pub fn of(g: &Gguf) -> Weights {
