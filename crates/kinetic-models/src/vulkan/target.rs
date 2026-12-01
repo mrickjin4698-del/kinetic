@@ -70,7 +70,7 @@ impl Target for VulkanModel<'_> {
         top: Option<usize>,
     ) -> Vec<f32> {
         if top == Some(1) {
-            return device(self.run_top1(state, tokens, false)).logits;
+            return device(self.top1(state, tokens, false, false)).logits;
         }
         device(self.last_logits(state, tokens))
     }

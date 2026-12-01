@@ -495,18 +495,27 @@ impl Kernels {
                 let (kernel, tile, packed_rows, input) = match prepared {
                     Some(scratch) => {
                         use crate::cooperative_matrix2::TILE;
-                        let cm2 = self.mm_cm2.iter().find(|(ty, _)| *ty == w.ty);
-                        let (kernel, tile, packed_rows) = match (cm2, &self.mm_q8_0_packed_narrow) {
-                            (Some((_, kernel)), _)
-                                if w.rows.is_multiple_of(TILE.0)
-                                    && capacity.is_multiple_of(TILE.1)
+                        let cm2 = self.mm_cm2.iter().find(|entry| {
+                            entry.ty == w.ty
+                                && w.rows.is_multiple_of(entry.rows)
+                                && w.cols.is_multiple_of(entry.inner)
+                        });
+                        let narrow =
+                            self.mm_packed_narrow
+                                .as_ref()
+                                .and_then(|kernels| match w.ty {
+                                    TensorType::Q8_0 => Some(&kernels[0]),
+                                    TensorType::Q4K => Some(&kernels[1]),
+                                    _ => None,
+                                });
+                        let (kernel, tile, packed_rows) = match (cm2, narrow) {
+                            (Some(entry), _)
+                                if capacity.is_multiple_of(TILE.1)
                                     && out.offset.is_multiple_of(4) =>
                             {
-                                (kernel, TILE, capacity as u32)
+                                (&entry.kernel, (entry.rows, TILE.1), capacity as u32)
                             }
-                            (_, Some(narrow)) if w.ty == TensorType::Q8_0 && w.rows <= 32 => {
-                                (narrow, MATRIX_NARROW_TILE, 0)
-                            }
+                            (_, Some(narrow)) if w.rows <= 32 => (narrow, MATRIX_NARROW_TILE, 0),
                             _ => (&kernels[2], MATRIX_WIDE_TILE, 0),
                         };
                         (
@@ -658,6 +667,15 @@ impl Kernels {
         // SAFETY: the matrix kernels share the GEMV bindings. In a CM2
         // pass the last word is the padded input row count. The caller
         // checked that the tile fits it and the output base is aligned.
+        let mut groups = [
+            w.rows.div_ceil(tile.0) as u32,
+            capacity.max(1).div_ceil(tile.1) as u32,
+            1,
+        ];
+        if packed_rows != 0 {
+            // Neighboring token tiles tend to read the same weight rows.
+            groups.swap(0, 1);
+        }
         unsafe {
             commands.dispatch(
                 kernel,
@@ -676,11 +694,7 @@ impl Kernels {
                     out.offset as u32,
                     packed_rows,
                 ],
-                [
-                    w.rows.div_ceil(tile.0) as u32,
-                    capacity.max(1).div_ceil(tile.1) as u32,
-                    1,
-                ],
+                groups,
             )
         };
     }

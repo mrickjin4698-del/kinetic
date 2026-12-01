@@ -116,6 +116,10 @@ impl Device {
         self.physical.matrix2
     }
 
+    pub(crate) fn matrix_narrow_tile(&self) -> bool {
+        self.physical.matrix_narrow_tile
+    }
+
     /// Allocates a primary command buffer and begins recording it; it can
     /// be submitted any number of times once ended.
     pub(crate) fn begin(&self) -> Result<vk::CommandBuffer> {

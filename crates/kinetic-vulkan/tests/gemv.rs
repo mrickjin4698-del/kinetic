@@ -755,6 +755,8 @@ fn q8_0_matrix_pass_matches_reference() {
     // The CM2 workgroup path takes a partial final token tile and the same
     // power-of-two input scaling as the KHR matrix pass.
     check_matrix_pass(&gpus, TensorType::Q8_0, 128, 2048, 256, 130, true);
+    // An odd number of Q8_0 blocks needs the 32-element CM2 inner tile.
+    check_matrix_pass(&gpus, TensorType::Q8_0, 128, 5 * 32, 256, 130, true);
     // The packed narrow pass has partial weight and token tiles and must
     // match the wider unpacked pass, including tokens scaled to fit f16.
     check_matrix_pass(&gpus, TensorType::Q8_0, 29, 3 * 256, 160, 130, true);
@@ -783,6 +785,11 @@ fn k_quant_matrix_passes_match_reference() {
         check_matrix_pass(&gpus, ty, 128, 3 * 256, 160, 130, false);
         check_matrix_pass(&gpus, ty, 128, 4 * 256, 256, 130, true);
     }
+    // One workgroup of the narrow CM2 tiles, and a small packed Q4_K
+    // projection such as the beta/alpha matrices in Qwen3.5.
+    check_matrix_pass(&gpus, TensorType::Q4K, 64, 3 * 256, 256, 130, true);
+    check_matrix_pass(&gpus, TensorType::Q6K, 64, 3 * 256, 256, 130, true);
+    check_matrix_pass(&gpus, TensorType::Q4K, 29, 3 * 256, 160, 130, true);
 }
 
 /// Expert products with a scale per expert give the unscaled products

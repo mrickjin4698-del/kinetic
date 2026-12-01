@@ -40,6 +40,14 @@ const READ_SUM_WORDS_PER_THREAD: u64 = 16;
 /// The dispatch size every device supports in each dimension.
 pub(crate) const MAX_GROUPS: u32 = 65535;
 
+#[cfg(not(metal_driver))]
+pub(crate) struct WorkgroupProjection {
+    pub(crate) ty: TensorType,
+    pub(crate) kernel: Rc<Kernel>,
+    pub(crate) rows: usize,
+    pub(crate) inner: usize,
+}
+
 /// The crate's kernels, built for one device.
 pub struct Kernels {
     pub(crate) gemv_f32: Rc<Kernel>,
@@ -67,9 +75,9 @@ pub struct Kernels {
     #[cfg(not(metal_driver))]
     pub(crate) mm: Vec<(TensorType, [Rc<Kernel>; 3])>,
     #[cfg(not(metal_driver))]
-    pub(crate) mm_q8_0_packed_narrow: Option<Rc<Kernel>>,
+    pub(crate) mm_packed_narrow: Option<[Rc<Kernel>; 2]>,
     #[cfg(not(metal_driver))]
-    pub(crate) mm_cm2: Vec<(TensorType, Rc<Kernel>)>,
+    pub(crate) mm_cm2: Vec<WorkgroupProjection>,
     #[cfg(not(metal_driver))]
     pub(crate) mm_pack: Option<Rc<Kernel>>,
     pub(crate) experts_f32: Rc<Kernel>,
@@ -105,7 +113,7 @@ pub struct Kernels {
     pub(crate) delta_prepare_norms: Rc<Kernel>,
     pub(crate) delta_rule: Rc<Kernel>,
     pub(crate) delta_rule_masked: Rc<Kernel>,
-    pub(crate) delta_rule_paired: Option<Rc<Kernel>>,
+    pub(crate) delta_rule_tiled: Option<(Rc<Kernel>, usize)>,
     pub(crate) gated_norm: Rc<Kernel>,
     pub(crate) attend_64: Rc<Kernel>,
     pub(crate) attend_128: Rc<Kernel>,
@@ -114,6 +122,7 @@ pub struct Kernels {
     pub(crate) attend_256_grouped: Option<Rc<Kernel>>,
     pub(crate) attend_packed: Option<[Rc<Kernel>; 3]>,
     pub(crate) attend_256_packed_grouped: Option<Rc<Kernel>>,
+    pub(crate) attend_256_quad_tokens: Option<Rc<Kernel>>,
     pub(crate) attend_256_paired_tokens: Option<[Rc<Kernel>; 2]>,
     pub(crate) attend_256_split: Option<[Rc<Kernel>; 2]>,
     read_sum: Rc<Kernel>,
@@ -230,20 +239,53 @@ impl Kernels {
                 false => Vec::new(),
             },
             #[cfg(not(metal_driver))]
-            mm_q8_0_packed_narrow: matrix
-                .then(|| gemv("mm_q8_0_packed_narrow", [matrix_spirv!("mm_q8_0_packed_narrow").as_slice(); 2]))
+            mm_packed_narrow: matrix
+                .then(|| -> Result<_> {
+                    Ok([
+                        gemv("mm_q8_0_packed_narrow", [matrix_spirv!("mm_q8_0_packed_narrow").as_slice(); 2])?,
+                        gemv("mm_q4_k_packed_narrow", [matrix_spirv!("mm_q4_k_packed_narrow").as_slice(); 2])?,
+                    ])
+                })
                 .transpose()?,
             #[cfg(not(metal_driver))]
-            // A failed optional pipeline leaves that format on the KHR path.
+            // Prefer the narrow tile. Unsupported shapes fall back through
+            // the wider CM2 and KHR paths.
             mm_cm2: if matrix && device.matrix2() {
-                [
-                    (TensorType::Q8_0, "mm_q8_0_cm2", include_bytes!("../shaders/mm_q8_0_cm2.spv").as_slice()),
-                    (TensorType::Q4K, "mm_q4_k_cm2", include_bytes!("../shaders/mm_q4_k_cm2.spv").as_slice()),
-                    (TensorType::Q6K, "mm_q6_k_cm2", include_bytes!("../shaders/mm_q6_k_cm2.spv").as_slice()),
-                ]
-                .into_iter()
-                .filter_map(|(ty, name, shader)| gemv(name, [shader; 2]).ok().map(|kernel| (ty, kernel)))
-                .collect()
+                use crate::cooperative_matrix2::{NARROW_TILE_INNER, NARROW_TILE_ROWS, TILE, TILE_INNER};
+                let shaders = [
+                    (
+                        TensorType::Q8_0,
+                        "mm_q8_0_cm2",
+                        include_bytes!("../shaders/mm_q8_0_cm2.spv").as_slice(),
+                        "mm_q8_0_cm2_narrow",
+                        include_bytes!("../shaders/mm_q8_0_cm2_narrow.spv").as_slice(),
+                    ),
+                    (
+                        TensorType::Q4K,
+                        "mm_q4_k_cm2",
+                        include_bytes!("../shaders/mm_q4_k_cm2.spv").as_slice(),
+                        "mm_q4_k_cm2_narrow",
+                        include_bytes!("../shaders/mm_q4_k_cm2_narrow.spv").as_slice(),
+                    ),
+                    (
+                        TensorType::Q6K,
+                        "mm_q6_k_cm2",
+                        include_bytes!("../shaders/mm_q6_k_cm2.spv").as_slice(),
+                        "mm_q6_k_cm2_narrow",
+                        include_bytes!("../shaders/mm_q6_k_cm2_narrow.spv").as_slice(),
+                    ),
+                ];
+                shaders.into_iter().flat_map(|(ty, wide_name, wide, narrow_name, narrow)| {
+                    let narrow = device.matrix_narrow_tile().then(|| {
+                        gemv(narrow_name, [narrow; 2]).ok().map(|kernel| WorkgroupProjection {
+                            ty, kernel, rows: NARROW_TILE_ROWS, inner: NARROW_TILE_INNER,
+                        })
+                    }).flatten();
+                    let wide = gemv(wide_name, [wide; 2]).ok().map(|kernel| WorkgroupProjection {
+                        ty, kernel, rows: TILE.0, inner: TILE_INNER,
+                    });
+                    narrow.into_iter().chain(wide)
+                }).collect()
             } else {
                 Vec::new()
             },
@@ -298,15 +340,14 @@ impl Kernels {
                 4,
                 9,
             )?,
-            delta_rule_paired: matrix
+            delta_rule_tiled: matrix
                 .then(|| {
-                    Kernel::new(
-                        device,
-                        "delta_rule_paired",
-                        spirv!("delta_rule_paired"),
-                        4,
-                        9,
-                    )
+                    let (name, shader, rows) = if device.info().vendor_id == 0x10de && !cfg!(metal_driver) {
+                        ("delta_rule_quad", spirv!("delta_rule_quad"), 16)
+                    } else {
+                        ("delta_rule_paired", spirv!("delta_rule_paired"), 8)
+                    };
+                    Kernel::new(device, name, shader, 4, 9).map(|kernel| (kernel, rows))
                 })
                 .transpose()?,
             gated_norm: Kernel::new(device, "gated_norm", spirv!("gated_norm"), 7, 5)?,
@@ -345,6 +386,9 @@ impl Kernels {
                         attend("attend_256_split_merge", spirv!("attend_256_split_merge"))?,
                     ])
                 })
+                .transpose()?,
+            attend_256_quad_tokens: (matrix && device.info().vendor_id == 0x10de)
+                .then(|| attend("attend_256_quad_tokens", spirv!("attend_256_quad_tokens")))
                 .transpose()?,
             attend_256_paired_tokens: matrix
                 .then(|| -> Result<_> {

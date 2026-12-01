@@ -345,12 +345,12 @@ impl Kernels {
             }
         }
         let masked = state.rows.is_power_of_two();
-        let paired = self
-            .delta_rule_paired
+        let tiled = self
+            .delta_rule_tiled
             .as_ref()
             .filter(|_| prepared && masked);
-        let (rule, rows_per_group) = match paired {
-            Some(rule) => (rule, 8),
+        let (rule, rows_per_group) = match tiled {
+            Some((rule, rows)) => (rule, *rows),
             None if masked => (&self.delta_rule_masked, 4),
             None => (&self.delta_rule, 4),
         };

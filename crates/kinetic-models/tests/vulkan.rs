@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use kinetic_gguf::GgufFile;
+use kinetic_models::speculative::Target;
 use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
 use kinetic_models::warm::Runner;
 
@@ -90,6 +91,21 @@ fn prompts_give_the_same_bits_however_cut() {
     gpu.reset(&mut state).unwrap();
     assert_eq!(bits(&runner.forward(&mut state, &ids)), whole);
     assert_eq!(state.len(), ids.len());
+
+    // The top-1-only prompt path scores the last token using the filled cache.
+    let cut = 512;
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    let expected = gpu.run_top1(&mut state, &ids[..cut], false).unwrap().logits;
+    gpu.reset(&mut state).unwrap();
+    gpu.set_prompt(&mut state, true);
+    let top = gpu.prompt_logits(&mut state, &ids[..cut], Some(1));
+    assert_eq!(state.len(), cut);
+    assert_eq!(bits(&top), bits(&expected));
+    assert_eq!(
+        bits(&gpu.run(&mut state, &ids[cut..], false).unwrap().logits),
+        whole
+    );
 
     // Keep a long committed prompt before testing the checkpointed decoder,
     // so the first draft consumes the convolution tail saved by prefill.
