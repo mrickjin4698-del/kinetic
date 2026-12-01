@@ -397,23 +397,7 @@ impl Kernels {
                         .iter()
                         .any(|(w, _)| self.matrix_kernels(w.ty).is_some()) =>
             {
-                // SAFETY: x holds all rows in this batch and scratch holds
-                // their half-precision values plus two scale words per row.
-                // mm_pack reads the batch count and stops beyond it.
-                unsafe {
-                    commands.dispatch(
-                        kernel,
-                        &[
-                            batch.device().allocation(),
-                            x.x.allocation(),
-                            x.ds.allocation(),
-                            scratch.values.allocation(),
-                            scratch.scales.allocation(),
-                        ],
-                        &[(x.width() / 32) as u32],
-                        [capacity as u32, 1, 1],
-                    )
-                };
+                self.pack_input(kernel, x, batch, scratch, commands);
                 Some(scratch)
             }
             _ => None,
@@ -439,6 +423,179 @@ impl Kernels {
             }
             Ok(())
         })
+    }
+
+    #[cfg(not(metal_driver))]
+    fn pack_input(
+        &self,
+        kernel: &Rc<Kernel>,
+        input: &GemvInput,
+        batch: &Batch,
+        scratch: &MatrixScratch,
+        commands: &mut Commands,
+    ) {
+        // SAFETY: the caller checked the input and scratch shapes. The
+        // shader reads the batch count and stops after the active rows.
+        unsafe {
+            commands.dispatch(
+                kernel,
+                &[
+                    batch.device().allocation(),
+                    input.x.allocation(),
+                    input.ds.allocation(),
+                    scratch.values.allocation(),
+                    scratch.scales.allocation(),
+                ],
+                &[(input.width() / 32) as u32],
+                [batch.rows() as u32, 1, 1],
+            )
+        };
+    }
+
+    /// Records the dense feed-forward on the matrix units with packed
+    /// activations. Returns false if the shapes need the ordinary path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matrix_swiglu(
+        &self,
+        batch: &Batch,
+        gate: &DeviceMatrix,
+        up: &DeviceMatrix,
+        down: &DeviceMatrix,
+        input: &GemvInput,
+        projections: &DeviceBuffer<f32>,
+        activated: &GemvInput,
+        output: &DeviceBuffer<f32>,
+        output_stride: usize,
+        scratch: Option<&MatrixScratch>,
+        commands: &mut Commands,
+    ) -> Result<bool> {
+        #[cfg(metal_driver)]
+        {
+            let _ = (
+                batch,
+                gate,
+                up,
+                down,
+                input,
+                projections,
+                activated,
+                output,
+                output_stride,
+                scratch,
+                commands,
+            );
+            Ok(false)
+        }
+        #[cfg(not(metal_driver))]
+        {
+            use crate::cooperative_matrix2::{NARROW_TILE_INNER, NARROW_TILE_ROWS, TILE};
+            let Some((scratch, input_pack)) = scratch.zip(self.mm_pack.as_ref()) else {
+                return Ok(false);
+            };
+            let capacity = batch.rows();
+            let width = gate.rows;
+            if !commands.prompt()
+                || !capacity.is_multiple_of(TILE.1)
+                || capacity > MAX_GROUPS as usize
+                || up.ty != gate.ty
+                || up.rows != width
+                || up.cols != gate.cols
+                || width / NARROW_TILE_ROWS > MAX_GROUPS as usize
+                || !width.is_multiple_of(NARROW_TILE_ROWS)
+                || !gate.cols.is_multiple_of(NARROW_TILE_INNER)
+                || activated.width() != width
+                || self.matrix_kernels(down.ty).is_none()
+                || capacity
+                    .checked_mul(gate.cols.max(width) / 2)
+                    .is_none_or(|cells| cells > scratch.values.len())
+                || 2 * capacity > scratch.scales.len()
+            {
+                return Ok(false);
+            }
+            let out = Out {
+                stride: output_stride,
+                offset: 0,
+            };
+            Self::check_projection(down, activated, output, out, capacity, batch)?;
+            match gate.ty {
+                TensorType::Q4K => {
+                    let Some((fused, activation_pack)) = &self.mm_swiglu else {
+                        return Ok(false);
+                    };
+                    let gl = Out {
+                        stride: width,
+                        offset: 0,
+                    };
+                    Self::check_projection(gate, input, activated.values(), gl, capacity, batch)?;
+                    self.pack_input(input_pack, input, batch, scratch, commands);
+                    // SAFETY: the gate and up matrices have the same shape.
+                    // Their tiles fit both the input and activation buffers.
+                    unsafe {
+                        self.record_matrix(
+                            fused,
+                            gate,
+                            [
+                                up.data.allocation(),
+                                scratch.values.allocation(),
+                                scratch.scales.allocation(),
+                            ],
+                            activated.values(),
+                            gl,
+                            capacity,
+                            (NARROW_TILE_ROWS, TILE.1),
+                            capacity as u32,
+                            batch,
+                            commands,
+                        )
+                    };
+                    self.pack_input(activation_pack, activated, batch, scratch, commands);
+                }
+                TensorType::Q8_0 => {
+                    let Some(pack) = &self.mm_pack_glu else {
+                        return Ok(false);
+                    };
+                    self.gemv_projections(
+                        &[(gate, 0), (up, width)],
+                        input,
+                        projections,
+                        2 * width,
+                        batch,
+                        Some(scratch),
+                        commands,
+                    )?;
+                    // SAFETY: the gate and up occupy consecutive slices of
+                    // every token row. The checked scratch holds their product.
+                    unsafe {
+                        commands.dispatch(
+                            pack,
+                            &[
+                                batch.device().allocation(),
+                                projections.allocation(),
+                                activated.ds.allocation(),
+                                scratch.values.allocation(),
+                                scratch.scales.allocation(),
+                            ],
+                            &[(width / 32) as u32],
+                            [capacity as u32, 1, 1],
+                        )
+                    };
+                }
+                _ => return Ok(false),
+            }
+            // The down product consumes the packed values and inverse
+            // scales. Both paths already prepared them for the batch.
+            self.record_rows(
+                down,
+                activated,
+                output,
+                out,
+                Rows::Tokens,
+                batch,
+                Some(scratch),
+                commands,
+            )?;
+            Ok(true)
+        }
     }
 
     fn check_projection(

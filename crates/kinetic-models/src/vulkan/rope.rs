@@ -7,9 +7,15 @@ use crate::LoadError;
 /// the host computes for every pass exactly as the CPU path does and
 /// writes to the batch tables.
 pub(super) struct RopeTables {
-    ropes: Vec<(Rope, usize)>,
+    ropes: Vec<RopeTable>,
     rows: usize,
     words: usize,
+}
+
+struct RopeTable {
+    rope: Rope,
+    at: usize,
+    frequencies: Vec<f32>,
 }
 
 impl RopeTables {
@@ -38,8 +44,8 @@ impl RopeTables {
                 && r.factors == rope.factors
                 && r.mscale.to_bits() == rope.mscale.to_bits()
         };
-        if let Some((_, at)) = self.ropes.iter().find(|(r, _)| same(r)) {
-            return Ok(*at);
+        if let Some(table) = self.ropes.iter().find(|table| same(&table.rope)) {
+            return Ok(table.at);
         }
         let at = self.words;
         self.words += self.rows * rope.dims;
@@ -50,7 +56,13 @@ impl RopeTables {
             layout: rope.layout,
             mscale: rope.mscale,
         };
-        self.ropes.push((copy, at));
+        self.ropes.push(RopeTable {
+            rope: copy,
+            at,
+            frequencies: (0..rope.dims / 2)
+                .map(|pair| rope.frequency(pair))
+                .collect(),
+        });
         Ok(at)
     }
 
@@ -64,10 +76,14 @@ impl RopeTables {
     /// `t` of each table.
     pub fn fill(&self, batch: &mut Batch, pos: usize, n: usize) {
         let words = batch.tables_mut();
-        for (rope, at) in &self.ropes {
-            for t in 0..n {
-                let row = &mut words[at + t * rope.dims..][..rope.dims];
-                for (pair, (sin, cos)) in row.chunks_exact_mut(2).zip(rope.angles(pos + t)) {
+        for table in &self.ropes {
+            let width = table.rope.dims;
+            for (t, row) in words[table.at..][..n * width]
+                .chunks_exact_mut(width)
+                .enumerate()
+            {
+                for (i, pair) in row.chunks_exact_mut(2).enumerate() {
+                    let (sin, cos) = table.rope.pair_angle(i, pos + t, table.frequencies[i]);
                     pair.copy_from_slice(&[cos.to_bits(), sin.to_bits()]);
                 }
             }

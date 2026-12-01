@@ -80,6 +80,10 @@ pub struct Kernels {
     pub(crate) mm_cm2: Vec<WorkgroupProjection>,
     #[cfg(not(metal_driver))]
     pub(crate) mm_pack: Option<Rc<Kernel>>,
+    #[cfg(not(metal_driver))]
+    pub(crate) mm_swiglu: Option<(Rc<Kernel>, Rc<Kernel>)>,
+    #[cfg(not(metal_driver))]
+    pub(crate) mm_pack_glu: Option<Rc<Kernel>>,
     pub(crate) experts_f32: Rc<Kernel>,
     pub(crate) experts_f16: Rc<Kernel>,
     pub(crate) experts_q8_0: Rc<Kernel>,
@@ -293,6 +297,23 @@ impl Kernels {
             mm_pack: matrix
                 .then(|| Kernel::new(device, "mm_pack", [matrix_spirv!("mm_pack").as_slice(); 2], 5, 1))
                 .transpose()?,
+            #[cfg(not(metal_driver))]
+            mm_swiglu: if matrix && device.matrix_narrow_tile() {
+                let shader = include_bytes!("../shaders/mm_q4_k_cm2_swiglu.spv").as_slice();
+                gemv("mm_q4_k_cm2_swiglu", [shader; 2]).ok().and_then(|swiglu| {
+                    let pack = [matrix_spirv!("mm_pack_float").as_slice(); 2];
+                    Kernel::new(device, "mm_pack_float", pack, 5, 1).ok().map(|pack| (swiglu, pack))
+                })
+            } else {
+                None
+            },
+            #[cfg(not(metal_driver))]
+            mm_pack_glu: matrix
+                .then(|| {
+                    let spv = [matrix_spirv!("mm_pack_glu").as_slice(); 2];
+                    Kernel::new(device, "mm_pack_glu", spv, 5, 1).ok()
+                })
+                .flatten(),
             experts_f32: experts("experts_f32", spirv!("experts_f32"))?,
             experts_f16: experts("experts_f16", spirv!("experts_f16"))?,
             experts_q8_0: experts("experts_q8_0", spirv!("experts_q8_0"))?,
@@ -343,7 +364,8 @@ impl Kernels {
             delta_rule_tiled: matrix
                 .then(|| {
                     let (name, shader, rows) = if device.info().vendor_id == 0x10de && !cfg!(metal_driver) {
-                        ("delta_rule_quad", spirv!("delta_rule_quad"), 16)
+                        let shader = include_bytes!("../shaders/delta_rule_quad.spv").as_slice();
+                        ("delta_rule_quad", [shader; 2], 16)
                     } else {
                         ("delta_rule_paired", spirv!("delta_rule_paired"), 8)
                     };

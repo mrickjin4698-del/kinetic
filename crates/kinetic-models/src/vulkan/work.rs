@@ -41,7 +41,7 @@ pub(super) struct Work {
     /// each followed by the bits of its logit.
     pub hidden: HostBuffer<f32>,
     pub greedy: HostBuffer<u32>,
-    matrix_scratch: Option<MatrixScratch>,
+    pub(super) matrix_scratch: Option<MatrixScratch>,
 }
 
 /// The buffers of routed experts, sized for the widest layer.

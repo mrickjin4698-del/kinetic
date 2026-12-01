@@ -146,6 +146,50 @@ cargo build --locked --release -p kinetic-models --features vulkan --example vul
 llama-bench -m $model -dev Vulkan1 -ngl 99 -t 8 -b 512 -ub 512 -fa on -p '512,2048' -n 0 -r 7 -o json
 ```
 
+### Vulkan prefill from e880176
+
+The narrow cooperative matrix kernels start loading activations before
+staging the quantized weights and skip output rescaling for tiles with
+unit scales. The Q4_K feed-forward gate and up products share the
+activation tile. The Q8_0 feed-forward packs the SwiGLU output directly
+for the down projection. The NVIDIA gated delta rule unrolls its
+eight-step recurrence tile.
+
+The retest used the two GGUFs above on the same RTX 5070 Ti Laptop GPU
+and driver 610.88. Each rate is the median of 22 measured repetitions
+after warm-up, with 11 repetitions in each run. The second run reversed
+the engine order and the order of the prompt lengths. Both engines
+offloaded all layers to Vulkan.
+
+| Model | Test | Kinetic `e880176` | Updated Kinetic | llama.cpp Vulkan `b12858` | Change vs. `e880176` |
+|---|---|---:|---:|---:|---:|
+| Qwen3.5 9B Q4_K_M | pp512 | 2,221.5 | 2,386.4 | 2,181.8 | +7.4% |
+| | pp2048 | 2,099.3 | 2,273.3 | 2,085.4 | +8.3% |
+| Qwen3.5 4B Q8_0 | pp512 | 3,698.1 | 4,010.5 | 3,753.3 | +8.4% |
+| | pp2048 | 3,359.8 | 3,626.4 | 3,312.5 | +7.9% |
+
+Rates are in tokens per second. The GPU reported a median active power
+limit of 55 W in the llama.cpp runs and 81–85 W in the Kinetic runs.
+Power was sampled every 250 ms. The medians above include all measured
+repetitions and establish the gains over `e880176` at similar observed
+power limits. The difference between the engines' power limits leaves
+fixed-power parity with llama.cpp unverified.
+
+A separate nine-repetition llama.cpp run with `--poll 0` produced
+2,464.7 and 2,113.3 tokens/s for 9B and 4,187.7 and 3,276.4 tokens/s for
+4B, in pp512 and pp2048 order. The median GPU power limit remained about
+55 W. Compared with this reference, the Kinetic pp512 medians were 3.2%
+lower for 9B and 4.2% lower for 4B.
+
+Both original models passed the Vulkan integration test for bitwise
+agreement across prompt cuts, final-token scoring, and draft rollback.
+The matrix test also compares the fused FFN path bit for bit with the
+original path on partial batches whose inputs and activations require
+scaling to fit in FP16.
+
+Repeat the commands in the previous section with 11 repetitions and
+then repeat them with the prompt lengths in the order `2048,512`.
+
 ## Results
 
 Kinetic 0.1.0 against llama.cpp build b12001, tokens per second, higher is

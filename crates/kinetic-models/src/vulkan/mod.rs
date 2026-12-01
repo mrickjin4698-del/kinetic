@@ -41,6 +41,7 @@ use kinetic_vulkan::{
     Batch, Commands, DeltaState, Device, DeviceBuffer, DeviceMatrix, Graph, HostBuffer, Instance,
     Kernels, Out, PhysicalDevice, Rows, SplitKvScratch,
 };
+use rayon::prelude::*;
 
 use crate::model::{embed_into, Mark};
 use crate::{Forward, LoadError, Model};
@@ -1058,7 +1059,16 @@ impl<'m> VulkanModel<'m> {
             w.batch.set(n, state.pos, head.clone(), state.checkpoint)?;
             self.ropes.fill(&mut w.batch, state.pos, n);
             let x = &mut w.embedded.as_mut_slice()[..n * d];
-            embed_into(&self.embd, self.embd_scale, chunk, x);
+            if prompt && n > PROMPT_SHORT {
+                const TOKENS_PER_JOB: usize = 16;
+                let (embedding, scale) = (&self.embd, self.embd_scale);
+                chunk
+                    .par_chunks(TOKENS_PER_JOB)
+                    .zip(x.par_chunks_mut(TOKENS_PER_JOB * d))
+                    .for_each(|(tokens, values)| embed_into(embedding, scale, tokens, values));
+            } else {
+                embed_into(&self.embd, self.embd_scale, chunk, x);
+            }
             if let (Some(o), Some(s)) = (&self.offload, &mut pass.segments) {
                 o.run(&self.gpu, &self.layers, s, w, n)?;
             }
