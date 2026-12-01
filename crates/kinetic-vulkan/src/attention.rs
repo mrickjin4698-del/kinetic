@@ -495,6 +495,11 @@ impl Kernels {
                     .filter(|_| pair_heads)
                     .map_or((single, 1, 1), |k| (k, 2, 1)),
             };
+            let (attend, heads, tokens) = self
+                .attend_256_quad_tokens
+                .as_ref()
+                .filter(|_| pair_tokens)
+                .map_or((attend, heads, tokens), |k| (k, 1, 4));
             let [ox, oq, od] = out.outputs();
             let constants = [
                 shape.n_head as u32,

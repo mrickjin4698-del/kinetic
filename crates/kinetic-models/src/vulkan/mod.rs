@@ -205,7 +205,8 @@ struct Pass {
     state: Graph,
     hidden: Graph,
     last_logits: Graph,
-    /// The last-logit recording reuses the decoder's work buffers.
+    last_greedy: Option<Graph>,
+    /// The last-token recordings reuse the decoder's work buffers.
     last_uses_decode: bool,
     greedy: Graph,
     /// Downloads the rows after the first, indexed by head row count minus two.
@@ -608,26 +609,36 @@ impl<'m> VulkanModel<'m> {
             0,
             work.batch.rows() * self.n_embd,
         )?;
-        let mut last_logits = Commands::new(&self.gpu.device)?;
-        let scored = if let Some(decode) = head_decode {
-            // The state recording has filled the cache for every token.
-            // Continue the final layer on the one row whose logits we read.
-            decode.batch.record_upload(&mut last_logits)?;
-            self.gpu.kernels.copy_head_input(
-                &work.batch,
-                &work.x,
-                &work.h,
-                &decode.x,
-                &decode.h,
-                &mut last_logits,
-            )?;
-            decode
-        } else {
-            &work
+        let scored = head_decode.unwrap_or(&work);
+        let record_last = |head, c: &mut Commands| {
+            if let Some(decode) = head_decode {
+                // The state recording has filled the cache for every token.
+                // Complete the final layer for the one token being scored.
+                decode.batch.record_upload(c)?;
+                self.gpu.kernels.copy_head_input(
+                    &work.batch,
+                    &work.x,
+                    &work.h,
+                    &decode.x,
+                    &decode.h,
+                    c,
+                )?;
+            }
+            complete_layer(scored, c)?;
+            self.record_head(scored, head, c)
         };
-        complete_layer(scored, &mut last_logits)?;
-        self.record_head(scored, Head::Logits, &mut last_logits)?;
+
+        let mut last_logits = Commands::new(&self.gpu.device)?;
+        record_last(Head::Logits, &mut last_logits)?;
         last_logits.download(&scored.logits, 0, &work.logits_host, 0, self.n_vocab())?;
+        let last_greedy = head_decode
+            .map(|_| {
+                let mut c = Commands::new(&self.gpu.device)?;
+                record_last(Head::Greedy, &mut c)?;
+                c.download(&scored.best, 0, &work.greedy, 0, 2)?;
+                c.finish()
+            })
+            .transpose()?;
         // The recordings share their prefixes up to the same expert cuts.
         let cuts = || self.segments_for(&work);
         let mut segments = cuts()?;
@@ -665,6 +676,7 @@ impl<'m> VulkanModel<'m> {
             state,
             hidden: hidden.finish()?,
             last_logits: last_logits.finish()?,
+            last_greedy,
             last_uses_decode: head_decode.is_some(),
             greedy,
             logits,
@@ -884,7 +896,17 @@ impl<'m> VulkanModel<'m> {
         tokens: &[u32],
         all_rows: bool,
     ) -> kinetic_vulkan::Result<Forward> {
-        let out = self.forward(state, tokens, all_rows, Head::Greedy, true)?;
+        self.top1(state, tokens, all_rows, true)
+    }
+
+    fn top1(
+        &self,
+        state: &mut VulkanState,
+        tokens: &[u32],
+        all_rows: bool,
+        read_hidden: bool,
+    ) -> kinetic_vulkan::Result<Forward> {
+        let out = self.forward(state, tokens, all_rows, Head::Greedy, read_hidden)?;
         let vocab = self.n_vocab();
         let mut logits = vec![f32::NEG_INFINITY; out.greedy.len() * vocab];
         for (row, (&t, &v)) in out.greedy.iter().zip(&out.top).enumerate() {
@@ -1052,20 +1074,24 @@ impl<'m> VulkanModel<'m> {
                 Head::Logits => Some(&pass.logits),
                 Head::None => None,
             });
+            let last_graph = match (head.len(), output, read_hidden) {
+                (1, Head::Greedy, false) => pass.last_greedy.as_ref(),
+                (1, Head::Logits, false) => Some(&pass.last_logits),
+                _ => None,
+            };
             if let Some(graph) = split_graph {
                 graph.launch()?;
+            } else if let Some(graph) = last_graph {
+                if let Some(batch) = head_batch.filter(|_| pass.last_uses_decode) {
+                    let pos = state.pos + head.start;
+                    batch.set(1, pos, 0..1, None)?;
+                    self.ropes.fill(batch, pos, 1);
+                }
+                pass.state.launch_then(graph)?;
             } else {
                 match (head.len(), output, read_hidden) {
                     (0, _, false) => pass.state.launch()?,
                     (0, _, true) => pass.state.launch_then(&pass.hidden)?,
-                    (1, Head::Logits, false) => {
-                        if let Some(batch) = head_batch.filter(|_| pass.last_uses_decode) {
-                            let pos = state.pos + head.start;
-                            batch.set(1, pos, 0..1, None)?;
-                            self.ropes.fill(batch, pos, 1);
-                        }
-                        pass.state.launch_then(&pass.last_logits)?;
-                    }
                     (rows, Head::Logits, _) => pass.launch_logits(&self.gpu.device, vocab, rows)?,
                     _ => pass.greedy.launch()?,
                 }

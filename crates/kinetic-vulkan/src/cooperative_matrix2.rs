@@ -9,7 +9,9 @@ pub(crate) const NAME: &CStr = c"VK_NV_cooperative_matrix2";
 
 // Match mm_quant_cm2.comp.
 pub(crate) const TILE: (usize, usize) = (128, 128);
-const K: u32 = 32;
+pub(crate) const NARROW_TILE_ROWS: usize = 64;
+pub(crate) const NARROW_TILE_INNER: usize = 64;
+pub(crate) const TILE_INNER: usize = 32;
 const WORKGROUP_SIZE: u32 = 128;
 // Two banks of padded f16 weight rows and the batch's token count.
 const SHARED_BYTES: u32 = 16 + 2 * TILE.0 as u32 * 12 * 8;
@@ -85,7 +87,7 @@ impl Default for Properties {
 impl Properties {
     pub(crate) fn supports_tile(&self, shared_memory: u32) -> bool {
         self.max_workgroup_size >= WORKGROUP_SIZE
-            && self.max_dimension >= (TILE.0.max(TILE.1) as u32).max(K)
+            && self.max_dimension >= (TILE.0.max(TILE.1) as u32).max(TILE_INNER as u32)
             && shared_memory.saturating_sub(self.reserved_shared_memory) >= SHARED_BYTES
     }
 }
@@ -126,7 +128,12 @@ impl Default for FlexibleShape {
 }
 
 /// Whether the driver supports the shader's f16 workgroup product into f32.
-pub(crate) fn has_tile(instance: &Instance, raw: vk::PhysicalDevice) -> bool {
+pub(crate) fn has_tile(
+    instance: &Instance,
+    raw: vk::PhysicalDevice,
+    rows: usize,
+    k: usize,
+) -> bool {
     type GetShapes =
         unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut FlexibleShape) -> vk::Result;
 
@@ -161,8 +168,8 @@ pub(crate) fn has_tile(instance: &Instance, raw: vk::PhysicalDevice) -> bool {
             && p.c_type == vk::ComponentTypeKHR::FLOAT32
             && p.result_type == vk::ComponentTypeKHR::FLOAT32
             && p.saturating_accumulation == vk::FALSE
-            && (TILE.0 as u32).is_multiple_of(p.m)
+            && (rows as u32).is_multiple_of(p.m)
             && (TILE.1 as u32).is_multiple_of(p.n)
-            && K.is_multiple_of(p.k)
+            && (k as u32).is_multiple_of(p.k)
     })
 }

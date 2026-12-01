@@ -87,6 +87,11 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
         "",
         &["delta_qk_scale", "delta_rule_common", "delta_rule_paired"],
     ),
+    (
+        "delta_rule_quad",
+        "",
+        &["delta_qk_scale", "delta_rule_common", "delta_rule_quad"],
+    ),
     ("gated_norm", "", &["gated_norm", "put_q8"]),
     (
         "attend_relative_64",
@@ -233,6 +238,16 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
             "put_q8",
         ],
     ),
+    (
+        "attend_256_quad_tokens",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_quad_tokens",
+            "put_q8",
+        ],
+    ),
 ];
 
 /// Kernels on the matrix units, for devices with cooperative f16 matrices
@@ -314,7 +329,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
     for &(name, constants, parts) in MATRIX_KERNELS {
         let source = vulkan_weight_source(constants, parts);
-        let narrow = (name == "mm_q8_0")
+        let narrow = matches!(name, "mm_q8_0" | "mm_q4_k")
             .then(|| (format!("{name}_packed_narrow"), MATRIX_NARROW_TILE, true));
         for (kernel, (rows, tokens), packed) in [
             (name.to_owned(), MATRIX_TILE, false),

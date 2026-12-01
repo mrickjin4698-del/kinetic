@@ -103,6 +103,49 @@ cargo build --locked --release -p kinetic-models --features vulkan --example vul
 llama-bench -m $model -dev Vulkan1 -ngl 99 -t 8 -b 512 -ub 512 -fa on -p 512,2048 -n 128 -r 5 -o json
 ```
 
+### Vulkan prefill retest
+
+The workgroup matrix path now uses 64 output rows by 128 token rows
+with 64 inner elements per step on compatible devices. Kinetic also
+shares KV reads across four consecutive queries, stages eight inputs at
+a time for the gated delta rule, and completes the final attention
+layer only for the last token when the caller requests a single top-1
+score without hidden states.
+
+These are end-to-end prefill rates in tokens per second on the same
+RTX 5070 Ti Laptop GPU and driver 610.88. Both engines ran the same GGUF
+for each model, with all layers on Vulkan. Each median combines two
+runs of seven samples per prompt length. Each run starts with a warm-up,
+and every repetition starts with a reset sequence. The engine order
+changed between runs.
+
+| Model | Test | Kinetic `0c7a8dd` | Updated Kinetic | llama.cpp Vulkan `b12858` | Updated vs. llama.cpp |
+|---|---|---:|---:|---:|---:|
+| Qwen3.5 9B Q4_K_M | pp512 | 1,850.3 | 2,087.0 | 2,325.6 | −10.3% |
+| | pp2048 | 1,753.8 | 2,117.7 | 2,107.9 | +0.5% |
+| Qwen3.5 4B Q8_0 | pp512 | 3,194.3 | 3,545.2 | 4,104.4 | −13.6% |
+| | pp2048 | 3,067.1 | 3,300.8 | 3,328.5 | −0.8% |
+
+The two pp2048 medians were within 1% of llama.cpp. The two pp512 tests
+still trail llama.cpp. The real-model Vulkan tests verify bitwise
+agreement across prompt cuts, the final top-1 score and draft rollback.
+
+| GGUF file | SHA-256 |
+|---|---|
+| `Qwen3.5-9B.Q4_K_M.gguf` | `8fbbc7b04a7d4b052d14b7aa97c8bf2014d39ceca8c2baaa043711712ba71ccc` |
+| `Qwen3.5-4B-Q8_0.gguf` | `c3fc7bcaf6f75b8f7ceeead9a769f5a7a9f86a8180af1cfb2b72958dcad8e028` |
+
+Build the same `vulkan_bench.rs` in each Kinetic checkout. Run these
+commands for each GGUF and combine both sets of seven samples to
+reproduce the median. Select the matching device on each engine.
+
+```powershell
+$env:RAYON_NUM_THREADS = '8'
+cargo build --locked --release -p kinetic-models --features vulkan --example vulkan_bench
+.\target\release\examples\vulkan_bench.exe $model 0 '512,2048' 7 --prefill-only
+llama-bench -m $model -dev Vulkan1 -ngl 99 -t 8 -b 512 -ub 512 -fa on -p '512,2048' -n 0 -r 7 -o json
+```
+
 ## Results
 
 Kinetic 0.1.0 against llama.cpp build b12001, tokens per second, higher is
