@@ -10,7 +10,11 @@ fn main(
     @builtin(subgroup_invocation_id) lane: u32,
 ) {
     let t0 = group.y * TOKEN_ROWS;
-    let count = batch[0];
+    // In the prefix variant this slot holds the absolute boundary.
+    // Both quad variants require an unwindowed cache.
+    let end = shape.window;
+    let prefix = end - min(batch[1], end);
+    let count = select(batch[0], min(batch[0], prefix), LIMIT_PREFIX);
     if t0 >= count {
         return;
     }

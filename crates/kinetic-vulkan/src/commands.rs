@@ -28,7 +28,7 @@ pub struct Commands {
     group: Option<bool>,
     prompt: bool,
     split_kv: Option<Rc<SplitKvScratch>>,
-    planar_kv: Option<Rc<PlanarKvScratch>>,
+    planar_kv: Option<(Rc<PlanarKvScratch>, Option<u32>)>,
 }
 
 /// A timestamp recorded in a [`Commands`] list.
@@ -95,15 +95,23 @@ impl Commands {
 
     /// Allows a prompt recording to unpack each layer's cache before scoring it.
     pub fn set_planar_kv(&mut self, scratch: Rc<PlanarKvScratch>) {
-        self.planar_kv = Some(scratch);
+        self.planar_kv = Some((scratch, None));
     }
 
-    pub(crate) fn planar_kv(&self) -> Option<&Rc<PlanarKvScratch>> {
+    /// Scores a prompt with packed attention before the absolute boundary
+    /// and planar matrix attention from the boundary onwards.
+    pub fn set_mixed_planar_kv(&mut self, scratch: Rc<PlanarKvScratch>, prefix_end: u32) {
+        self.planar_kv = Some((scratch, (prefix_end != 0).then_some(prefix_end)));
+    }
+
+    pub(crate) fn planar_kv(&self) -> Option<(&Rc<PlanarKvScratch>, Option<u32>)> {
         // The attention read must wait for the unpacking dispatch.
         if self.group.is_some() {
             return None;
         }
-        self.planar_kv.as_ref()
+        self.planar_kv
+            .as_ref()
+            .map(|(scratch, end)| (scratch, *end))
     }
 
     pub(crate) fn split_kv(&self) -> Option<&Rc<SplitKvScratch>> {

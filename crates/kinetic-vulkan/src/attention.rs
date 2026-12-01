@@ -603,9 +603,9 @@ impl Kernels {
             {
                 let planar = commands
                     .planar_kv()
-                    .cloned()
+                    .map(|(scratch, end)| (Rc::clone(scratch), end))
                     .zip(self.attend_256_planar.as_ref());
-                if let Some((scratch, (pack, flash, query_rows))) = planar {
+                if let Some(((scratch, prefix_end), (pack, flash, query_rows))) = planar {
                     let row_width = shape.kv_dim();
                     if let Some(words) = PlanarKvScratch::words(cache.slots, row_width)
                         .filter(|&words| words <= scratch.keys.len())
@@ -614,19 +614,63 @@ impl Kernels {
                         let x = groups.min(MAX_GROUPS);
                         let keys = scratch.keys.allocation();
                         let values = scratch.values.allocation();
-                        // SAFETY: the full cache is packed and the checked
-                        // scratch also covers the padding of the last key tile.
+                        let mixed = prefix_end.zip(self.attend_256_planar_mixed.as_ref());
+                        let mut bounds = constants;
+                        if let Some((end, _)) = mixed {
+                            // The mixed shaders use the unused window word as a boundary.
+                            bounds[7] = end;
+                        }
+                        let pack_cache = |commands: &mut Commands| {
+                            // SAFETY: the checked scratch covers the full packed
+                            // cache, including padding for the last key tile.
+                            unsafe {
+                                commands.dispatch(
+                                    pack,
+                                    &[cache.data.allocation(), keys, values, batch_words],
+                                    &[(row_width / 2) as u32],
+                                    [x, groups.div_ceil(x), 1],
+                                );
+                            }
+                        };
+                        let flash = if let Some((end, [prefix, suffix])) = mixed {
+                            commands.independent(|commands| {
+                                pack_cache(commands);
+                                // SAFETY: the quad shader reads the checked packed
+                                // cache and writes only the prefix output rows.
+                                unsafe {
+                                    commands.dispatch(
+                                        prefix,
+                                        &[
+                                            batch_words,
+                                            qkv.allocation(),
+                                            cache.data.allocation(),
+                                            self.single.allocation(),
+                                            ox,
+                                            oq,
+                                            od,
+                                        ],
+                                        &bounds,
+                                        [
+                                            shape.n_head as u32,
+                                            rows.min(end as usize).div_ceil(4) as u32,
+                                            1,
+                                        ],
+                                    );
+                                }
+                                Ok(())
+                            })?;
+                            suffix
+                        } else {
+                            pack_cache(commands);
+                            flash
+                        };
+                        // SAFETY: the suffix reads the packed planes after
+                        // they are ready and writes only the remaining rows.
                         unsafe {
-                            commands.dispatch(
-                                pack,
-                                &[cache.data.allocation(), keys, values, batch_words],
-                                &[(row_width / 2) as u32],
-                                [x, groups.div_ceil(x), 1],
-                            );
                             commands.dispatch(
                                 flash,
                                 &[batch_words, qkv.allocation(), keys, values, ox, oq, od],
-                                &constants,
+                                &bounds,
                                 [shape.n_head as u32, rows.div_ceil(*query_rows) as u32, 1],
                             );
                         }

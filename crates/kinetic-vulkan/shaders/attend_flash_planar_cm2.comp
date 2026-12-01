@@ -11,6 +11,7 @@
 
 // Workgroup-scope Flash Attention over planar f16 keys and values.
 // Regenerate with glslang -V --target-env vulkan1.3 -Os --spirv-val.
+// Add -DMIXED_SUFFIX for attend_flash_planar_cm2_suffix.spv.
 const uint HEAD_DIM = 256;
 const uint QUERIES = 32;
 const uint KEYS = 64;
@@ -28,7 +29,7 @@ layout(push_constant) uniform Shape {
     float scale;
     uint gate;
     uint gate_at;
-    uint window;
+    uint prefix_end;
     uint slots;
 } shape;
 layout(std430, binding = 0) readonly buffer Batch { uint words[]; } batch;
@@ -124,6 +125,10 @@ void store_result(ACC value, ACC mass, OUTPUT_LAYOUT tile_layout, uint column, u
 void main() {
     uint count = batch.words[0];
     uint first = gl_WorkGroupID.y * QUERIES;
+#ifdef MIXED_SUFFIX
+    // Match the query tile boundaries of a batch starting at the suffix.
+    first += min(count, shape.prefix_end - min(batch.words[1], shape.prefix_end));
+#endif
     if (first >= count) {
         return;
     }

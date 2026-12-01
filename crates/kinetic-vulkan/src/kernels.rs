@@ -140,6 +140,8 @@ pub struct Kernels {
     #[cfg(not(metal_driver))]
     // KV pack, Flash Attention, and query rows per workgroup.
     pub(crate) attend_256_planar: Option<(Rc<Kernel>, Rc<Kernel>, usize)>,
+    #[cfg(not(metal_driver))]
+    pub(crate) attend_256_planar_mixed: Option<[Rc<Kernel>; 2]>,
     read_sum: Rc<Kernel>,
     /// The batch words of a pass of one token, for GEMVs outside a model.
     pub(crate) single: DeviceBuffer<u32>,
@@ -516,6 +518,21 @@ impl Kernels {
             } else {
                 None
             },
+            #[cfg(not(metal_driver))]
+            attend_256_planar_mixed: (matrix && device.matrix_flash())
+                .then(|| {
+                    let suffix =
+                        include_bytes!("../shaders/attend_flash_planar_cm2_suffix.spv").as_slice();
+                    Some([
+                        attend(
+                            "attend_256_quad_tokens_prefix",
+                            spirv!("attend_256_quad_tokens_prefix"),
+                        )
+                        .ok()?,
+                        attend("attend_256_planar_cm2_suffix", [suffix; 2]).ok()?,
+                    ])
+                })
+                .flatten(),
             attend_256_quad_tokens: (matrix && device.info().vendor_id == 0x10de)
                 .then(|| attend("attend_256_quad_tokens", spirv!("attend_256_quad_tokens")))
                 .transpose()?,
@@ -554,6 +571,19 @@ impl Kernels {
         return false;
         #[cfg(not(metal_driver))]
         self.attend_256_planar.is_some()
+    }
+
+    /// Whether a prompt pass can straddle the packed to planar boundary.
+    pub fn mixed_planar_attention(&self) -> bool {
+        #[cfg(metal_driver)]
+        return false;
+        #[cfg(not(metal_driver))]
+        {
+            self.attend_256_planar_mixed.is_some()
+                && self.attend_256_planar.as_ref().is_some_and(
+                    |(_, _, rows)| *rows == crate::cooperative_matrix2::FLASH_QUERY_ROWS,
+                )
+        }
     }
 
     /// Most tokens worth running as one prompt pass, or 0 where the device

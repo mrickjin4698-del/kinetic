@@ -287,7 +287,17 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "attend_256_quad_tokens",
-        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u;",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const LIMIT_PREFIX: bool = false;",
+        &[
+            "attend_packed",
+            "attend_shared",
+            "attend_quad_tokens",
+            "put_q8",
+        ],
+    ),
+    (
+        "attend_256_quad_tokens_prefix",
+        "const PAIRS: u32 = 4u; const HEADS: u32 = 1u; const LIMIT_PREFIX: bool = true;",
         &[
             "attend_packed",
             "attend_shared",

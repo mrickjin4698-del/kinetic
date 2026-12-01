@@ -209,6 +209,7 @@ struct Pass {
     work: Work,
     regular: PassGraphs,
     long: Option<PassGraphs>,
+    mixed_prefix: bool,
 }
 
 struct PassGraphs {
@@ -261,6 +262,7 @@ enum AttentionPass<'a> {
     Standard,
     Split(&'a Rc<SplitKvScratch>),
     Planar(&'a Rc<PlanarKvScratch>),
+    Mixed(&'a Rc<PlanarKvScratch>),
 }
 
 impl AttentionPass<'_> {
@@ -269,6 +271,9 @@ impl AttentionPass<'_> {
             Self::Standard => (),
             Self::Split(scratch) => commands.set_split_kv(Rc::clone(scratch)),
             Self::Planar(scratch) => commands.set_planar_kv(Rc::clone(scratch)),
+            Self::Mixed(scratch) => {
+                commands.set_mixed_planar_kv(Rc::clone(scratch), PLANAR_KV_START as u32)
+            }
         }
     }
 }
@@ -642,7 +647,17 @@ impl<'m> VulkanModel<'m> {
         states: &[LayerState],
         decode: Option<&Work>,
     ) -> kinetic_vulkan::Result<Pass> {
-        let regular = self.record_pass_graphs(&work, states, decode, AttentionPass::Standard)?;
+        let mixed = self.planar_kv.as_ref().filter(|_| {
+            decode.is_some()
+                && work.batch.rows() > PROMPT_SHORT
+                && self.gpu.kernels.mixed_planar_attention()
+        });
+        let regular = self.record_pass_graphs(
+            &work,
+            states,
+            decode,
+            mixed.map_or(AttentionPass::Standard, AttentionPass::Mixed),
+        )?;
         let attention = if decode.is_some() {
             self.planar_kv.as_ref().map(AttentionPass::Planar)
         } else {
@@ -655,6 +670,7 @@ impl<'m> VulkanModel<'m> {
             work,
             regular,
             long,
+            mixed_prefix: mixed.is_some(),
         })
     }
 
@@ -1134,9 +1150,20 @@ impl<'m> VulkanModel<'m> {
                 (SPLIT_KV_MIN_CONTEXT - 1, state.decode.long.is_some())
             };
             if has_long && state.pos < long_at {
-                // Drafts crossing the boundary take the same graphs as
-                // stepping through those tokens one at a time.
-                n = n.min(long_at - state.pos);
+                // Drafts follow the same graph boundary as single-token
+                // decoding. A mixed prompt graph can score both ranges.
+                let before = long_at - state.pos;
+                if n > before {
+                    let mixed = prompt
+                        && state
+                            .prompt_passes
+                            .iter()
+                            .find(|p| p.work.batch.rows() >= n)
+                            .is_some_and(|p| p.mixed_prefix);
+                    if !mixed {
+                        n = before;
+                    }
+                }
             }
             let chunk;
             (chunk, rest) = rest.split_at(n);
@@ -1162,6 +1189,7 @@ impl<'m> VulkanModel<'m> {
                 work: w,
                 regular,
                 long,
+                ..
             } = pass;
             let graphs = if state.pos >= long_at {
                 long.as_mut().unwrap_or(regular)

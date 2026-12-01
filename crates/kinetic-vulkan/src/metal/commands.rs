@@ -87,6 +87,9 @@ impl Commands {
     /// Planar matrix attention is handled by the Vulkan driver.
     pub fn set_planar_kv(&mut self, _scratch: Rc<PlanarKvScratch>) {}
 
+    /// The mixed packed/planar prompt is handled by the Vulkan driver.
+    pub fn set_mixed_planar_kv(&mut self, _scratch: Rc<PlanarKvScratch>, _prefix_end: u32) {}
+
     pub(crate) fn split_kv(&self) -> Option<&Rc<SplitKvScratch>> {
         None
     }
