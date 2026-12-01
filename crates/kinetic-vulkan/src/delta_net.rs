@@ -68,6 +68,45 @@ impl DeltaShape {
     }
 }
 
+/// A journal shared by the delta-rule layers of a committed prompt pass.
+/// Each layer consumes its entries before the next layer fills them.
+pub struct DeltaPromptScratch {
+    journal: DeviceBuffer<f32>,
+    rows: usize,
+}
+
+impl DeltaPromptScratch {
+    /// Holds up to `rows` tokens of the widest of `shapes`.
+    pub fn new<'a>(
+        device: &Rc<Device>,
+        rows: usize,
+        shapes: impl Iterator<Item = &'a DeltaShape>,
+    ) -> Result<Option<Self>> {
+        let Some(stride) = shapes.map(DeltaShape::journal_stride).max() else {
+            return Ok(None);
+        };
+        let words = rows
+            .checked_mul(stride)
+            .filter(|&words| words > 0)
+            .ok_or_else(|| Error::Shape(format!("delta prompt journal of {rows} rows")))?;
+        Ok(Some(Self {
+            journal: DeviceBuffer::new(device, words)?,
+            rows,
+        }))
+    }
+
+    /// Device bytes held by the shared journal.
+    pub fn size_bytes(&self) -> usize {
+        4 * self.journal.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Journal<'a> {
+    data: &'a DeviceBuffer<f32>,
+    slots: usize,
+}
+
 /// The recurrent state of a delta-rule layer: one matrix per value head,
 /// the convolution's recent inputs, and a journal of each token's
 /// convolved inputs, decays and step sizes since the last checkpoint, from
@@ -78,6 +117,7 @@ pub struct DeltaState {
     journal: DeviceBuffer<f32>,
     rows: usize,
     committed_tail_only: bool,
+    prompt: Option<Rc<DeltaPromptScratch>>,
 }
 
 impl DeltaState {
@@ -92,6 +132,7 @@ impl DeltaState {
             journal: DeviceBuffer::new(device, rows * shape.journal_stride())?,
             rows,
             committed_tail_only: false,
+            prompt: None,
         })
     }
 
@@ -106,6 +147,26 @@ impl DeltaState {
         let mut state = Self::new(device, shape, rows)?;
         state.committed_tail_only = true;
         Ok(state)
+    }
+
+    /// Keeps a private journal for decode and replay. A committed prompt can
+    /// use the larger shared journal and only commit the convolution tail.
+    pub fn with_prompt_scratch(
+        device: &Rc<Device>,
+        shape: &DeltaShape,
+        decode_rows: usize,
+        prompt: Rc<DeltaPromptScratch>,
+    ) -> Result<Self> {
+        if shape.conv_taps != 4 {
+            return Err(Error::Shape("shared delta prompt requires a four-tap convolution".into()));
+        }
+        let mut state = Self::new(device, shape, decode_rows)?;
+        state.prompt = Some(prompt);
+        Ok(state)
+    }
+
+    fn journal(&self) -> Journal<'_> {
+        Journal { data: &self.journal, slots: self.rows }
     }
 
     /// The per-head matrices, `head_v_dim` rows of `head_k_dim` each.
@@ -166,12 +227,15 @@ impl DeltaState {
         4 * (self.state.len() + self.journal.len()) + self.ring.size_bytes()
     }
 
-    fn check(&self, shape: &DeltaShape, batch: &Batch) -> Result<()> {
-        self.ring.check(batch, shape.channels(), shape.conv_taps)?;
+    fn check(&self, shape: &DeltaShape, rows: usize, journal: Journal<'_>) -> Result<()> {
+        self.ring.check(rows.min(self.rows), shape.channels(), shape.conv_taps)?;
         let state = shape.n_v_heads * shape.head_v_dim * shape.head_k_dim;
         if self.state.len() == state
-            && self.journal.len() == self.rows * shape.journal_stride()
-            && self.rows >= batch.rows()
+            && rows <= journal.slots
+            && journal
+                .slots
+                .checked_mul(shape.journal_stride())
+                .is_some_and(|words| words <= journal.data.len())
         {
             Ok(())
         } else {
@@ -211,8 +275,13 @@ impl Kernels {
         commands: &mut Commands,
     ) -> Result<()> {
         shape.check()?;
-        state.check(shape, batch)?;
         let rows = batch.rows();
+        let prompt = state.prompt.as_deref().filter(|_| commands.prompt() && rows > state.rows);
+        let journal = match prompt {
+            Some(scratch) => Journal { data: &scratch.journal, slots: scratch.rows },
+            None => state.journal(),
+        };
+        state.check(shape, rows, journal)?;
         let (channels, vd, nv) = (shape.channels(), shape.value_dim(), shape.n_v_heads);
         let fits = proj.len() >= rows * shape.proj_len()
             && rec.len() >= rows * vd
@@ -228,21 +297,30 @@ impl Kernels {
         }
         let b = batch.device().allocation();
         let [ox, oq, od] = out.outputs();
-        let conv = self
-            .delta_conv_4
-            .as_ref()
-            .filter(|_| {
-                state.committed_tail_only && shape.conv_taps == 4 && commands.prompt() && rows > 64
-            })
-            .unwrap_or(&self.delta_conv);
+        let (conv, tail) = if prompt.is_some() {
+            let Some((conv, tail)) = self.delta_conv_prompt.as_ref() else {
+                return Err(Error::Shape("missing shared delta prompt kernels".into()));
+            };
+            (conv, Some(tail))
+        } else {
+            let conv = self
+                .delta_conv_4
+                .as_ref()
+                .filter(|_| {
+                    state.committed_tail_only && shape.conv_taps == 4 && commands.prompt() && rows > 64
+                })
+                .unwrap_or(&self.delta_conv);
+            (conv, None)
+        };
         // SAFETY: delta_conv_common.wgsl takes the batch, proj, conv weights, head
         // constants, ring and journal at bindings 0..5; delta_rule.wgsl the
         // batch, journal, matrices and `rec` at 0..3; gated_norm.wgsl the
         // batch, `rec`, proj, norm and the three output buffers at 0..6;
         // each then its shape. The sizes were checked above: token rows
         // below the batch's rows, ring and journal slots below theirs, and
-        // the batch keeps replayed positions within the journal. Invocations
-        // past the pass's tokens return early.
+        // the batch keeps replayed positions within the journal. A shared
+        // prompt journal reads the ring before the tail dispatch can overwrite
+        // any of its slots. Invocations past the pass's tokens return early.
         unsafe {
             commands.dispatch(
                 conv,
@@ -252,7 +330,7 @@ impl Kernels {
                     weights.conv.allocation(),
                     weights.heads.allocation(),
                     state.ring.data().allocation(),
-                    state.journal.allocation(),
+                    journal.data.allocation(),
                 ],
                 &[
                     channels as u32,
@@ -261,12 +339,20 @@ impl Kernels {
                     nv as u32,
                     shape.conv_taps as u32,
                     state.ring.slots() as u32,
-                    state.rows as u32,
+                    journal.slots as u32,
                     shape.journal_stride() as u32,
                 ],
                 [(channels + nv).div_ceil(256) as u32, rows as u32, 1],
             );
-            self.record_rule(shape, state, rec, false, batch, commands);
+            if let Some(tail) = tail {
+                commands.dispatch(
+                    tail,
+                    &[b, proj.allocation(), state.ring.data().allocation()],
+                    &[channels as u32, shape.proj_len() as u32, state.ring.slots() as u32],
+                    [channels.div_ceil(256) as u32, (shape.conv_taps - 1) as u32, 1],
+                );
+            }
+            self.record_rule(shape, state, journal, rec, false, batch, commands);
             commands.dispatch(
                 &self.gated_norm,
                 &[
@@ -303,19 +389,22 @@ impl Kernels {
         commands: &mut Commands,
     ) -> Result<()> {
         shape.check()?;
-        state.check(shape, batch)?;
+        let journal = state.journal();
+        state.check(shape, batch.rows(), journal)?;
         // SAFETY: as in `delta_net`; a replay writes only the matrices.
-        unsafe { self.record_rule(shape, state, rec, true, batch, commands) };
+        unsafe { self.record_rule(shape, state, journal, rec, true, batch, commands) };
         Ok(())
     }
 
     /// # Safety
     ///
     /// The shapes must have been checked as `delta_net` checks them.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn record_rule(
         &self,
         shape: &DeltaShape,
         state: &DeltaState,
+        journal: Journal<'_>,
         rec: &DeviceBuffer<f32>,
         replay: bool,
         batch: &Batch,
@@ -323,7 +412,7 @@ impl Kernels {
     ) {
         let rows = shape.value_dim();
         let batch_words = batch.device().allocation();
-        let journal = state.journal.allocation();
+        let data = journal.data.allocation();
         let stride = shape.journal_stride() as u32;
         // SAFETY: the preparation visits at most batch.rows() journal slots,
         // including any tokens after the checkpoint that precede the pass.
@@ -333,10 +422,10 @@ impl Kernels {
             unsafe {
                 commands.dispatch(
                     &self.delta_prepare_norms,
-                    &[batch_words, journal],
+                    &[batch_words, data],
                     &[
                         shape.n_k_heads as u32,
-                        state.rows as u32,
+                        journal.slots as u32,
                         stride,
                         shape.eps.to_bits(),
                     ],
@@ -344,7 +433,7 @@ impl Kernels {
                 );
             }
         }
-        let masked = state.rows.is_power_of_two();
+        let masked = journal.slots.is_power_of_two();
         let tiled = self
             .delta_rule_tiled
             .as_ref()
@@ -360,7 +449,7 @@ impl Kernels {
                 rule,
                 &[
                     batch_words,
-                    state.journal.allocation(),
+                    data,
                     state.state.allocation(),
                     rec.allocation(),
                 ],
@@ -369,7 +458,7 @@ impl Kernels {
                     shape.n_k_heads as u32,
                     shape.n_v_heads as u32,
                     shape.head_v_dim as u32,
-                    state.rows as u32,
+                    journal.slots as u32,
                     shape.eps.to_bits(),
                     replay as u32,
                     stride,

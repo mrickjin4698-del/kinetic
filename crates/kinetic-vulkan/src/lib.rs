@@ -107,7 +107,7 @@ pub const API: &str = "Metal";
 pub use attention::{AttentionGate, AttentionShape, KvCache, QkvConsts, QkvPart, PlanarKvScratch, SplitKvScratch};
 pub use batch::{Batch, BATCH_HEADER};
 pub use commands::{Commands, Graph, Timestamp, Timings};
-pub use delta_net::{DeltaShape, DeltaState, DeltaWeights};
+pub use delta_net::{DeltaPromptScratch, DeltaShape, DeltaState, DeltaWeights};
 pub use depth::{States, MAX_STATES};
 pub use device::Device;
 pub use error::{Error, Result};

@@ -59,14 +59,20 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("short_conv", "", &["short_conv", "put_q8"]),
     (
         "delta_conv",
-        "const COMMITTED_TAIL_ONLY: bool = false;",
+        "const WRITE_RING: bool = true; const COMMITTED_TAIL_ONLY: bool = false;",
         &["delta_conv_common", "delta_conv"],
     ),
     (
         "delta_conv_4",
-        "const COMMITTED_TAIL_ONLY: bool = true;",
+        "const WRITE_RING: bool = true; const COMMITTED_TAIL_ONLY: bool = true;",
         &["delta_conv_common", "delta_conv_4"],
     ),
+    (
+        "delta_conv_prompt",
+        "const WRITE_RING: bool = false; const COMMITTED_TAIL_ONLY: bool = true;",
+        &["delta_conv_common", "delta_conv_4"],
+    ),
+    ("delta_conv_tail", "", &["delta_conv_tail"]),
     (
         "delta_prepare_norms",
         "",

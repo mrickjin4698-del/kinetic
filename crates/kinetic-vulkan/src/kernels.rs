@@ -114,6 +114,7 @@ pub struct Kernels {
     pub(crate) short_conv: Rc<Kernel>,
     pub(crate) delta_conv: Rc<Kernel>,
     pub(crate) delta_conv_4: Option<Rc<Kernel>>,
+    pub(crate) delta_conv_prompt: Option<(Rc<Kernel>, Rc<Kernel>)>,
     pub(crate) delta_prepare_norms: Rc<Kernel>,
     pub(crate) delta_rule: Rc<Kernel>,
     pub(crate) delta_rule_masked: Rc<Kernel>,
@@ -362,6 +363,14 @@ impl Kernels {
             delta_conv: Kernel::new(device, "delta_conv", spirv!("delta_conv"), 6, 8)?,
             delta_conv_4: matrix
                 .then(|| Kernel::new(device, "delta_conv_4", spirv!("delta_conv_4"), 6, 8))
+                .transpose()?,
+            delta_conv_prompt: (matrix && !cfg!(metal_driver))
+                .then(|| -> Result<_> {
+                    Ok((
+                        Kernel::new(device, "delta_conv_prompt", spirv!("delta_conv_prompt"), 6, 8)?,
+                        Kernel::new(device, "delta_conv_tail", spirv!("delta_conv_tail"), 3, 3)?,
+                    ))
+                })
                 .transpose()?,
             delta_prepare_norms: Kernel::new(
                 device,

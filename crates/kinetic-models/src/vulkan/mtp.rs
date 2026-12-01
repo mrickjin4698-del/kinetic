@@ -85,8 +85,8 @@ impl VulkanModel<'_> {
         let (dev, d) = (&self.gpu.device, self.n_embd);
         let batch = Batch::new(dev, MAX_BATCH, 1, self.context, self.ropes.words())?;
         let layers = std::slice::from_ref(&mtp.layer);
-        let work = Work::new(&self.gpu, layers, None, d, batch, self.n_vocab())?;
-        let layer = mtp.layer.new_state(dev, self.context, MAX_BATCH)?;
+        let work = Work::new(&self.gpu, layers, None, d, batch, self.n_vocab(), false)?;
+        let layer = mtp.layer.new_state(dev, self.context, MAX_BATCH, None)?;
         let joined = GemvInput::batch(dev, 2 * d, MAX_BATCH)?;
         let joined_host = HostBuffer::new(dev, MAX_BATCH * 2 * d)?;
         let step = self.record_mtp(mtp, &work, &layer, &joined, &joined_host)?;

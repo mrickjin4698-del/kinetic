@@ -104,6 +104,7 @@ impl Work {
         d: usize,
         batch: Batch,
         vocab: usize,
+        require_matrix_scratch: bool,
     ) -> kinetic_vulkan::Result<Work> {
         let dev = &gpu.device;
         let rows = batch.rows();
@@ -169,7 +170,7 @@ impl Work {
             matrix_scratch: if gpu.kernels.matrix() && rows > PROMPT_SHORT {
                 match MatrixScratch::new(dev, matrix_width, rows) {
                     Ok(scratch) => Some(scratch),
-                    Err(error) if error.out_of_memory() => None,
+                    Err(error) if error.out_of_memory() && !require_matrix_scratch => None,
                     Err(error) => return Err(error),
                 }
             } else {

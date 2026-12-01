@@ -68,7 +68,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     let acc = convolve(t, pos0, ch, x);
     // The next pass reads only the last taps - 1 inputs of a committed pass.
     // While checkpointed, preserve all inputs so any accepted prefix works.
-    if !COMMITTED_TAIL_ONLY || batch[5] == 0u || batch[0] - t < shape.taps {
+    if WRITE_RING && (!COMMITTED_TAIL_ONLY || batch[5] == 0u || batch[0] - t < shape.taps) {
         ring[pos % shape.slots * shape.channels + ch] = x;
     }
     journal[slot + ch] = acc / (1.0 + exp(-acc));

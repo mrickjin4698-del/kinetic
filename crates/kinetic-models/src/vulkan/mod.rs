@@ -38,11 +38,12 @@ use std::rc::Rc;
 
 use kinetic_quant::{dequantize_row, Matrix, TensorType};
 use kinetic_vulkan::{
-    Batch, Commands, DeltaState, Device, DeviceBuffer, DeviceMatrix, Graph, HostBuffer, Instance,
-    Kernels, Out, PhysicalDevice, PlanarKvScratch, Rows, SplitKvScratch,
+    Batch, Commands, DeltaPromptScratch, DeltaState, Device, DeviceBuffer, DeviceMatrix, Graph,
+    HostBuffer, Instance, Kernels, Out, PhysicalDevice, PlanarKvScratch, Rows, SplitKvScratch,
 };
 use rayon::prelude::*;
 
+use crate::blocks::Mixer;
 use crate::model::{embed_into, Mark};
 use crate::{Forward, LoadError, Model};
 use forms::{expanded, on_vulkan, Form, HostWeights};
@@ -69,6 +70,8 @@ const PROMPT_MIN: usize = 4;
 /// that would leave most of a full pass's rows idle: every kernel of a
 /// pass runs its full rows, those past its tokens returning at once.
 const PROMPT_SHORT: usize = 64;
+/// Large committed passes on devices with planar matrix attention.
+const PROMPT_WIDE: usize = 2048;
 
 /// A long-context model can use split attention for every decoder path.
 const SPLIT_KV_MIN_CONTEXT: usize = 4096;
@@ -157,6 +160,8 @@ pub struct VulkanModel<'m> {
     /// Most tokens a prompt pass runs: what the device's kernels ask for,
     /// or [`MAX_BATCH`] if it has none of its own for such passes.
     prompt_batch: usize,
+    /// Support a larger prompt pass when its per-state allocations fit.
+    wide_prompt: bool,
     /// Whether prompt passes run on the matrix units, which give other
     /// bits than the kernels tokens are decoded with.
     matrix: bool,
@@ -176,6 +181,8 @@ pub struct VulkanState {
     /// such kernels. Each has buffers of its own: a pass costs a little by
     /// the rows its buffers hold, which would slow every token decoded.
     prompt_passes: Vec<Pass>,
+    /// Shared by the recurrent layers, counted once in the state's size.
+    delta_prompt: Option<Rc<DeltaPromptScratch>>,
     /// What a rollback runs, when a layer needs it.
     replay: Option<Graph>,
     /// Host copies of recurrent layers at earlier lengths, for the warm
@@ -340,7 +347,18 @@ impl<'m> VulkanModel<'m> {
             expanded: RefCell::default(),
         };
         let prompt_batch = gpu.kernels.prompt_batch().max(MAX_BATCH);
-        let mut ropes = RopeTables::new(prompt_batch);
+        let wide_prompt = gpu.kernels.planar_attention()
+            && context >= 2 * PROMPT_WIDE
+            && model.network.is_none()
+            && model.layers.iter().all(|layer| {
+                layer.experts.is_none()
+                    && match &layer.mixer {
+                        Mixer::Attention(attention) => attention.window.is_none(),
+                        Mixer::DeltaNet(delta) => delta.conv_taps == 4,
+                        _ => false,
+                    }
+            });
+        let mut ropes = RopeTables::new(if wide_prompt { PROMPT_WIDE } else { prompt_batch });
         let network = model
             .network
             .as_ref()
@@ -431,6 +449,7 @@ impl<'m> VulkanModel<'m> {
             network,
             offload,
             split_kv,
+            wide_prompt: wide_prompt && planar_kv.is_some(),
             planar_kv,
             ropes,
             prompt_batch,
@@ -456,6 +475,7 @@ impl<'m> VulkanModel<'m> {
         if self.matrix {
             self.matrix = false;
             self.prompt_batch = MAX_BATCH;
+            self.wide_prompt = false;
             self.split_kv = None;
             self.planar_kv = None;
         }
@@ -468,9 +488,13 @@ impl<'m> VulkanModel<'m> {
         state.prompt = prompt;
     }
 
-    /// Most tokens the model can process in one prompt pass.
+    /// The model's preferred size for a prompt pass.
     pub fn prefill_batch(&self) -> usize {
-        self.prompt_batch
+        if self.wide_prompt {
+            PROMPT_WIDE
+        } else {
+            self.prompt_batch
+        }
     }
 
     /// The name of the device the model runs on.
@@ -508,7 +532,24 @@ impl<'m> VulkanModel<'m> {
 
     /// An empty state for a new sequence.
     pub fn new_state(&self) -> kinetic_vulkan::Result<VulkanState> {
+        if self.wide_prompt {
+            match self.new_state_with_batch(PROMPT_WIDE) {
+                Err(error) if error.does_not_fit() => {}
+                result => return result,
+            }
+        }
+        self.new_state_with_batch(self.prompt_batch)
+    }
+
+    fn new_state_with_batch(&self, prompt_rows: usize) -> kinetic_vulkan::Result<VulkanState> {
         let dev = &self.gpu.device;
+        let wide = prompt_rows == PROMPT_WIDE;
+        let delta_prompt = if self.wide_prompt {
+            let shapes = self.layers.iter().filter_map(VulkanLayer::delta_shape);
+            DeltaPromptScratch::new(dev, prompt_rows, shapes)?.map(Rc::new)
+        } else {
+            None
+        };
         let new_work = |rows, head_rows| {
             let batch = Batch::new(dev, rows, head_rows, self.context, self.ropes.words())?;
             let net = self.network.as_ref();
@@ -519,12 +560,13 @@ impl<'m> VulkanModel<'m> {
                 self.n_embd,
                 batch,
                 self.n_vocab(),
+                wide,
             )
         };
         let work = new_work(MAX_BATCH, MAX_BATCH)?;
         let layers = self
             .slot_layers()
-            .map(|l| l.new_state(dev, self.context, self.prompt_batch))
+            .map(|l| l.new_state(dev, self.context, prompt_rows, delta_prompt.as_ref()))
             .collect::<kinetic_vulkan::Result<Vec<_>>>()?;
         let replay = match self.layers.iter().any(VulkanLayer::replays) {
             true => Some(self.record_replay(&work, &layers)?),
@@ -532,11 +574,11 @@ impl<'m> VulkanModel<'m> {
         };
         let decode = self.record_pass(work, &layers, None)?;
         // A prompt pass wants the logits of its last token at most.
-        let mut sizes = vec![self.prompt_batch];
-        if self.prompt_batch > PROMPT_SHORT {
+        let mut sizes = vec![prompt_rows];
+        if prompt_rows > PROMPT_SHORT {
             sizes.insert(0, PROMPT_SHORT);
         }
-        let prompt_passes = match self.prompt_batch > MAX_BATCH && self.offload.is_none() {
+        let prompt_passes = match prompt_rows > MAX_BATCH && self.offload.is_none() {
             true => sizes
                 .into_iter()
                 .map(|rows| self.record_pass(new_work(rows, 1)?, &layers, Some(&decode.work)))
@@ -549,6 +591,7 @@ impl<'m> VulkanModel<'m> {
             prompt: false,
             decode,
             prompt_passes,
+            delta_prompt,
             replay,
             layers,
             marks: Vec::new(),
@@ -579,7 +622,11 @@ impl<'m> VulkanModel<'m> {
             .iter()
             .map(|p| p.work.size_bytes())
             .sum();
-        state.decode.work.size_bytes() + prompt + layers
+        let delta_prompt = state
+            .delta_prompt
+            .as_deref()
+            .map_or(0, DeltaPromptScratch::size_bytes);
+        state.decode.work.size_bytes() + prompt + layers + delta_prompt
     }
 
     fn record_pass(
@@ -1065,7 +1112,13 @@ impl<'m> VulkanModel<'m> {
                 };
             let mut n = rest.len().min(match (prompt, all_rows) {
                 (true, true) => 1,
-                (true, false) => self.prompt_batch,
+                (true, false) => state
+                    .prompt_passes
+                    .last()
+                    .expect("prompt is enabled")
+                    .work
+                    .batch
+                    .rows(),
                 (false, _) => MAX_BATCH,
             });
             let (long_at, has_long) = if prompt {

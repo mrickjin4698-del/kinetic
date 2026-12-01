@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
 use kinetic_vulkan::{
-    Commands, ConvRing, DeltaState, Device, DeviceBuffer, KvCache, QkvPart, Residual,
+    Commands, ConvRing, DeltaPromptScratch, DeltaShape, DeltaState, Device, DeviceBuffer, KvCache,
+    QkvPart, Residual,
 };
 
 use super::attention::VulkanAttention;
@@ -187,6 +188,13 @@ impl VulkanLayer {
         matches!(self.mixer, VulkanMixer::DeltaNet(_))
     }
 
+    pub fn delta_shape(&self) -> Option<&DeltaShape> {
+        match &self.mixer {
+            VulkanMixer::DeltaNet(d) => Some(&d.shape),
+            _ => None,
+        }
+    }
+
     /// A fresh state for `positions` positions run in passes of up to
     /// `rows` tokens.
     pub fn new_state(
@@ -194,6 +202,7 @@ impl VulkanLayer {
         dev: &Rc<Device>,
         positions: usize,
         rows: usize,
+        delta_prompt: Option<&Rc<DeltaPromptScratch>>,
     ) -> kinetic_vulkan::Result<LayerState> {
         Ok(match &self.mixer {
             VulkanMixer::Attention(a) => {
@@ -202,9 +211,15 @@ impl VulkanLayer {
             VulkanMixer::ShortConv(s) => {
                 LayerState::ShortConv(ConvRing::new(dev, s.channels(), s.taps, rows)?)
             }
-            VulkanMixer::DeltaNet(d) => {
-                LayerState::DeltaNet(DeltaState::new_with_committed_tail(dev, &d.shape, rows)?)
-            }
+            VulkanMixer::DeltaNet(d) => LayerState::DeltaNet(match delta_prompt {
+                Some(scratch) => DeltaState::with_prompt_scratch(
+                    dev,
+                    &d.shape,
+                    super::MAX_BATCH,
+                    Rc::clone(scratch),
+                )?,
+                None => DeltaState::new_with_committed_tail(dev, &d.shape, rows)?,
+            }),
             VulkanMixer::Relative(a) => {
                 LayerState::Relative(Box::new(a.new_state(dev, positions, rows)?))
             }

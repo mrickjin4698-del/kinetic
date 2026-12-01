@@ -85,8 +85,8 @@ impl ConvRing {
         4 * self.data.len()
     }
 
-    pub(crate) fn check(&self, batch: &Batch, channels: usize, taps: usize) -> Result<()> {
-        if self.channels == channels && self.taps == taps && self.rows >= batch.rows() {
+    pub(crate) fn check(&self, rows: usize, channels: usize, taps: usize) -> Result<()> {
+        if self.channels == channels && self.taps == taps && self.rows >= rows {
             Ok(())
         } else {
             Err(Error::Shape(format!(
@@ -142,7 +142,7 @@ impl Kernels {
             && x.holds(rows, len)
             && (dynamic.is_none() || lags.holds(rows, len / head_len * taps))
             && out.holds(rows, len);
-        ring.check(batch, len, taps)?;
+        ring.check(batch.rows(), len, taps)?;
         if !fits {
             return Err(Error::Shape(format!(
                 "residual convolution of {rows} rows of {len}"
@@ -195,7 +195,7 @@ impl Kernels {
         commands: &mut Commands,
     ) -> Result<()> {
         let (len, rows) = (out.width(), batch.rows());
-        ring.check(batch, len, ring.taps)?;
+        ring.check(batch.rows(), len, ring.taps)?;
         if bcx.len() < 3 * rows * len || weight.len() != len * ring.taps || out.rows() < rows {
             return Err(Error::Shape(format!(
                 "short convolution of {rows} rows of {len}"
