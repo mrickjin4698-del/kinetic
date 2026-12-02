@@ -4,9 +4,13 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
+use kinetic_server::Engine;
 
 use super::{chat, Session};
 use crate::{library, tui, Device, GenArgs, Local, Result};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -44,14 +48,13 @@ pub(crate) fn run(model: Local, projector: Option<PathBuf>, mut gen: GenArgs) ->
             &gen.runtime,
             Some(1),
             |engine, device, _, kind| {
-                if let Some(old) = previous.take() {
-                    if old.model.path != target.model.path {
-                        session = None;
+                let state = session.get_or_insert_with(|| Session::new(engine, &gen));
+                if let Some(old) = previous.as_ref() {
+                    let model_changed = old.model.path != target.model.path;
+                    accept_switch(engine, &gen, model_changed, state)?;
+                    previous = None;
+                    if model_changed {
                         println!("New conversation.");
-                    } else if let Some(session) = &mut session {
-                        // Receipts and cumulative timings belong to the engine that ran them.
-                        session.last = None;
-                        session.pace = Default::default();
                     }
                 }
                 if io::stdin().is_terminal() {
@@ -62,7 +65,6 @@ pub(crate) fn run(model: Local, projector: Option<PathBuf>, mut gen: GenArgs) ->
                     Device::Vulkan => crate::gpu::VULKAN,
                     _ => "CPU",
                 };
-                let state = session.get_or_insert_with(|| Session::new(engine, &gen));
                 change = chat(engine, &gen, &target, backend, device, state)?;
                 Ok(())
             },
@@ -86,6 +88,30 @@ pub(crate) fn run(model: Local, projector: Option<PathBuf>, mut gen: GenArgs) ->
         println!("Loading {}...", next.model.name);
         previous = Some(std::mem::replace(&mut target, next));
     }
+}
+
+/// Keep the old conversation and rollback target until the candidate engine
+/// can render and fit a next turn, including already-attached images.
+fn accept_switch(
+    engine: &Engine,
+    gen: &GenArgs,
+    model_changed: bool,
+    session: &mut Session,
+) -> Result<()> {
+    let fresh = model_changed.then(|| Session::new(engine, gen));
+    let candidate = fresh.as_ref().unwrap_or(session);
+    let mut messages = candidate.messages.clone();
+    messages.push(super::user_message(".", candidate.pending.len()));
+    let prompt = candidate.prompt(engine, &messages)?;
+    engine.check_prompt(&prompt.text, &prompt.images)?;
+
+    if let Some(fresh) = fresh {
+        *session = fresh;
+    } else {
+        session.last = None;
+        session.pace = Default::default();
+    }
+    Ok(())
 }
 
 pub(super) fn select(

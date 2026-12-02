@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use kinetic_server::{Completion, Engine, Request, Split};
+use kinetic_server::{Completion, Engine, Receipts, Request, Split};
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -140,6 +140,34 @@ type Rgb = (u8, u8, u8);
 static STOP: AtomicBool = AtomicBool::new(false);
 static CHATTING: AtomicBool = AtomicBool::new(false);
 
+struct LastAnswer {
+    input: Value,
+    request: Request,
+    completion: Completion,
+    receipt_source: Option<Arc<Receipts>>,
+}
+
+impl LastAnswer {
+    fn new(engine: &Engine, input: Value, request: Request, completion: Completion) -> Self {
+        Self {
+            input,
+            request,
+            completion,
+            receipt_source: engine.receipt_source(),
+        }
+    }
+
+    fn save_receipt(&self, file: Option<&Path>) -> Result<()> {
+        crate::receipt::save(
+            self.receipt_source.as_deref(),
+            self.input.clone(),
+            &self.request,
+            &self.completion,
+            file,
+        )
+    }
+}
+
 struct Session {
     pending: Vec<Attachment>,
     images: Vec<Vec<u8>>,
@@ -149,10 +177,21 @@ struct Session {
     raw: bool,
     pace: Pace,
     messages: Vec<Value>,
-    last: Option<(Value, Request, Completion)>,
+    last: Option<LastAnswer>,
 }
 
 impl Session {
+    fn prompt(&self, engine: &Engine, messages: &[Value]) -> Result<kinetic_server::Prompt> {
+        let mut prompt = engine.chat_prompt(messages, &options(self.think))?;
+        prompt.images = self
+            .images
+            .iter()
+            .chain(self.pending.iter().map(|a| &a.bytes))
+            .cloned()
+            .collect();
+        Ok(prompt)
+    }
+
     fn new(engine: &Engine, gen: &GenArgs) -> Self {
         Self {
             pending: Vec::new(),
@@ -271,7 +310,7 @@ fn conversation(
                 .last()
                 .filter(|message| message["role"] == "assistant")
                 .and(state.last.as_ref())
-                .map(|(_, _, completion)| completion);
+                .map(|last| &last.completion);
             text = match show(
                 engine.name(),
                 backend,
@@ -354,6 +393,7 @@ fn conversation(
                 let prompt = line["/system".len()..].trim();
                 state.system = (!prompt.is_empty()).then(|| prompt.to_owned());
                 state.messages = opening(state.system.as_deref());
+                state.images.clear();
                 match &state.system {
                     Some(_) => "System prompt set; new conversation.".to_owned(),
                     None => "System prompt cleared; new conversation.".to_owned(),
@@ -367,50 +407,37 @@ fn conversation(
                 let file = (!file.is_empty()).then(|| Path::new(file));
                 match &state.last {
                     None => "No answer yet.".to_owned(),
-                    Some((input, turn_request, c)) => {
-                        match crate::receipt::save(engine, input.clone(), turn_request, c, file) {
-                            Ok(()) => match file {
-                                Some(f) => format!("Receipt written to {}.", f.display()),
-                                None => continue,
-                            },
-                            Err(e) => format!("No receipt: {e}"),
-                        }
-                    }
+                    Some(last) => match last.save_receipt(file) {
+                        Ok(()) => match file {
+                            Some(f) => format!("Receipt written to {}.", f.display()),
+                            None => continue,
+                        },
+                        Err(e) => format!("No receipt: {e}"),
+                    },
                 }
             }
             line if line.starts_with('/') && !line.contains(char::is_whitespace) => {
                 format!("Unknown command {line}. /help lists them.")
             }
             _ => {
-                let attached = std::mem::take(&mut state.pending);
-                let content = match attached.is_empty() {
-                    true => json!(text),
-                    false => {
-                        let mut parts: Vec<Value> = attached
-                            .iter()
-                            .map(|_| json!({"type": "image_url", "image_url": {"url": ""}}))
-                            .collect();
-                        parts.push(json!({"type": "text", "text": text}));
-                        parts.into()
-                    }
-                };
-                state.images.extend(attached.into_iter().map(|a| a.bytes));
                 state
                     .messages
-                    .push(json!({"role": "user", "content": content}));
+                    .push(user_message(&text, state.pending.len()));
                 stop.store(false, Ordering::Relaxed);
                 let mut turn_request = state.request.clone();
                 kinetic_server::receipt::seed(&mut turn_request.sampling);
-                let c = answer(
-                    engine,
-                    &state.messages,
-                    &state.images,
-                    &turn_request,
-                    state.think,
-                    &style,
-                    state.raw,
-                    stop,
-                )?;
+                let c = match answer(engine, state, &turn_request, &style, stop) {
+                    Ok(c) => c,
+                    Err(e) if e.is::<kinetic_server::RequestError>() => {
+                        state.messages.pop();
+                        println!("{}\n", style.dim(&e.to_string()));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                state
+                    .images
+                    .extend(state.pending.drain(..).map(|a| a.bytes));
                 state.pace.add(&c);
                 println!(
                     "\n\n{}\n",
@@ -426,13 +453,24 @@ fn conversation(
                 state
                     .messages
                     .push(json!({"role": "assistant", "content": c.content}));
-                state.last = Some((input, turn_request, c));
+                state.last = Some(LastAnswer::new(engine, input, turn_request, c));
                 continue;
             }
         };
         println!("{}\n", style.dim(&note));
     }
     Ok(None)
+}
+
+fn user_message(text: &str, images: usize) -> Value {
+    let content = if images == 0 {
+        json!(text)
+    } else {
+        let mut parts = vec![json!({"type": "image_url", "image_url": {"url": ""}}); images];
+        parts.push(json!({"type": "text", "text": text}));
+        parts.into()
+    };
+    json!({"role": "user", "content": content})
 }
 
 /// Adds `found`, if any, to the images waiting for the next message and
@@ -615,16 +653,12 @@ fn read(
 #[allow(clippy::too_many_arguments)]
 fn answer(
     engine: &Engine,
-    messages: &[Value],
-    images: &[Vec<u8>],
+    state: &Session,
     request: &Request,
-    think: bool,
     style: &Style,
-    raw: bool,
     stop: &AtomicBool,
 ) -> Result<Completion> {
-    let mut prompt = engine.chat_prompt(messages, &options(think))?;
-    prompt.images = images.to_vec();
+    let prompt = state.prompt(engine, &state.messages)?;
     let mut out = io::stdout().lock();
     writeln!(out)?;
     const PREPARING: &str = "Preparing prompt...";
@@ -635,7 +669,7 @@ fn answer(
         out.flush()?;
     }
     let mut shown = Shown {
-        markdown: Markdown::new(style.color && !raw),
+        markdown: Markdown::new(style.color && !state.raw),
         ..Shown::default()
     };
     let mut live = style.cursor_control.then(|| LiveRate {

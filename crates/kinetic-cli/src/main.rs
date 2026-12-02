@@ -692,13 +692,19 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 (first, prompt) => first.or(prompt).or(prompt_flag),
             };
-            with_engine(&model, None, &gen.runtime, Some(1), |engine, device, _, _| {
-                let prompt = match prompt {
-                    Some(p) => p,
-                    None => std::io::read_to_string(std::io::stdin())?,
-                };
-                generate::answer(engine, &gen, &prompt, device, receipt.as_deref())
-            })
+            with_engine(
+                &model,
+                None,
+                &gen.runtime,
+                Some(1),
+                |engine, device, _, _| {
+                    let prompt = match prompt {
+                        Some(p) => p,
+                        None => std::io::read_to_string(std::io::stdin())?,
+                    };
+                    generate::answer(engine, &gen, &prompt, device, receipt.as_deref())
+                },
+            )
         }
         Command::Chat { model, mmproj, gen } => chat::run(model.locate()?, mmproj, gen),
         Command::Serve {
