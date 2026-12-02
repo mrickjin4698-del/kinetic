@@ -163,7 +163,7 @@ pub struct Engine<'a> {
     /// Calls to [`Engine::prefill`] so far; each gives way to the next.
     drafts: AtomicU64,
     zero_wait: bool,
-    receipts: Option<Receipts>,
+    receipts: Option<Arc<Receipts>>,
 }
 
 struct Vision<'a> {
@@ -235,13 +235,18 @@ impl<'a> Engine<'a> {
 
     /// Lets requests ask for receipts, made with `receipts`.
     pub fn with_receipts(mut self, receipts: Receipts) -> Self {
-        self.receipts = Some(receipts);
+        self.receipts = Some(Arc::new(receipts));
         self
     }
 
     /// What receipts are made with, if requests may ask for them.
     pub fn receipts(&self) -> Option<&Receipts> {
-        self.receipts.as_ref()
+        self.receipts.as_deref()
+    }
+
+    /// Keeps the receipt source for an answer that may outlive this engine.
+    pub fn receipt_source(&self) -> Option<Arc<Receipts>> {
+        self.receipts.clone()
     }
 
     /// Renders chats with the Jinja template `source` instead of the
@@ -453,6 +458,13 @@ impl<'a> Engine<'a> {
         self.context_length
     }
 
+    /// Checks whether a rendered prompt, including its projected images, leaves
+    /// room for a reply on this engine without running language model inference.
+    pub fn check_prompt(&self, text: &str, images: &[Vec<u8>]) -> Result<(), RequestError> {
+        self.prepare_input(&mut self.encode(text), images)
+            .map(|_| ())
+    }
+
     /// What the model's header says about it.
     pub fn info(&self) -> &ModelInfo {
         &self.info
@@ -577,18 +589,7 @@ impl<'a> Engine<'a> {
         visible_logprobs: bool,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
-        if ids.is_empty() {
-            return Err(RequestError("the prompt is empty".into()));
-        }
-        let images = self.place_images(&prompt.images, &mut ids)?;
-        let room = self.context_length.saturating_sub(ids.len());
-        if room == 0 {
-            return Err(RequestError(format!(
-                "the prompt is {} tokens, which leaves no room in the {}-token context",
-                ids.len(),
-                self.context_length
-            )));
-        }
+        let (images, room) = self.prepare_input(&mut ids, &prompt.images)?;
         let max_tokens = request.max_tokens.map_or(room, |n| n.min(room));
 
         let mut decoder = self.tokenizer.stream();
@@ -827,6 +828,26 @@ impl Engine<'_> {
         ids
     }
 
+    fn prepare_input(
+        &self,
+        ids: &mut Vec<u32>,
+        images: &[Vec<u8>],
+    ) -> Result<(Vec<PromptImage>, usize), RequestError> {
+        if ids.is_empty() {
+            return Err(RequestError("the prompt is empty".into()));
+        }
+        let images = self.place_images(images, ids)?;
+        let room = self.context_length.saturating_sub(ids.len());
+        if room == 0 {
+            return Err(RequestError(format!(
+                "the prompt is {} tokens, which leaves no room in the {}-token context",
+                ids.len(),
+                self.context_length
+            )));
+        }
+        Ok((images, room))
+    }
+
     /// Encodes `images` and widens each placeholder token in `ids` to one
     /// per image row.
     fn place_images(
@@ -903,7 +924,41 @@ fn recommended_sampling(gguf: &Gguf) -> Sampling {
 
 #[cfg(test)]
 mod tests {
-    use super::before_last_word;
+    use super::{before_last_word, Engine};
+
+    #[test]
+    #[ignore = "needs KINETIC_TEST_GGUF and its KINETIC_TEST_MMPROJ"]
+    fn preflight_reserves_context_for_projected_images() {
+        use kinetic_gguf::GgufFile;
+        use kinetic_vision::VisionEncoder;
+
+        let model_file = GgufFile::open(std::env::var("KINETIC_TEST_GGUF").unwrap()).unwrap();
+        let projector = GgufFile::open(std::env::var("KINETIC_TEST_MMPROJ").unwrap()).unwrap();
+        let model = kinetic_models::load(&model_file).unwrap();
+        let encoder = VisionEncoder::load(&projector).unwrap();
+        let mut engine = Engine::new(
+            "vision",
+            model_file.header(),
+            Box::new(crate::CpuBackend::new(&model)),
+            4096,
+        )
+        .unwrap()
+        .with_vision(encoder)
+        .unwrap();
+        let placeholder = engine.vision.as_ref().unwrap().placeholder;
+        let token = std::str::from_utf8(engine.tokenizer().piece(placeholder)).unwrap();
+        let text = format!("{token} Describe.");
+        // A single black pixel. The processor upscales even this to multiple image tokens.
+        let images = vec![
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;"
+                .to_vec(),
+        ];
+        engine.check_prompt(&text, &images).unwrap();
+        engine.context_length = engine.encode(&text).len() + 1;
+        engine.check_prompt(&text, &[]).unwrap();
+        let error = engine.check_prompt(&text, &images).unwrap_err();
+        assert!(error.0.contains("leaves no room"), "{error}");
+    }
 
     #[test]
     fn a_draft_stops_before_its_last_word() {

@@ -177,13 +177,13 @@ fn rerun_runtime(
 /// Writes the receipt for the last answer, `c` to `request` from `input`,
 /// to `file`, or prints it.
 pub fn save(
-    engine: &Engine,
+    source: Option<&Receipts>,
     input: Value,
     request: &Request,
     c: &kinetic_server::Completion,
     file: Option<&Path>,
 ) -> Result<()> {
-    let receipts = engine.receipts().ok_or("this engine makes no receipts")?;
+    let receipts = source.ok_or("this engine makes no receipts")?;
     let json = receipts.make(input, None, request, c)?.to_json();
     match file {
         Some(f) => std::fs::write(f, json).map_err(|e| format!("{}: {e}", f.display()).into()),
@@ -237,7 +237,7 @@ pub fn verify(
         &here.blake3[..16]
     );
     let runtime = rerun_runtime(&r, device, threads)?;
-    with_engine(&local, None, &runtime, Some(1), |engine, _, _| {
+    with_engine(&local, None, &runtime, Some(1), |engine, _, _, _| {
         let request = r.request()?;
         let c = engine.complete_tokens(
             r.prompt.ids.clone(),

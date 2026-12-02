@@ -1,12 +1,17 @@
 //! `kinetic chat`: a conversation in the terminal.
 
+mod session;
+pub(crate) use session::run;
+use session::{Change, Target};
+
 use std::borrow::Cow;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
-use kinetic_server::{Completion, Engine, Request, Split};
+use kinetic_server::{Completion, Engine, Receipts, Request, Split};
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -23,9 +28,15 @@ use crate::render::Markdown;
 use crate::{sampling_command, GenArgs, Result};
 
 // name, what it takes, what it does; /help and the hints both read this
-const COMMANDS: [(&str, &str, &str); 17] = [
+const COMMANDS: [(&str, &str, &str); 19] = [
     ("/clear", "", "start a new conversation"),
-    ("/model", "", "switch to another model"),
+    ("/model", "", "pick a model and start a new conversation"),
+    (
+        "/backend",
+        "",
+        "switch device and continue this conversation",
+    ),
+    ("/engine", "", "show the device, context and answer timings"),
     (
         "/settings",
         "",
@@ -129,22 +140,101 @@ type Rgb = (u8, u8, u8);
 static STOP: AtomicBool = AtomicBool::new(false);
 static CHATTING: AtomicBool = AtomicBool::new(false);
 
-/// Chats until the user leaves, or picks another model with `/model`,
-/// whose file this returns.
-pub fn chat(engine: &Engine, gen: &GenArgs, device: &str) -> Result<Option<PathBuf>> {
+struct LastAnswer {
+    input: Value,
+    request: Request,
+    completion: Completion,
+    receipt_source: Option<Arc<Receipts>>,
+}
+
+impl LastAnswer {
+    fn new(engine: &Engine, input: Value, request: Request, completion: Completion) -> Self {
+        Self {
+            input,
+            request,
+            completion,
+            receipt_source: engine.receipt_source(),
+        }
+    }
+
+    fn save_receipt(&self, file: Option<&Path>) -> Result<()> {
+        crate::receipt::save(
+            self.receipt_source.as_deref(),
+            self.input.clone(),
+            &self.request,
+            &self.completion,
+            file,
+        )
+    }
+}
+
+struct Session {
+    pending: Vec<Attachment>,
+    images: Vec<Vec<u8>>,
+    request: Request,
+    system: Option<String>,
+    think: bool,
+    raw: bool,
+    pace: Pace,
+    messages: Vec<Value>,
+    last: Option<LastAnswer>,
+}
+
+impl Session {
+    fn prompt(&self, engine: &Engine, messages: &[Value]) -> Result<kinetic_server::Prompt> {
+        let mut prompt = engine.chat_prompt(messages, &options(self.think))?;
+        prompt.images = self
+            .images
+            .iter()
+            .chain(self.pending.iter().map(|a| &a.bytes))
+            .cloned()
+            .collect();
+        Ok(prompt)
+    }
+
+    fn new(engine: &Engine, gen: &GenArgs) -> Self {
+        Self {
+            pending: Vec::new(),
+            images: Vec::new(),
+            request: gen.request(engine.default_sampling()),
+            system: gen.system.clone(),
+            think: gen.reasoning != "off",
+            raw: false,
+            pace: Pace::default(),
+            messages: opening(gen.system.as_deref()),
+            last: None,
+        }
+    }
+}
+
+fn chat(
+    engine: &Engine,
+    gen: &GenArgs,
+    target: &Target,
+    backend: &str,
+    device: &str,
+    state: &mut Session,
+) -> Result<Option<Change>> {
     if !io::stdin().is_terminal() {
         return plain(engine, gen).map(|()| None);
     }
     let typing = Typing::default();
     std::thread::scope(|s| {
         s.spawn(|| typing.run(engine));
-        let talked = talk(engine, gen, device, &typing);
+        let talked = talk(engine, target, backend, device, &typing, state);
         typing.finish();
         talked
     })
 }
 
-fn talk(engine: &Engine, gen: &GenArgs, device: &str, typing: &Typing) -> Result<Option<PathBuf>> {
+fn talk(
+    engine: &Engine,
+    target: &Target,
+    backend: &str,
+    device: &str,
+    typing: &Typing,
+    state: &mut Session,
+) -> Result<Option<Change>> {
     let style = Style::detect();
     static HANDLER: Once = Once::new();
     let mut handler = Ok(());
@@ -157,44 +247,38 @@ fn talk(engine: &Engine, gen: &GenArgs, device: &str, typing: &Typing) -> Result
     });
     handler?;
     CHATTING.store(true, Ordering::Relaxed);
-    let talked = conversation(engine, gen, device, typing, style);
+    let talked = conversation(engine, target, backend, device, typing, style, state);
     CHATTING.store(false, Ordering::Relaxed);
     talked
 }
 
 fn conversation(
     engine: &Engine,
-    gen: &GenArgs,
+    target: &Target,
+    backend: &str,
     device: &str,
     typing: &Typing,
     style: Style,
-) -> Result<Option<PathBuf>> {
+    state: &mut Session,
+) -> Result<Option<Change>> {
     let stop = &STOP;
     let mut editor = Editor::new()?;
     editor.set_helper(Some(Line { style, typing }));
-    let mut pending: Vec<Attachment> = Vec::new();
     let sees = engine.sees_images();
-    let mut images: Vec<Vec<u8>> = Vec::new();
-    let mut request = gen.request(engine.default_sampling());
-    let mut system = gen.system.clone();
-    let mut think = gen.reasoning != "off";
-    let mut raw = false;
-    let mut pace = Pace::default();
-    let mut messages = opening(system.as_deref());
-    let mut last: Option<(Value, Request, Completion)> = None;
 
     header(
         &style,
         engine.name(),
+        backend,
         device,
         engine.context_length(),
         sees,
-        think,
+        state.think,
     );
 
     loop {
-        typing.turn(&messages, &options(think));
-        let prompt = match pending.len() {
+        typing.turn(&state.messages, &options(state.think));
+        let prompt = match state.pending.len() {
             0 => PROMPT.to_owned(),
             1 => format!("[1 image] {PROMPT}"),
             n => format!("[{n} images] {PROMPT}"),
@@ -219,10 +303,31 @@ fn conversation(
                 },
             };
         }
+        if text.trim() == "/engine" {
+            use crate::tui::engine::{show, Action};
+            let recent = state
+                .messages
+                .last()
+                .filter(|message| message["role"] == "assistant")
+                .and(state.last.as_ref())
+                .map(|last| &last.completion);
+            text = match show(
+                engine.name(),
+                backend,
+                device,
+                engine.context_length(),
+                recent,
+                style.cursor_control,
+            )? {
+                Action::Back => continue,
+                Action::Model => "/model".into(),
+                Action::Backend => "/backend".into(),
+            };
+        }
         let dropped = attach::dropped_path(&text).filter(|_| sees);
         let note = match text.trim() {
             "" => continue,
-            _ if dropped.is_some() => attach_to(&mut pending, dropped.map(Attachment::open)),
+            _ if dropped.is_some() => attach_to(&mut state.pending, dropped.map(Attachment::open)),
             line if line == "/image" || line.starts_with("/image ") => {
                 let path = line["/image".len()..].trim().trim_matches(['"', '\'']);
                 match (sees, path) {
@@ -230,28 +335,39 @@ fn conversation(
                         "This model takes no images; give it a projector with --mmproj.".to_owned()
                     }
                     (true, "") => attach_to(
-                        &mut pending,
+                        &mut state.pending,
                         Some(
                             attach::clipboard()
                                 .and_then(|b| Attachment::new("clipboard".into(), b)),
                         ),
                     ),
                     (true, path) => {
-                        attach_to(&mut pending, Some(Attachment::open(Path::new(path))))
+                        attach_to(&mut state.pending, Some(Attachment::open(Path::new(path))))
                     }
                 }
             }
             "/exit" | "/quit" => return Ok(None),
-            "/model" => match crate::tui::pick_model("Switch to which model?")? {
-                Some(path) => return Ok(Some(path)),
-                None => format!("Still {}.", engine.name()),
-            },
+            line if matches!(line.split_whitespace().next(), Some("/model" | "/backend")) => {
+                let (command, argument) =
+                    line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                match session::select(
+                    command,
+                    argument.trim(),
+                    target,
+                    backend,
+                    style.cursor_control,
+                ) {
+                    Ok(Some(change)) => return Ok(Some(change)),
+                    Ok(None) => continue,
+                    Err(e) => e.to_string(),
+                }
+            }
             "/settings" => {
                 crate::tui::settings()?;
                 let saved = crate::config::Settings::load();
-                saved.sample(&mut request.sampling);
-                request.max_tokens = saved.get("--n-predict").and_then(|n| n.parse().ok());
-                think = saved.get("--reasoning") != Some("off");
+                saved.sample(&mut state.request.sampling);
+                state.request.max_tokens = saved.get("--n-predict").and_then(|n| n.parse().ok());
+                state.think = saved.get("--reasoning") != Some("off");
                 "Sampling and reasoning from Settings apply to the next answers, the rest from the next start.".to_owned()
             }
             "/help" => help(),
@@ -260,85 +376,101 @@ fn conversation(
             "/brake" => "Brakes turn motion into heat. The fans do that already.".to_owned(),
             "/inertia" => "A model at rest stays at rest until a prompt acts on it.".to_owned(),
             "/clear" => {
-                messages = opening(system.as_deref());
-                images.clear();
-                pending.clear();
+                state.messages = opening(state.system.as_deref());
+                state.images.clear();
+                state.pending.clear();
                 "New conversation.".to_owned()
             }
             "/think" => {
-                think = !think;
-                format!("Reasoning {}.", if think { "on" } else { "off" })
+                state.think = !state.think;
+                format!("Reasoning {}.", if state.think { "on" } else { "off" })
             }
             "/raw" => {
-                raw = !raw;
-                format!("Raw answers {}.", if raw { "on" } else { "off" })
+                state.raw = !state.raw;
+                format!("Raw answers {}.", if state.raw { "on" } else { "off" })
             }
             line if line == "/system" || line.starts_with("/system ") => {
                 let prompt = line["/system".len()..].trim();
-                system = (!prompt.is_empty()).then(|| prompt.to_owned());
-                messages = opening(system.as_deref());
-                match &system {
+                state.system = (!prompt.is_empty()).then(|| prompt.to_owned());
+                state.messages = opening(state.system.as_deref());
+                state.images.clear();
+                match &state.system {
                     Some(_) => "System prompt set; new conversation.".to_owned(),
                     None => "System prompt cleared; new conversation.".to_owned(),
                 }
             }
             line if sampling_command::is_command(line) => {
-                sampling_command::run(line, &mut request.sampling)
+                sampling_command::run(line, &mut state.request.sampling)
             }
             line if line == "/receipt" || line.starts_with("/receipt ") => {
                 let file = line["/receipt".len()..].trim();
                 let file = (!file.is_empty()).then(|| Path::new(file));
-                match &last {
+                match &state.last {
                     None => "No answer yet.".to_owned(),
-                    Some((input, request, c)) => {
-                        match crate::receipt::save(engine, input.clone(), request, c, file) {
-                            Ok(()) => match file {
-                                Some(f) => format!("Receipt written to {}.", f.display()),
-                                None => continue,
-                            },
-                            Err(e) => format!("No receipt: {e}"),
-                        }
-                    }
+                    Some(last) => match last.save_receipt(file) {
+                        Ok(()) => match file {
+                            Some(f) => format!("Receipt written to {}.", f.display()),
+                            None => continue,
+                        },
+                        Err(e) => format!("No receipt: {e}"),
+                    },
                 }
             }
             line if line.starts_with('/') && !line.contains(char::is_whitespace) => {
                 format!("Unknown command {line}. /help lists them.")
             }
             _ => {
-                let attached = std::mem::take(&mut pending);
-                let content = match attached.is_empty() {
-                    true => json!(text),
-                    false => {
-                        let mut parts: Vec<Value> = attached
-                            .iter()
-                            .map(|_| json!({"type": "image_url", "image_url": {"url": ""}}))
-                            .collect();
-                        parts.push(json!({"type": "text", "text": text}));
-                        parts.into()
-                    }
-                };
-                images.extend(attached.into_iter().map(|a| a.bytes));
-                messages.push(json!({"role": "user", "content": content}));
+                state
+                    .messages
+                    .push(user_message(&text, state.pending.len()));
                 stop.store(false, Ordering::Relaxed);
-                let mut request = request.clone();
-                kinetic_server::receipt::seed(&mut request.sampling);
-                let c = answer(
-                    engine, &messages, &images, &request, think, &style, raw, stop,
-                )?;
-                pace.add(&c);
+                let mut turn_request = state.request.clone();
+                kinetic_server::receipt::seed(&mut turn_request.sampling);
+                let c = match answer(engine, state, &turn_request, &style, stop) {
+                    Ok(c) => c,
+                    Err(e) if e.is::<kinetic_server::RequestError>() => {
+                        state.messages.pop();
+                        println!("{}\n", style.dim(&e.to_string()));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                state
+                    .images
+                    .extend(state.pending.drain(..).map(|a| a.bytes));
+                state.pace.add(&c);
                 println!(
                     "\n\n{}\n",
-                    numbers(&style, &c, &pace, engine.context_length(), stopped(stop))
+                    numbers(
+                        &style,
+                        &c,
+                        &state.pace,
+                        engine.context_length(),
+                        stopped(stop)
+                    )
                 );
-                let input = Value::from(messages.clone());
-                messages.push(json!({"role": "assistant", "content": c.content}));
-                last = Some((input, request, c));
+                let input = Value::from(state.messages.clone());
+                state
+                    .messages
+                    .push(json!({"role": "assistant", "content": c.content}));
+                state.last = Some(LastAnswer::new(engine, input, turn_request, c));
                 continue;
             }
         };
         println!("{}\n", style.dim(&note));
     }
     Ok(None)
+}
+
+fn user_message(text: &str, images: usize) -> Value {
+    let content = if images == 0 {
+        json!(text)
+    } else {
+        let mut parts = vec![json!({"type": "image_url", "image_url": {"url": ""}}); images];
+        parts.push(json!({"type": "text", "text": text}));
+        parts.into()
+    };
+    json!({"role": "user", "content": content})
 }
 
 /// Adds `found`, if any, to the images waiting for the next message and
@@ -359,7 +491,15 @@ fn attach_to(
 }
 
 /// The mark beside the name, then the model and where it runs.
-fn header(style: &Style, name: &str, device: &str, context: usize, images: bool, think: bool) {
+fn header(
+    style: &Style,
+    name: &str,
+    backend: &str,
+    device: &str,
+    context: usize,
+    images: bool,
+    think: bool,
+) {
     let device = device.strip_prefix("the ").unwrap_or(device);
     println!();
     if style.color {
@@ -383,7 +523,17 @@ fn header(style: &Style, name: &str, device: &str, context: usize, images: bool,
         "
   {}  {}",
         style.bright(name),
-        style.dim(&format!("on {device}, {} context", tokens(context)))
+        style.dim(&format!(
+            "{backend} · {device}, {} context",
+            tokens(context)
+        ))
+    );
+    println!(
+        "  {}   {}   {}  {}",
+        style.accent("/model"),
+        style.accent("/backend"),
+        style.accent("/engine"),
+        style.dim("device and timings"),
     );
     if images {
         println!(
@@ -503,36 +653,148 @@ fn read(
 #[allow(clippy::too_many_arguments)]
 fn answer(
     engine: &Engine,
-    messages: &[Value],
-    images: &[Vec<u8>],
+    state: &Session,
     request: &Request,
-    think: bool,
     style: &Style,
-    raw: bool,
     stop: &AtomicBool,
 ) -> Result<Completion> {
-    let mut prompt = engine.chat_prompt(messages, &options(think))?;
-    prompt.images = images.to_vec();
+    let prompt = state.prompt(engine, &state.messages)?;
     let mut out = io::stdout().lock();
     writeln!(out)?;
+    const PREPARING: &str = "Preparing prompt...";
+    let mut pending =
+        style.cursor_control && columns().is_some_and(|width| width > PREPARING.len());
+    if pending {
+        write!(out, "{}", style.dim(PREPARING))?;
+        out.flush()?;
+    }
     let mut shown = Shown {
-        markdown: Markdown::new(style.color && !raw),
+        markdown: Markdown::new(style.color && !state.raw),
         ..Shown::default()
     };
+    let mut live = style.cursor_control.then(|| LiveRate {
+        width: columns().unwrap_or(0),
+        ..LiveRate::default()
+    });
+    let mut frame = Vec::new();
     let mut failed = None;
-    let c = engine.complete(&prompt, request, &mut |part, _| {
-        if let Err(e) = shown.show(&mut out, style, part) {
+    let completion = engine.complete(&prompt, request, &mut |part, tokens| {
+        let printed = (|| {
+            clear_pending(&mut out, &mut pending)?;
+            if let Some(live) = &mut live {
+                frame.clear();
+                shown.show(&mut frame, style, part)?;
+                live.write(&mut out, &frame, style, tokens)?;
+                out.flush()
+            } else {
+                shown.show(&mut out, style, part)
+            }
+        })();
+        if let Err(e) = printed {
             failed = Some(e);
             return false;
         }
         !stop.load(Ordering::Relaxed)
-    })?;
+    });
+    clear_pending(&mut out, &mut pending)?;
+    if let Some(live) = &mut live {
+        live.clear(&mut out)?;
+    }
+    out.flush()?;
+    let c = completion?;
     if let Some(e) = failed {
         return Err(e.into());
     }
     shown.end_reasoning(&mut out, style)?;
     shown.markdown.finish(&mut out)?;
     Ok(c)
+}
+
+/// Removes the transient status before streaming or returning an error.
+fn clear_pending(out: &mut impl Write, pending: &mut bool) -> io::Result<()> {
+    if std::mem::take(pending) {
+        out.write_all(b"\r\x1b[2K")?;
+    }
+    Ok(())
+}
+
+/// An ephemeral speed label follows the answer cursor. Clear it before
+/// the Markdown renderer rewrites a line or the final summary is printed.
+#[derive(Default)]
+struct LiveRate {
+    first: Option<(Instant, usize)>,
+    refreshed: Option<Instant>,
+    label: String,
+    width: usize,
+    column: usize,
+    visible: bool,
+}
+
+impl LiveRate {
+    fn write(
+        &mut self,
+        out: &mut impl Write,
+        frame: &[u8],
+        style: &Style,
+        tokens: usize,
+    ) -> io::Result<()> {
+        self.clear(out)?;
+        out.write_all(frame)?;
+        let now = Instant::now();
+        let (first, start_tokens) = *self.first.get_or_insert((now, tokens));
+        // Deltas may combine several tokens or finish with the same count.
+        // Measure from the first visible delta so prefill is excluded.
+        if tokens > start_tokens
+            && self
+                .refreshed
+                .is_none_or(|t| now - t >= Duration::from_millis(125))
+        {
+            let elapsed = (now - first).as_secs_f64();
+            if elapsed > 0.0 {
+                self.label = format!("  {:.1} tok/s", rate(tokens - start_tokens, elapsed));
+                self.width = columns().unwrap_or(0);
+                self.refreshed = Some(now);
+            }
+        }
+        self.advance(std::str::from_utf8(frame).expect("chat rendering is UTF-8"));
+        // Leave one spare cell to avoid entering a terminal's pending-wrap
+        // state. The label returns at the next wrap in narrow windows.
+        if !self.label.is_empty() && self.column + self.label.len() < self.width {
+            write!(out, "\x1b7{}\x1b8", style.dim(&self.label))?;
+            self.visible = true;
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, frame: &str) {
+        use unicode_width::UnicodeWidthChar;
+
+        let mut chars = frame.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\x1b' if chars.next() == Some('[') => {
+                    // Cursor-up, erase and SGR leave the column untouched.
+                    chars.find(|c| ('\x40'..='\x7e').contains(c));
+                }
+                '\r' | '\n' => self.column = 0,
+                '\t' => self.column = ((self.column / 8 + 1) * 8).min(self.width),
+                _ => {
+                    let cells = c.width().unwrap_or(0);
+                    if cells > 0 && self.column + cells > self.width {
+                        self.column = 0;
+                    }
+                    self.column += cells;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if std::mem::take(&mut self.visible) {
+            out.write_all(b"\x1b[K")?;
+        }
+        Ok(())
+    }
 }
 
 fn options(think: bool) -> Map<String, Value> {
@@ -691,19 +953,20 @@ impl Shown {
     }
 }
 
-/// The colours of the Kinetic mark, or none when stdout is not a terminal
-/// or `NO_COLOR` is set.
-#[derive(Clone, Copy)]
+/// The cursor controls and colours supported by the chat's output.
+#[derive(Clone, Copy, Default)]
 struct Style {
     color: bool,
+    cursor_control: bool,
 }
 
 impl Style {
     fn detect() -> Self {
+        let dumb = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+        let cursor_control = io::stdout().is_terminal() && !dumb && enable_escapes();
         Style {
-            color: io::stdout().is_terminal()
-                && std::env::var_os("NO_COLOR").is_none()
-                && enable_escapes(),
+            color: cursor_control && std::env::var_os("NO_COLOR").is_none(),
+            cursor_control,
         }
     }
 
@@ -921,7 +1184,7 @@ fn plain(engine: &Engine, gen: &GenArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{commands_for, help, is_command, tokens, Shown, Style, COMMANDS};
+    use super::{clear_pending, commands_for, help, is_command, tokens, Shown, Style, COMMANDS};
     use kinetic_server::Split;
 
     #[test]
@@ -961,8 +1224,31 @@ mod tests {
     }
 
     #[test]
+    fn live_speed_follows_wrapped_and_repainted_text() {
+        let mut live = super::LiveRate {
+            width: 6,
+            ..Default::default()
+        };
+        live.advance("\x1b[3;38;2;1;2;3mabcde");
+        assert_eq!(live.column, 5);
+        live.advance("好x");
+        assert_eq!(live.column, 3);
+        live.advance("\r\x1b[2A\x1b[Jtesting\n42");
+        assert_eq!(live.column, 2);
+    }
+
+    #[test]
+    fn preparing_status_is_erased_once() {
+        let mut out = Vec::new();
+        let mut pending = true;
+        clear_pending(&mut out, &mut pending).unwrap();
+        clear_pending(&mut out, &mut pending).unwrap();
+        assert_eq!(out, b"\r\x1b[2K");
+    }
+
+    #[test]
     fn leading_whitespace_is_held_back_once() {
-        let style = Style { color: false };
+        let style = Style::default();
         let mut out = Vec::new();
         let mut shown = Shown::default();
         for p in [part("", "\n\n"), part("", " Hi"), part("", "\n there")] {
@@ -973,7 +1259,7 @@ mod tests {
 
     #[test]
     fn reasoning_comes_first_and_apart() {
-        let style = Style { color: false };
+        let style = Style::default();
         let mut out = Vec::new();
         let mut shown = Shown::default();
         for p in [part("\nhmm", ""), part("", "\nYes.")] {

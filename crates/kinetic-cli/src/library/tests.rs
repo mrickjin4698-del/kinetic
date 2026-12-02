@@ -51,6 +51,23 @@ fn names(models: &[Local]) -> Vec<&str> {
 }
 
 #[test]
+fn discovers_ktc_models_and_recognizes_pooled_models_in_both_formats() {
+    let s = scratch("ktc");
+    let original = s.0.join("pooled.gguf");
+    gguf_with(&original, "qwen3", 7, &[("qwen3.pooling_type", 1)]);
+    let converted = s.0.join("pooled.KTC");
+    kinetic_ktc::convert_gguf(&original, &converted, &Default::default()).unwrap();
+    let models = in_folder(&s.0);
+    assert_eq!(models.len(), 2);
+    assert!(models.iter().any(|m| m.path == converted));
+    for model in models {
+        let header = model.header.unwrap();
+        assert!(header.embedding);
+        assert_eq!(header.arch, "qwen3");
+    }
+}
+
+#[test]
 fn names_repositories_and_their_quants() {
     let s = scratch("repos");
     let repo = s.0.join("lmstudio-community").join("Qwen3-4B-GGUF");

@@ -26,7 +26,7 @@ pub fn answer(
     }
     let c = stream(engine, &messages, &request, Some(device))?;
     if let Some(file) = receipt {
-        crate::receipt::save(engine, messages.into(), &request, &c, Some(file))?;
+        crate::receipt::save(engine.receipts(), messages.into(), &request, &c, Some(file))?;
         eprintln!("[receipt written to {}]", file.display());
     }
     Ok(())
