@@ -158,7 +158,9 @@ impl DeltaState {
         prompt: Rc<DeltaPromptScratch>,
     ) -> Result<Self> {
         if shape.conv_taps != 4 {
-            return Err(Error::Shape("shared delta prompt requires a four-tap convolution".into()));
+            return Err(Error::Shape(
+                "shared delta prompt requires a four-tap convolution".into(),
+            ));
         }
         let mut state = Self::new(device, shape, decode_rows)?;
         state.prompt = Some(prompt);
@@ -166,7 +168,10 @@ impl DeltaState {
     }
 
     fn journal(&self) -> Journal<'_> {
-        Journal { data: &self.journal, slots: self.rows }
+        Journal {
+            data: &self.journal,
+            slots: self.rows,
+        }
     }
 
     /// The per-head matrices, `head_v_dim` rows of `head_k_dim` each.
@@ -228,7 +233,8 @@ impl DeltaState {
     }
 
     fn check(&self, shape: &DeltaShape, rows: usize, journal: Journal<'_>) -> Result<()> {
-        self.ring.check(rows.min(self.rows), shape.channels(), shape.conv_taps)?;
+        self.ring
+            .check(rows.min(self.rows), shape.channels(), shape.conv_taps)?;
         let state = shape.n_v_heads * shape.head_v_dim * shape.head_k_dim;
         if self.state.len() == state
             && rows <= journal.slots
@@ -276,9 +282,15 @@ impl Kernels {
     ) -> Result<()> {
         shape.check()?;
         let rows = batch.rows();
-        let prompt = state.prompt.as_deref().filter(|_| commands.prompt() && rows > state.rows);
+        let prompt = state
+            .prompt
+            .as_deref()
+            .filter(|_| commands.prompt() && rows > state.rows);
         let journal = match prompt {
-            Some(scratch) => Journal { data: &scratch.journal, slots: scratch.rows },
+            Some(scratch) => Journal {
+                data: &scratch.journal,
+                slots: scratch.rows,
+            },
             None => state.journal(),
         };
         state.check(shape, rows, journal)?;
@@ -307,7 +319,10 @@ impl Kernels {
                 .delta_conv_4
                 .as_ref()
                 .filter(|_| {
-                    state.committed_tail_only && shape.conv_taps == 4 && commands.prompt() && rows > 64
+                    state.committed_tail_only
+                        && shape.conv_taps == 4
+                        && commands.prompt()
+                        && rows > 64
                 })
                 .unwrap_or(&self.delta_conv);
             (conv, None)
@@ -348,8 +363,16 @@ impl Kernels {
                 commands.dispatch(
                     tail,
                     &[b, proj.allocation(), state.ring.data().allocation()],
-                    &[channels as u32, shape.proj_len() as u32, state.ring.slots() as u32],
-                    [channels.div_ceil(256) as u32, (shape.conv_taps - 1) as u32, 1],
+                    &[
+                        channels as u32,
+                        shape.proj_len() as u32,
+                        state.ring.slots() as u32,
+                    ],
+                    [
+                        channels.div_ceil(256) as u32,
+                        (shape.conv_taps - 1) as u32,
+                        1,
+                    ],
                 );
             }
             self.record_rule(shape, state, journal, rec, false, batch, commands);

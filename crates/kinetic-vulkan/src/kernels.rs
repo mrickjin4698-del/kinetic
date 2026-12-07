@@ -580,9 +580,9 @@ impl Kernels {
         #[cfg(not(metal_driver))]
         {
             self.attend_256_planar_mixed.is_some()
-                && self.attend_256_planar.as_ref().is_some_and(
-                    |(_, _, rows)| *rows == crate::cooperative_matrix2::FLASH_QUERY_ROWS,
-                )
+                && self.attend_256_planar.as_ref().is_some_and(|(_, _, rows)| {
+                    *rows == crate::cooperative_matrix2::FLASH_QUERY_ROWS
+                })
         }
     }
 

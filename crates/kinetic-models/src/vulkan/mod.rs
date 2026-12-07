@@ -366,7 +366,11 @@ impl<'m> VulkanModel<'m> {
                         _ => false,
                     }
             });
-        let mut ropes = RopeTables::new(if wide_prompt { PROMPT_WIDE } else { prompt_batch });
+        let mut ropes = RopeTables::new(if wide_prompt {
+            PROMPT_WIDE
+        } else {
+            prompt_batch
+        });
         let network = model
             .network
             .as_ref()

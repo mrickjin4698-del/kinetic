@@ -617,7 +617,9 @@ fn commands_publish_writes_across_graphs_and_submits() {
         let sum_a = DeviceBuffer::<u32>::new(dev, 1).unwrap();
         let sum_b = DeviceBuffer::<u32>::new(dev, 1).unwrap();
         let mut upload = HostBuffer::<u8>::new(dev, 16).unwrap();
-        upload.as_mut_slice().copy_from_slice(&[2, 0, 0, 0].repeat(4));
+        upload
+            .as_mut_slice()
+            .copy_from_slice(&[2, 0, 0, 0].repeat(4));
         let result = HostBuffer::<u32>::new_readback(dev, 2).unwrap();
 
         let mut first = Commands::new(dev).unwrap();
