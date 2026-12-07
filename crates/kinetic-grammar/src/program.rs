@@ -47,12 +47,49 @@ impl ByteSet {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Program {
     pub elems: Vec<Elem>,
     /// Where each alternative of each rule starts in `elems`.
     pub rules: Vec<Vec<u32>>,
     pub sets: Vec<ByteSet>,
     pub root: u32,
+}
+
+impl Program {
+    pub(crate) fn either(&self, other: &Self) -> Result<Self, Error> {
+        if self.elems.len() + other.elems.len() + 4 > MAX_ELEMS {
+            return Err(Error::TooLarge);
+        }
+        let mut result = self.clone();
+        let elem_offset = self.elems.len() as u32;
+        let rule_offset = self.rules.len() as u32;
+        let set_offset = self.sets.len() as u32;
+        result
+            .elems
+            .extend(other.elems.iter().map(|elem| match elem {
+                Elem::Bytes(index) => Elem::Bytes(set_offset + index),
+                Elem::Rule(index) => Elem::Rule(rule_offset + index),
+                Elem::End => Elem::End,
+            }));
+        result.rules.extend(
+            other
+                .rules
+                .iter()
+                .map(|starts| starts.iter().map(|start| elem_offset + start).collect()),
+        );
+        result.sets.extend_from_slice(&other.sets);
+        let start = result.elems.len() as u32;
+        result.elems.extend([
+            Elem::Rule(self.root),
+            Elem::End,
+            Elem::Rule(rule_offset + other.root),
+            Elem::End,
+        ]);
+        result.root = result.rules.len() as u32;
+        result.rules.push(vec![start, start + 2]);
+        Ok(result)
+    }
 }
 
 pub(crate) fn compile(ast: &Ast) -> Result<Program, Error> {

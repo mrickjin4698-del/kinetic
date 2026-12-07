@@ -25,6 +25,8 @@ mod model_info;
 mod ollama;
 pub mod receipt;
 mod rerank;
+mod response_store;
+mod responses;
 mod sequence;
 mod server;
 mod template;
@@ -44,7 +46,9 @@ pub use kinetic_models::speculative::{Logprobs, Sampler, Sampling, TokenLogprob}
 pub use model_info::ModelInfo;
 pub use receipt::{Receipt, Receipts};
 pub use sequence::PREFILL_GRID;
-pub use server::{serve, serve_embeddings, serve_embeddings_with, serve_with, Options};
+pub use server::{
+    serve, serve_embeddings, serve_embeddings_with, serve_with, serve_with_response_store, Options,
+};
 pub use text::Split;
 pub use tool_calls::ToolCall;
 #[cfg(feature = "vulkan")]

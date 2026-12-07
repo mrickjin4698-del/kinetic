@@ -8,6 +8,8 @@ Any OpenAI client works: point its base URL there and give any API key.
 | `/v1/health` | GET | every model |
 | `/v1/models` | GET | every model |
 | `/v1/chat/completions` | POST | text models |
+| `/v1/responses` | POST | text models |
+| `/v1/responses/input_tokens` | POST | text models |
 | `/v1/completions` | POST | text models |
 | `/v1/embeddings` | POST | embedding models |
 | `/v1/rerank` (or `/v1/reranking`) | POST | ranking models |
@@ -247,6 +249,50 @@ fetches nothing.
   {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
 ]}
 ```
+
+## Responses
+
+Use `POST /v1/responses` for a text model with an OpenAI [Responses](https://www.openresponses.org/reference) client.
+
+```sh
+curl http://127.0.0.1:8080/v1/responses -H 'Content-Type: application/json' -d '{
+  "model": "model",
+  "input": "Name the capital of France.",
+  "max_output_tokens": 32,
+  "store": false
+}'
+```
+
+`input` can also contain message items and earlier function calls and results. When keeping history on the client, send it with each request. Function tools use the flat Responses shape. Include the original `function_call` item before its `function_call_output` with the same `call_id`. `tool_choice` supports `auto`, `none`, `required` and a named function. The model's chat template determines which function calls it can generate.
+
+Set `stream: true` for named SSE events. The terminal event contains the complete `output` and `usage`. Reaching the generation token limit returns an `incomplete` response. Function arguments are emitted once the engine has parsed each call. `text.format` supports text, JSON objects and JSON Schema. With automatic tool choice, the model can emit a function call or text that follows the requested format.
+
+Send the same input, `previous_response_id`, instructions and tools to `POST /v1/responses/input_tokens` to count the expanded prompt after rendering the model's template. This includes tokens for inline images when an image projector is loaded.
+
+### Stored responses
+
+Start a text server with a SQLite file to enable storage.
+
+```sh
+kinetic serve model.gguf --responses-store responses.sqlite3
+```
+
+With a store configured, Responses defaults to `store: true`. Read back a stored response with `GET /v1/responses/{id}`. Send its ID as `previous_response_id` with just the new `input`. An earlier response can be the starting point for multiple branches. The new request supplies any top-level `instructions` and tool definitions for that turn. When a stored response made a function call, send just its `function_call_output` with the original `call_id`.
+
+Completed and incomplete responses are saved before the terminal event or JSON reply. Restart the server with the same database file to retrieve or continue them. Unknown or unstored IDs return 404. `store: false` can read stored history and leaves its own response ephemeral. With no database configured, clients keep their own history. Function execution stays with the client.
+
+### Responses prefill
+
+Send a text draft to `POST /v1/responses/prefill` with the same `previous_response_id`, instructions and tools as the next request.
+
+```sh
+curl http://127.0.0.1:8080/v1/responses/prefill -H 'Content-Type: application/json' -d '{
+  "previous_response_id": "resp_ID",
+  "input": "Use the report above to find the next"
+}'
+```
+
+This uses the same Zero Wait path as [chat prefill](#prefill). The response reports `cached_tokens` and the subsequent generation reports reused tokens in `usage.input_tokens_details.cached_tokens`. Drafts neither generate nor store a response. `--off zero-wait` disables draft prefill.
 
 ## Prefill
 

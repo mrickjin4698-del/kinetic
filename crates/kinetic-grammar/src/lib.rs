@@ -101,6 +101,13 @@ impl Grammar {
             .expect("the JSON grammar compiles")
     }
 
+    /// Accepts text matching either compiled grammar. Each branch keeps its own rules.
+    pub fn either(&self, other: &Self) -> Result<Self, Error> {
+        Ok(Self {
+            program: self.program.either(&other.program)?,
+        })
+    }
+
     /// Whether the whole of `text` matches.
     pub fn matches(&self, text: &str) -> bool {
         let mut dfa = Dfa::new(&self.program);
@@ -131,4 +138,25 @@ impl Grammar {
 /// or a newline with indentation between tokens.
 pub fn json_schema_to_gbnf(schema: &serde_json::Value) -> Result<String, Error> {
     schema::to_gbnf(schema)
+}
+
+#[cfg(test)]
+#[test]
+fn either_keeps_rules_and_byte_sets_separate() {
+    let left = Grammar::parse(
+        r#"root ::= "<" part ">"
+part ::= [a-c]+"#,
+    )
+    .unwrap();
+    let right = Grammar::parse(
+        r#"root ::= "[" part "]"
+part ::= [1-3]+"#,
+    )
+    .unwrap();
+    let either = left.either(&right).unwrap();
+    assert!(either.matches("<ab>"));
+    assert!(either.matches("[13]"));
+    assert!(!either.matches("<13>"));
+    assert!(!either.matches("[ab]"));
+    assert!(!either.matches("<ab>[13]"));
 }

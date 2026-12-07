@@ -253,6 +253,7 @@ kinetic serve Qwen3.5-4B-Q4_K_M.gguf --mmproj Qwen3.5-4B-mmproj-F16.gguf
 | `--mmproj <FILE>` | vision projector of a multimodal model, so requests may carry images |
 | `--alias <NAME>` | model name the API reports [default: the file's name] |
 | `--api-key <KEY>` | require `Authorization: Bearer <KEY>` (or `X-Api-Key: <KEY>`) on every route but `/health`; others get 401 |
+| `--responses-store <FILE>` | SQLite database for stored Responses and `previous_response_id` on text servers |
 
 and the [runtime options](#runtime-options). The start-up line names the
 model, the device and the address:
