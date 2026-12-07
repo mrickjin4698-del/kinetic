@@ -10,6 +10,8 @@ use crate::base64;
 use crate::engine::{Completion, Request};
 use crate::{Sampling, ToolCall};
 
+pub(crate) mod responses;
+
 /// A failed request, answered with an OpenAI-shaped error body.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApiError {

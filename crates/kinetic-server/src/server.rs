@@ -4,6 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,9 +15,10 @@ use crate::api::{self, ApiError, ChatRequest, Common, CompletionRequest, Meta};
 use crate::embeddings::{self, Embeddings};
 use crate::engine::{Completion, Engine, Prompt, Request, RequestError};
 use crate::http::{self, Head, ReadError, Status};
+use crate::response_store::ResponseStore;
 use crate::text::Split;
 use crate::Logprobs;
-use crate::{llama, logprobs, ollama, receipt};
+use crate::{llama, logprobs, ollama, receipt, responses};
 
 /// Time a client has to send its whole request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,11 +43,32 @@ pub fn serve(engine: &Engine, listener: TcpListener) {
 
 /// [`serve`] with `options`.
 pub fn serve_with(engine: &Engine, listener: TcpListener, options: &Options) {
+    serve_text(engine, listener, options, None);
+}
+
+/// [`serve_with`] with durable Responses support backed by a SQLite file.
+pub fn serve_with_response_store(
+    engine: &Engine,
+    listener: TcpListener,
+    options: &Options,
+    path: &Path,
+) -> io::Result<()> {
+    let store = ResponseStore::open(path).map_err(io::Error::other)?;
+    serve_text(engine, listener, options, Some(&store));
+    Ok(())
+}
+
+fn serve_text(
+    engine: &Engine,
+    listener: TcpListener,
+    options: &Options,
+    store: Option<&ResponseStore>,
+) {
     let serving = AtomicBool::new(true);
     std::thread::scope(|scope| {
         scope.spawn(|| engine.settle_while_idle(|| serving.load(Ordering::Acquire)));
         serve_routes(listener, options, &|head, body, out| {
-            route(engine, head, body, out)
+            route(engine, store, head, body, out)
         });
         serving.store(false, Ordering::Release);
         engine.wake();
@@ -177,7 +200,13 @@ fn refuse(out: &mut impl Write, Status(status, message): Status) {
     );
 }
 
-fn route(engine: &Engine, head: &Head, body: &[u8], out: &mut impl Write) -> Result<(), ApiError> {
+fn route(
+    engine: &Engine,
+    store: Option<&ResponseStore>,
+    head: &Head,
+    body: &[u8],
+    out: &mut impl Write,
+) -> Result<(), ApiError> {
     if ollama::handles(&head.path) {
         ollama::route(engine, head, body, out);
         return Ok(());
@@ -213,20 +242,38 @@ fn route(engine: &Engine, head: &Head, body: &[u8], out: &mut impl Write) -> Res
             expect(head, "POST")?;
             chat(engine, parse(head, body)?, out)
         }
+        "/responses" => {
+            expect(head, "POST")?;
+            responses::generate(engine, store, parse(head, body)?, out)
+        }
+        "/responses/input_tokens" => {
+            expect(head, "POST")?;
+            responses::count_input_tokens(engine, store, parse(head, body)?, out)
+        }
+        "/responses/prefill" => {
+            expect(head, "POST")?;
+            responses::prefill(engine, store, parse(head, body)?, out)
+        }
         "/completions" => {
             expect(head, "POST")?;
             completion(engine, parse(head, body)?, out)
         }
         "/prefill" => {
             expect(head, "POST")?;
-            prefill(engine, parse(head, body)?, out)
+            prefill_chat(engine, &parse(head, body)?, out)
         }
         "/embeddings" | "/rerank" | "/reranking" => Err(ApiError::invalid(format!(
             "{} generates text; serve an embedding or ranking model for {}",
             engine.name(),
             head.path
         ))),
-        _ => Err(not_found(head)),
+        path => match path.strip_prefix("/responses/") {
+            Some(id) if !id.is_empty() && !id.contains('/') => {
+                expect(head, "GET")?;
+                responses::retrieve(store, id, out)
+            }
+            _ => Err(not_found(head)),
+        },
     }
 }
 
@@ -277,17 +324,14 @@ pub(crate) fn parse<T: DeserializeOwned>(head: &Head, body: &[u8]) -> Result<T, 
     serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))
 }
 
-fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), ApiError> {
+pub(crate) fn prepare_chat(
+    engine: &Engine,
+    req: &ChatRequest,
+) -> Result<(Prompt, Request), ApiError> {
     api::validate_messages(&req.messages)?;
     let mut request = req.common.request(engine.default_sampling())?;
-    let log = req.common.logprobs()?.map(Logprobs::new);
-    let piece = |id| engine.tokenizer().piece(id);
-    let mut options = req.chat_template_kwargs.clone().unwrap_or_default();
-    if let Some(tools) = req.tools()? {
-        options.insert("tools".into(), tools.into());
-    }
     let mut prompt = engine
-        .chat_prompt(&req.messages, &options)
+        .chat_prompt(&req.messages, &chat_options(req)?)
         .map_err(invalid)?;
     prompt.images = api::images(&req.messages)?;
     if req.forces_call() && !prompt.tools.is_empty() {
@@ -302,6 +346,21 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
         request.grammar = Some(std::sync::Arc::new(grammar));
     }
     prepare_receipt(engine, &req.common, &mut request, &prompt)?;
+    Ok((prompt, request))
+}
+
+fn chat_options(req: &ChatRequest) -> Result<Map<String, Value>, ApiError> {
+    let mut options = req.chat_template_kwargs.clone().unwrap_or_default();
+    if let Some(tools) = req.tools()? {
+        options.insert("tools".into(), tools.into());
+    }
+    Ok(options)
+}
+
+fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), ApiError> {
+    let (prompt, request) = prepare_chat(engine, &req)?;
+    let log = req.common.logprobs()?.map(Logprobs::new);
+    let piece = |id| engine.tokenizer().piece(id);
     let input = || Value::from(req.messages.clone());
     let id = new_id("chatcmpl");
     let meta = Meta {
@@ -376,16 +435,21 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
 /// Zero Wait: runs a chat request still being written ahead, so the real
 /// one answers sooner; it waits until that is done or a newer draft or a
 /// request comes in.
-fn prefill(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), ApiError> {
+pub(crate) fn prefill_chat(
+    engine: &Engine,
+    req: &ChatRequest,
+    out: &mut impl Write,
+) -> Result<(), ApiError> {
     api::validate_messages(&req.messages)?;
-    let mut options = req.chat_template_kwargs.clone().unwrap_or_default();
-    if let Some(tools) = req.tools()? {
-        options.insert("tools".into(), tools.into());
-    }
-    let prompt = engine
-        .draft_prompt(&req.messages, &options)
-        .map_err(invalid)?;
-    let cached = engine.prefill(&prompt);
+    let options = chat_options(req)?;
+    let cached = if api::images(&req.messages)?.is_empty() {
+        let prompt = engine
+            .draft_prompt(&req.messages, &options)
+            .map_err(invalid)?;
+        engine.prefill(&prompt)
+    } else {
+        0
+    };
     send_json(out, &json!({"object": "prefill", "cached_tokens": cached}))
 }
 
@@ -518,19 +582,34 @@ impl<'w, W: Write> Events<'w, W> {
 
     /// Sends one event; false once the client is gone.
     pub(crate) fn send(&mut self, data: &Value) -> bool {
+        self.send_event(None, data)
+    }
+
+    pub(crate) fn send_named(&mut self, name: &str, data: &Value) -> bool {
+        self.send_event(Some(name), data)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn send_event(&mut self, name: Option<&str>, data: &Value) -> bool {
         if self.open {
-            self.open = self.try_send(data).is_ok();
+            self.open = self.try_send(name, data).is_ok();
         }
         self.open
     }
 
-    fn try_send(&mut self, data: &Value) -> io::Result<()> {
+    fn try_send(&mut self, name: Option<&str>, data: &Value) -> io::Result<()> {
         if !self.started {
             self.started = true;
             http::write_event_stream_head(self.out)?;
             if let Some(opening) = self.opening.take() {
                 http::write_event(self.out, &opening.to_string())?;
             }
+        }
+        if let Some(name) = name {
+            writeln!(self.out, "event: {name}")?;
         }
         http::write_event(self.out, &data.to_string())
     }
@@ -546,7 +625,7 @@ fn finish_stream<W: Write>(mut events: Events<W>, usage: Option<Value>) {
     }
 }
 
-fn invalid(e: RequestError) -> ApiError {
+pub(crate) fn invalid(e: RequestError) -> ApiError {
     ApiError::invalid(e.0)
 }
 
@@ -565,7 +644,7 @@ fn send_error(out: &mut impl Write, e: &ApiError) -> io::Result<()> {
     )
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -576,8 +655,12 @@ fn call_ids(c: &Completion) -> Vec<String> {
 }
 
 fn new_id(prefix: &str) -> String {
-    let n = RandomState::new().hash_one(Instant::now());
+    let n = id_nonce();
     format!("{prefix}-{n:016x}")
+}
+
+pub(crate) fn id_nonce() -> u64 {
+    RandomState::new().hash_one(Instant::now())
 }
 
 #[cfg(test)]

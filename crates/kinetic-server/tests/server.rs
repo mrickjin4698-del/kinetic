@@ -70,6 +70,198 @@ fn question(q: &str) -> Value {
     json!({"model": "any", "messages": [{"role": "user", "content": q}], "temperature": 0, "max_tokens": 40})
 }
 
+fn responses(body: Value) -> Value {
+    post("/v1/responses", body).unwrap().into_json().unwrap()
+}
+
+fn responses_stream(mut body: Value) -> Vec<Value> {
+    body["stream"] = json!(true);
+    let response = post("/v1/responses", body).unwrap();
+    assert_eq!(response.content_type(), "text/event-stream");
+    let text = response.into_string().unwrap();
+    let events: Vec<Value> = text
+        .trim_end()
+        .split("\n\n")
+        .map(|frame| {
+            let (event, payload) = frame.split_once('\n').unwrap();
+            let data: Value =
+                serde_json::from_str(payload.strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(event.strip_prefix("event: ").unwrap(), data["type"]);
+            data
+        })
+        .collect();
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], i);
+    }
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.in_progress");
+    events
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn responses_text_streaming_and_input_count() {
+    let body = json!({
+        "input": "What is the capital of France? Answer in one word.",
+        "store": false, "temperature": 0, "max_output_tokens": 36,
+    });
+    let count: Value = post("/v1/responses/input_tokens", body.clone())
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let plain = responses(body.clone());
+    assert_eq!(plain["status"], "completed", "{plain}");
+    assert_eq!(count["object"], "response.input_tokens");
+    assert_eq!(count["input_tokens"], plain["usage"]["input_tokens"]);
+    assert!(count["input_tokens"].as_u64().unwrap() > 0);
+    let expected = plain["output"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(expected.contains("Paris"), "{plain}");
+    let events = responses_stream(body);
+    let text: String = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_text.delta")
+        .map(|event| event["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, expected);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["id"], events[0]["response"]["id"]);
+    assert_eq!(
+        terminal["response"]["output"][0]["content"][0]["text"],
+        text
+    );
+    assert_eq!(
+        terminal["response"]["usage"]["input_tokens"],
+        count["input_tokens"]
+    );
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn responses_tools_round_trip() {
+    let user =
+        json!({"role": "user", "content": "What is the weather in Paris? Quote the tool result."});
+    let mut tool = weather_tool()["function"].clone();
+    tool["type"] = json!("function");
+    let events = responses_stream(json!({
+        "input": [user.clone()], "tools": [tool.clone()], "temperature": 0,
+        "tool_choice": {"type": "function", "name": "get_weather"},
+        "parallel_tool_calls": false, "max_output_tokens": 120,
+    }));
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed", "{terminal}");
+    let call = terminal["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["name"], "get_weather");
+    let arguments: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+    assert!(arguments["city"].is_string(), "{call}");
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "response.function_call_arguments.delta")
+        .unwrap();
+    assert_eq!(delta["item_id"], call["id"]);
+    assert_eq!(delta["delta"], call["arguments"]);
+    let done = events
+        .iter()
+        .find(|event| event["type"] == "response.function_call_arguments.done")
+        .unwrap();
+    assert_eq!(done["item_id"], call["id"]);
+    assert_eq!(done["arguments"], call["arguments"]);
+    let added = events
+        .iter()
+        .find(|event| {
+            event["type"] == "response.output_item.added"
+                && event["item"]["type"] == "function_call"
+        })
+        .unwrap();
+    assert_eq!(added["item"]["call_id"], call["call_id"]);
+
+    let body = json!({
+        "input": [user, call, {"type": "function_call_output", "call_id": call["call_id"],
+                   "output": "Today the sky is chartreuse."}],
+        "tools": [tool], "tool_choice": "none", "temperature": 0, "max_output_tokens": 64,
+    });
+    let count: Value = post("/v1/responses/input_tokens", body.clone())
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let r = responses(body);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["usage"]["input_tokens"], count["input_tokens"]);
+    assert!(
+        r["output"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("chartreuse"),
+        "{r}"
+    );
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn responses_auto_tools_with_structured_text() {
+    let user = json!({
+        "role": "user",
+        "content": "Look up the weather in Paris by calling get_weather. After getting the result, return a JSON object with a weather key."
+    });
+    let mut tool = weather_tool()["function"].clone();
+    tool["type"] = json!("function");
+    let mut body = json!({
+        "input": [user.clone()], "tools": [tool], "tool_choice": "auto", "temperature": 0,
+        "parallel_tool_calls": false,
+        "text": {"format": {"type": "json_schema", "name": "weather",
+            "schema": {"type": "object", "properties": {"weather": {"type": "string"}},
+                       "required": ["weather"], "additionalProperties": false}}},
+        "max_output_tokens": 120,
+    });
+    let first = responses(body.clone());
+    assert_eq!(first["status"], "completed", "{first}");
+    let call = first["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("structured text must leave room for the model to choose a tool");
+    assert_eq!(call["name"], "get_weather");
+    body["input"] = json!([user, call, {"type": "function_call_output", "call_id": call["call_id"],
+        "output": "Clear skies."}]);
+    let second = responses(body);
+    assert_eq!(second["status"], "completed", "{second}");
+    assert_eq!(second["output"][0]["type"], "message", "{second}");
+    let text = second["output"][0]["content"][0]["text"].as_str().unwrap();
+    let answer: Value = serde_json::from_str(text).unwrap();
+    assert!(
+        answer["weather"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("clear"),
+        "{second}"
+    );
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn responses_reports_output_limit() {
+    let events = responses_stream(json!({
+        "input": "Write a long paragraph explaining how lakes freeze.",
+        "temperature": 0, "max_output_tokens": 1,
+    }));
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.incomplete", "{terminal}");
+    assert_eq!(terminal["response"]["status"], "incomplete");
+    assert_eq!(
+        terminal["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(terminal["response"]["usage"]["output_tokens"], 1);
+}
+
 #[test]
 #[ignore = "needs KINETIC_TEST_GGUF"]
 fn health_and_models() {

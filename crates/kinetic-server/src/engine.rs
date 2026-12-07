@@ -827,6 +827,13 @@ impl Engine<'_> {
         ids
     }
 
+    /// Counts the tokens as generation sees them, including image rows.
+    pub(crate) fn count_prompt_tokens(&self, prompt: &Prompt) -> Result<usize, RequestError> {
+        let mut ids = self.encode(&prompt.text);
+        self.place_images(&prompt.images, &mut ids)?;
+        Ok(ids.len())
+    }
+
     /// Encodes `images` and widens each placeholder token in `ids` to one
     /// per image row.
     fn place_images(

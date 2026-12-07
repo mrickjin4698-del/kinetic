@@ -132,6 +132,9 @@ enum Command {
         /// Require `Authorization: Bearer KEY` on every route but /health
         #[arg(long, value_name = "KEY")]
         api_key: Option<String>,
+        /// SQLite file for stored /v1/responses and previous_response_id
+        #[arg(long, value_name = "FILE")]
+        responses_store: Option<PathBuf>,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
@@ -735,6 +738,7 @@ fn run(cli: Cli) -> Result<()> {
             parallel,
             alias,
             api_key,
+            responses_store,
             runtime,
         } => {
             signals::exit_on_stop();
@@ -773,7 +777,14 @@ fn run(cli: Cli) -> Result<()> {
                 |engine, device, technologies| {
                     let listener = listen(engine.name(), device)?;
                     eprintln!("Speed technologies {technologies}");
-                    kinetic_server::serve_with(engine, listener, &options);
+                    if let Some(path) = responses_store.as_deref() {
+                        kinetic_server::serve_with_response_store(engine, listener, &options, path)
+                            .map_err(|error| {
+                                format!("cannot open Responses store {}: {error}", path.display())
+                            })?;
+                    } else {
+                        kinetic_server::serve_with(engine, listener, &options);
+                    }
                     Ok(())
                 },
             )
