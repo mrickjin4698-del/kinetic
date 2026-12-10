@@ -193,6 +193,8 @@ pub struct VulkanState {
     /// Host copies of recurrent layers at earlier lengths, for the warm
     /// cache; see [`Model::mark`].
     marks: Vec<Mark>,
+    /// The last mark came from the current live buffers on this device.
+    mark_is_live: bool,
 }
 
 impl VulkanState {
@@ -614,11 +616,13 @@ impl<'m> VulkanModel<'m> {
             replay,
             layers,
             marks: Vec::new(),
+            mark_is_live: false,
         })
     }
 
     /// Empties `state` for a new sequence, keeping its buffers.
     pub fn reset(&self, state: &mut VulkanState) -> kinetic_vulkan::Result<()> {
+        state.mark_is_live = false;
         // A new sequence overwrites its KV cache and convolution slots
         // before reading them. Only the recurrent matrices need clearing.
         let recurrent = state.layers.iter_mut().filter_map(|layer| match layer {
@@ -1062,6 +1066,7 @@ impl<'m> VulkanModel<'m> {
     /// return to any point after it. At most [`MAX_BATCH`] tokens may run
     /// between the two.
     pub fn checkpoint(&self, state: &mut VulkanState) -> kinetic_vulkan::Result<()> {
+        state.mark_is_live = false;
         if let Some(start) = state.checkpoint {
             self.rollback(state, state.pos - start)?;
         }
@@ -1118,6 +1123,7 @@ impl<'m> VulkanModel<'m> {
         read_hidden: bool,
     ) -> kinetic_vulkan::Result<Output> {
         self.check(state, tokens)?;
+        state.mark_is_live = false;
         let (d, vocab) = (self.n_embd, self.n_vocab());
         let mut out = Output {
             greedy: Vec::new(),

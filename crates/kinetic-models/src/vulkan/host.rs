@@ -110,11 +110,19 @@ impl VulkanModel<'_> {
     /// so [`VulkanModel::device_state`] gives the same state back.
     pub fn host_state(&self, model: &Model, state: &VulkanState) -> R<State> {
         assert!(state.checkpoint.is_none(), "host copy inside a checkpoint");
-        let mut host = model.new_state();
-        host.pos = state.pos;
-        let layers = self.slot_layers().zip(&state.layers).zip(&mut host.layers);
+        let layers = self.slot_layers().zip(&state.layers).zip(&model.layers);
+        let mark = state
+            .marks
+            .last()
+            .filter(|m| state.mark_is_live && m.pos == state.pos);
         let mut transfer = self.gpu.snapshots.borrow_mut();
-        for ((layer, s), hs) in layers {
+        let mut snapshot = Vec::with_capacity(model.layers.len());
+        for (i, ((layer, s), host)) in layers.enumerate() {
+            if let Some(saved) = mark.and_then(|m| m.layers[i].as_ref()) {
+                snapshot.push(saved.clone());
+                continue;
+            }
+            let mut hs = host.mixer.new_state();
             for (dst, src) in
                 hs.buffers_mut()
                     .into_iter()
@@ -122,9 +130,9 @@ impl VulkanModel<'_> {
             {
                 *dst = src;
             }
+            snapshot.push(hs);
         }
-        host.marks = state.marks.clone();
-        Ok(host)
+        Ok(State::from_layers(state.pos, snapshot, state.marks.clone()))
     }
 
     /// A new device state holding `state`, the host form of one this model
@@ -138,6 +146,8 @@ impl VulkanModel<'_> {
     /// [`VulkanModel::device_state`] into the buffers of `dev`, a state of
     /// this model whose contents it replaces.
     pub fn load_state(&self, dev: &mut VulkanState, state: &State) -> R<()> {
+        // An imported mark may have different values at the same length.
+        dev.mark_is_live = false;
         dev.pos = state.pos;
         dev.checkpoint = None;
         let layers = self.slot_layers().zip(&mut dev.layers).zip(&state.layers);
@@ -178,6 +188,7 @@ impl VulkanModel<'_> {
             pos: state.pos,
             layers: layers.into(),
         });
+        state.mark_is_live = state.checkpoint.is_none();
         Ok(())
     }
 }
@@ -238,10 +249,76 @@ impl Runner for VulkanRunner<'_, '_> {
 #[cfg(test)]
 mod tests {
     use half::f16;
+    use kinetic_gguf::GgufFile;
     use kinetic_vulkan::{AttentionGate, AttentionShape, Device};
 
     use super::*;
+    use crate::blocks::MixerState;
     use crate::device_state::slots_to_window;
+
+    fn same_buffers(a: &MixerState, b: &MixerState) -> bool {
+        let (a, b) = (a.buffers(), b.buffers());
+        a.len() == b.len()
+            && a.into_iter().zip(b).all(|(a, b)| {
+                a.iter()
+                    .map(|x| x.to_bits())
+                    .eq(b.iter().map(|x| x.to_bits()))
+            })
+    }
+
+    #[test]
+    #[ignore = "needs KINETIC_TEST_GGUF with marked layers and a Vulkan device"]
+    fn host_capture_uses_only_marks_from_the_live_device_state() {
+        let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+        let file = GgufFile::open(&path).unwrap();
+        let model = crate::load(&file).unwrap();
+        let gpu = VulkanModel::load(&model, 32, true).unwrap();
+        let mut state = gpu.new_state().unwrap();
+        gpu.run_greedy(&mut state, &[1, 7, 10, 23], false).unwrap();
+        gpu.mark(&model, &mut state).unwrap();
+        assert!(state.mark_is_live);
+        let marked = gpu.host_state(&model, &state).unwrap();
+
+        let check = |actual: &State, expected: &State| {
+            assert_eq!(actual.pos, expected.pos);
+            assert_eq!(actual.layers.len(), expected.layers.len());
+            for (i, (a, b)) in actual.layers.iter().zip(&expected.layers).enumerate() {
+                assert!(same_buffers(a, b), "layer {i} differs");
+            }
+        };
+        // Force a full capture without changing the device buffers.
+        state.mark_is_live = false;
+        check(&marked, &gpu.host_state(&model, &state).unwrap());
+        state.mark_is_live = true;
+
+        let mut other = gpu.new_state().unwrap();
+        gpu.run_greedy(&mut other, &[1, 7, 10, 24], false).unwrap();
+        let mut imported = gpu.host_state(&model, &other).unwrap();
+        imported.marks = marked.marks;
+        assert!(imported.marks[0]
+            .layers
+            .iter()
+            .zip(&imported.layers)
+            .any(|(m, live)| m.as_ref().is_some_and(|s| !same_buffers(s, live))));
+        gpu.load_state(&mut state, &imported).unwrap();
+        gpu.mark(&model, &mut state).unwrap();
+        assert!(!state.mark_is_live);
+        check(&gpu.host_state(&model, &state).unwrap(), &imported);
+
+        gpu.checkpoint(&mut state).unwrap();
+        gpu.run_greedy(&mut state, &[23], false).unwrap();
+        gpu.mark(&model, &mut state).unwrap();
+        assert!(!state.mark_is_live);
+        gpu.rollback(&mut state, 0).unwrap();
+        gpu.run_greedy(&mut state, &[24], false).unwrap();
+        gpu.run_greedy(&mut other, &[24], false).unwrap();
+        gpu.mark(&model, &mut state).unwrap();
+        assert!(!state.mark_is_live);
+        check(
+            &gpu.host_state(&model, &state).unwrap(),
+            &gpu.host_state(&model, &other).unwrap(),
+        );
+    }
 
     #[test]
     #[ignore = "needs a Vulkan device"]

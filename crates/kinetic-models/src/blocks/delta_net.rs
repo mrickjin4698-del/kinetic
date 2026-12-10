@@ -44,7 +44,8 @@ pub struct DeltaNet<'a> {
 #[derive(Clone)]
 pub struct DeltaNetState {
     pub(super) conv: ConvWindow,
-    pub(super) s: Vec<f32>,
+    /// A snapshot shares these matrices until a sequence updates them.
+    pub(super) s: Arc<Vec<f32>>,
     journal: Option<Journal>,
 }
 
@@ -52,7 +53,7 @@ pub struct DeltaNetState {
 /// and each token's normalized keys, values, decays and step sizes since.
 #[derive(Clone)]
 struct Journal {
-    s: Vec<f32>,
+    s: Arc<Vec<f32>>,
     k: Vec<f32>,
     v: Vec<f32>,
     decay: Vec<f32>,
@@ -84,7 +85,10 @@ impl DeltaNet<'_> {
     pub fn new_state(&self) -> DeltaNetState {
         DeltaNetState {
             conv: ConvWindow::new(self.qkv.rows, self.conv_taps),
-            s: vec![0.0; self.n_v_heads * self.head_v_dim * self.head_k_dim],
+            s: Arc::new(vec![
+                0.0;
+                self.n_v_heads * self.head_v_dim * self.head_k_dim
+            ]),
             journal: None,
         }
     }
@@ -184,7 +188,8 @@ impl DeltaNet<'_> {
         let chunked =
             n >= CHUNKED_MIN_TOKENS && state.journal.is_none() && delta_chunk::available(dk, dv);
         let mut by_head = vec![0.0; nv * n * dv];
-        pool::for_each_chunk_pair(&mut by_head, n * dv, &mut state.s, dv * dk, |vh, out, s| {
+        let matrices = Arc::make_mut(&mut state.s);
+        pool::for_each_chunk_pair(&mut by_head, n * dv, matrices, dv * dk, |vh, out, s| {
             // Value heads share key heads by tiling: value head h reads key head h mod n_k_heads.
             let kh = vh % self.n_k_heads;
             let token = |t: usize| {
@@ -259,8 +264,12 @@ impl DeltaNet<'_> {
             return;
         }
         state.s = j.s;
+        if rows.is_empty() {
+            return;
+        }
         let (dk, dv) = (self.head_k_dim, self.head_v_dim);
-        pool::for_each_chunk(&mut state.s, dv * dk, |vh, s| {
+        let matrices = Arc::make_mut(&mut state.s);
+        pool::for_each_chunk(matrices, dv * dk, |vh, s| {
             let kh = vh % self.n_k_heads;
             for &t in rows {
                 let k = &j.k[t * kd + kh * dk..][..dk];
@@ -352,6 +361,27 @@ fn scale_add(row: &mut [f32], k: &[f32], delta: f32, decay: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocks::MixerState;
+
+    #[test]
+    fn cloned_and_checkpointed_matrices_are_independent_on_write() {
+        let mut state = DeltaNetState {
+            conv: ConvWindow::new(2, 2),
+            s: Arc::new(vec![-0.0, 7.0]),
+            journal: None,
+        };
+        state.checkpoint();
+        let saved = state.journal.as_ref().unwrap().s.clone();
+        assert!(Arc::ptr_eq(&saved, &state.s));
+        let mut current = MixerState::DeltaNet(state);
+        let snapshot = current.clone();
+        assert!(std::ptr::eq(current.buffers()[0], snapshot.buffers()[0]));
+        current.buffers_mut()[0][1] = 11.0;
+        assert_eq!(snapshot.buffers()[0][1], 7.0);
+        assert_eq!(saved[1], 7.0);
+        assert_eq!(current.buffers()[0][1], 11.0);
+        assert_eq!(current.buffers()[0][0].to_bits(), (-0.0f32).to_bits());
+    }
 
     #[test]
     fn head_update_matches_row_updates() {

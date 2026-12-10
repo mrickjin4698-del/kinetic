@@ -483,6 +483,44 @@ The same model also served five measured Responses request pairs per length and 
 | 4,352 | 1,772.3 | 1,569.8 | 129.2 | 102.3 |
 | 8,192 | 3,379.3 | 3,018.7 | 172.7 | 147.3 |
 
+### Vulkan Warm Start capture from a current mark
+
+Vulkan reuses the recurrent state of a mark captured from its current device
+buffers at the snapshot position. Importing a state or opening a speculative
+checkpoint clears eligibility for reuse. DeltaNet snapshots and checkpoints
+share their host matrices until a write, and the compact snapshot encoder can
+identify shared buffers without comparing their elements.
+
+On Qwen3.5-4B Q8_0 and an RTX 5070 Ti Laptop GPU, each pair captured the same
+live state with reuse enabled and disabled. The capture order alternated over
+eight measured pairs after one warm-up pair. The 4,352-token control had no
+mark at the capture position, so both settings took the full capture path.
+
+| Prefix | Full capture P50 (ms) | Reuse enabled P50 (ms) | Median within-pair saving (ms) |
+|---:|---:|---:|---:|
+| 4,096 | 125.21 | 101.92 | 20.96 |
+| 4,352 | 131.57 | 125.39 | 8.09 |
+| 8,192 | 222.00 | 209.78 | 25.62 |
+
+At each marked length, all eight measured pairs favored reuse. Captured state
+and continuation logits after restore matched bit for bit. The provenance
+regression also checks imported marks and speculative rollback at the same
+position with different recurrent state.
+
+For the Responses comparison with `ceda87b`, each build served four measured
+capture and replay pairs per length after a warm-up. The 8,192-token case
+extended a saved 7,936-token prefix. Prefill includes the new snapshot capture.
+Each replay restored the expected prefix after an unrelated short request.
+
+| Saved prefix | Capture prefill before P50 (ms) | Capture prefill after P50 (ms) | First token before P50 (ms) | First token after P50 (ms) | Replay prefill before/after P50 (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 4,352 | 1,558.43 | 1,553.63 | 1,577.16 | 1,562.90 | 96.20 / 96.44 |
+| 8,192 | 488.24 | 468.26 | 503.37 | 479.95 | 145.00 / 145.07 |
+
+Both builds returned the expected Responses text. The first saved snapshot at
+each length had the same SHA-256 payload hash across builds after excluding
+the measured prefill rate and the enclosing checksum.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

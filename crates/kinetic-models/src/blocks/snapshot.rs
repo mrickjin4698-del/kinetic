@@ -1,6 +1,8 @@
 //! What exact copies of a sequence need from each mixer: its state as plain
 //! buffers in a fixed order, and cutting attention caches back in place.
 
+use std::sync::Arc;
+
 use super::{Mixer, MixerState};
 
 impl MixerState {
@@ -25,7 +27,7 @@ impl MixerState {
     pub fn buffers_mut(&mut self) -> Vec<&mut Vec<f32>> {
         match self {
             MixerState::Attention(c) => vec![&mut c.k, &mut c.v],
-            MixerState::DeltaNet(s) => vec![&mut s.s, &mut s.conv.past],
+            MixerState::DeltaNet(s) => vec![Arc::make_mut(&mut s.s), &mut s.conv.past],
             MixerState::ShortConv(s) => vec![&mut s.window.past],
             MixerState::Mamba2(s) => vec![&mut s.s, &mut s.conv.past],
             MixerState::Parallel(s) => s.iter_mut().flat_map(MixerState::buffers_mut).collect(),

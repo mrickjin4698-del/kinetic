@@ -185,6 +185,16 @@ pub(crate) struct Mark {
 }
 
 impl State {
+    pub(crate) fn from_layers(pos: usize, layers: Vec<MixerState>, marks: Vec<Mark>) -> Self {
+        Self {
+            pos,
+            checkpoint: None,
+            layers,
+            marks,
+            image_shifts: Vec::new(),
+        }
+    }
+
     /// A state of no layers, which holds the place of one that is away in
     /// a shared pass.
     fn placeholder() -> State {
@@ -304,13 +314,11 @@ impl Model<'_> {
 
     /// An empty state for a new sequence.
     pub fn new_state(&self) -> State {
-        State {
-            pos: 0,
-            checkpoint: None,
-            layers: self.layers.iter().map(|l| l.mixer.new_state()).collect(),
-            marks: Vec::new(),
-            image_shifts: Vec::new(),
-        }
+        State::from_layers(
+            0,
+            self.layers.iter().map(|l| l.mixer.new_state()).collect(),
+            Vec::new(),
+        )
     }
 
     /// Runs one token and returns the logits for the next.

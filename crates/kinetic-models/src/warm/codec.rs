@@ -293,7 +293,8 @@ fn same_buffers(a: &MixerState, b: &MixerState) -> bool {
     let b = b.buffers();
     a.len() == b.len()
         && a.into_iter().zip(b).all(|(x, y)| {
-            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits())
+            std::ptr::eq(x, y)
+                || (x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits()))
         })
 }
 
