@@ -161,6 +161,15 @@ enum Undo {
 }
 
 impl KvCache {
+    pub(super) fn copy_prefix(&self, len: usize) -> Self {
+        Self {
+            k: self.k[..len.min(self.k.len())].to_vec(),
+            v: self.v[..len.min(self.v.len())].to_vec(),
+            journal: self.journal.clone(),
+            lent: self.lent.clone(),
+        }
+    }
+
     /// Starts recording changes so [`KvCache::rollback`] can undo them.
     pub fn checkpoint(&mut self) {
         self.journal = Some(Vec::new());

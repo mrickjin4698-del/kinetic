@@ -98,4 +98,20 @@ impl Mixer<'_> {
             _ => unreachable!("only attention caches truncate in place"),
         }
     }
+
+    /// Copies the part of an in-place attention state that survives truncation.
+    pub(crate) fn copy_prefix(&self, state: &MixerState, len: usize) -> MixerState {
+        match (self, state) {
+            (Mixer::Attention(a), MixerState::Attention(c)) => {
+                MixerState::Attention(c.copy_prefix(len * a.n_head_kv * a.head_dim))
+            }
+            (Mixer::Parallel(ms), MixerState::Parallel(ss)) => MixerState::Parallel(
+                ms.iter()
+                    .zip(ss)
+                    .map(|(m, s)| m.copy_prefix(s, len))
+                    .collect(),
+            ),
+            _ => unreachable!("only attention caches truncate in place"),
+        }
+    }
 }

@@ -209,6 +209,9 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
         let got = model.forward_batch(&mut state, rest);
         let want = model.forward_batch(&mut fresh, rest);
         assert_eq!(bits(&got), bits(&want), "truncated to {reached} of {keep}");
+        let mut copied = model.copy_prefix(&full, keep);
+        assert_eq!(copied.len(), reached);
+        assert_eq!(bits(&model.forward_batch(&mut copied, rest)), bits(&want));
         assert_eq!(
             continue_greedy(&model, &mut state, &got, 4),
             continue_greedy(&model, &mut fresh, &want, 4)

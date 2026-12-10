@@ -12,7 +12,7 @@ use std::cell::Cell;
 use kinetic_gguf::GgufFile;
 use kinetic_models::speculative::Target;
 use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
-use kinetic_models::warm::Runner;
+use kinetic_models::warm::{Runner, Warm};
 
 /// Longer than a prompt pass of 512 tokens, to cut across one.
 const LEN: usize = 600;
@@ -43,6 +43,32 @@ fn run_cut(gpu: &VulkanModel, state: &mut VulkanState, tokens: &[u32], cut: usiz
         last = gpu.run(state, piece, false).unwrap().logits;
     }
     bits(&last)
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF and a Vulkan device"]
+fn borrowed_warm_restore_keeps_prompt_logits() {
+    let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+    let file = GgufFile::open(&path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let gpu = VulkanModel::load(&model, 128, true).unwrap();
+    let ids = prompt(gpu.n_vocab());
+    let runner = VulkanRunner {
+        gpu: &gpu,
+        model: &model,
+        spare: Cell::new(None),
+    };
+    let mut state = gpu.new_state().unwrap();
+    let logits = runner.forward(&mut state, &ids[..64]);
+    runner.mark(&mut state);
+    let saved = gpu.host_state(&model, &state).unwrap();
+    let expected = runner.forward(&mut state, &ids[64..96]);
+
+    let mut warm = Warm::new(&model, 0, 1 << 30).aligned(32);
+    warm.insert(&ids[..64], &saved, &logits).unwrap();
+    let restored = warm.prefill_on(&runner, &ids[..96]);
+    assert_eq!(restored.hit, 64);
+    assert_eq!(bits(&restored.logits), bits(&expected));
 }
 
 /// One test, so one model on the device.

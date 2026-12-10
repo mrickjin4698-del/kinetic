@@ -180,7 +180,8 @@ pub struct State {
 #[derive(Clone)]
 pub(crate) struct Mark {
     pub pos: usize,
-    pub layers: Vec<Option<MixerState>>,
+    /// These layer snapshots are immutable and shared by sequence copies.
+    pub layers: Arc<[Option<MixerState>]>,
 }
 
 impl State {
@@ -203,6 +204,10 @@ impl State {
 
     pub fn is_empty(&self) -> bool {
         self.pos == 0
+    }
+
+    pub(crate) fn has_checkpoint(&self) -> bool {
+        self.checkpoint.is_some()
     }
 
     /// How far the rotary position of the next token lags behind
@@ -705,6 +710,47 @@ impl Model<'_> {
         state.image_shifts.retain(|&(end, _)| end <= to);
         state.pos = to;
         to
+    }
+
+    /// An independent copy of the state at the same length as [`Model::truncate`].
+    pub(crate) fn copy_prefix(&self, state: &State, len: usize) -> State {
+        assert!(!state.has_checkpoint(), "truncate inside a checkpoint");
+        let to = self.reach(state, len);
+        if to == state.pos {
+            return state.clone();
+        }
+        if to == 0 {
+            return self.new_state();
+        }
+        let mark = state.marks.iter().find(|m| m.pos == to);
+        let layers = self
+            .layers
+            .iter()
+            .zip(&state.layers)
+            .enumerate()
+            .map(
+                |(i, (layer, live))| match mark.and_then(|m| m.layers[i].as_ref()) {
+                    Some(saved) => saved.clone(),
+                    None => layer.mixer.copy_prefix(live, to),
+                },
+            );
+        State {
+            pos: to,
+            checkpoint: None,
+            layers: layers.collect(),
+            marks: state
+                .marks
+                .iter()
+                .filter(|m| m.pos <= to)
+                .cloned()
+                .collect(),
+            image_shifts: state
+                .image_shifts
+                .iter()
+                .copied()
+                .filter(|&(end, _)| end <= to)
+                .collect(),
+        }
     }
 
     /// Turns Shortlist off: every token's score reads the whole output layer.

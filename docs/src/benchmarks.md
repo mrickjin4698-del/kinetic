@@ -293,6 +293,23 @@ One slot on the RTX 5070 Ti Laptop GPU ran Qwen3.5-4B Q8_0 with the default chec
 
 The compact build also loaded the earlier format's 4,096-token prefix saved with `--cache-spacing 8192` and produced the expected reply after restart.
 
+### Warm Start snapshot restore
+
+Complete cache hits upload directly from the cached host state on CUDA and Vulkan. Immutable checkpoints are shared between states. A shorter hit copies the retained attention prefix and the recurrent state at that checkpoint.
+
+One slot on the RTX 5070 Ti Laptop GPU ran Qwen3.5-4B Q8_0 against identical compact snapshots in both builds. For each snapshot length, each build ran two fresh disk restores, eight complete memory restores and two shorter memory restores. Every request returned the expected text and reused the expected prefix. `ms.warm_lookup_restore` includes the disk read on the first request after restart.
+
+| Snapshot tokens | Restore source | Reused tokens | Before P50 (ms) | After P50 (ms) |
+|---:|:---|---:|---:|---:|
+| 4,096 | Disk | 4,096 | 794.8 | 462.2 |
+| 4,096 | Memory | 4,096 | 281.2 | 107.9 |
+| 4,096 | Shorter prefix in memory | 2,048 | 200.4 | 123.8 |
+| 8,192 | Disk | 8,192 | 1,595.8 | 1,004.9 |
+| 8,192 | Memory | 8,192 | 512.1 | 229.2 |
+| 8,192 | Shorter prefix in memory | 5,120 | 361.8 | 318.7 |
+
+After restart, median time to first text fell from 959.3 to 607.2 ms with the 4,096-token prefix and from 1,726.4 to 1,103.0 ms with the 8,192-token prefix.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

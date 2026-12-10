@@ -272,7 +272,10 @@ pub fn read_state<R: Read>(r: &mut Reader<R>, model: &Model) -> io::Result<State
                 _ => return Err(invalid("mark does not match the model")),
             });
         }
-        state.marks.push(Mark { pos, layers });
+        state.marks.push(Mark {
+            pos,
+            layers: layers.into(),
+        });
     }
     Ok(state)
 }

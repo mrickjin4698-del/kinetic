@@ -146,7 +146,7 @@ impl VulkanModel<'_> {
         }
         state.marks.push(Mark {
             pos: state.pos,
-            layers,
+            layers: layers.into(),
         });
         Ok(())
     }
@@ -169,12 +169,16 @@ impl Runner for VulkanRunner<'_, '_> {
     type State = VulkanState;
 
     fn restore(&self, state: State) -> VulkanState {
+        self.restore_ref(&state)
+    }
+
+    fn restore_ref(&self, state: &State) -> VulkanState {
         match self.spare.take() {
             Some(mut dev) => {
-                device(self.gpu.load_state(&mut dev, &state));
+                device(self.gpu.load_state(&mut dev, state));
                 dev
             }
-            None => device(self.gpu.device_state(&state)),
+            None => device(self.gpu.device_state(state)),
         }
     }
 

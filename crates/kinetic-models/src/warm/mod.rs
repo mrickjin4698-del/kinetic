@@ -47,6 +47,10 @@ pub trait Runner {
     type State;
     /// The runner's copy of a host state.
     fn restore(&self, state: State) -> Self::State;
+    /// Restores a complete cached state from a read-only host snapshot.
+    fn restore_ref(&self, state: &State) -> Self::State {
+        self.restore(state.clone())
+    }
     /// Number of tokens `state` has run.
     fn len(&self, state: &Self::State) -> usize;
     /// Runs `tokens` and returns the logits after the last one.
@@ -388,12 +392,16 @@ impl<'m> Warm<'m> {
                 self.clock += 1;
                 let e = &mut self.entries[i];
                 e.used = self.clock;
-                let mut state = e.saved.state.clone();
+                let cached = &e.saved.state;
                 let logits = (hit == prompt.len()).then(|| e.saved.logits.clone());
-                let reached = self.model.truncate(&mut state, hit);
-                debug_assert_eq!(reached, hit);
                 let (rate, bytes) = (e.meta.rate, e.bytes);
-                let state = runner.restore(state);
+                let state = if hit == cached.len() && !cached.has_checkpoint() {
+                    runner.restore_ref(cached)
+                } else {
+                    let state = self.model.copy_prefix(cached, hit);
+                    debug_assert_eq!(state.len(), hit);
+                    runner.restore(state)
+                };
                 let measured = restore.elapsed().as_secs_f64() / bytes.max(1) as f64;
                 self.restore_rate = Some(average(self.restore_rate, measured));
                 (state, hit, logits, rate)

@@ -335,6 +335,15 @@ fn warm_batches_keep_last_logits_and_checkpoints<'m>(
     let logits = gpu.run(&mut prefix_state, prefix, false).unwrap().logits;
     let saved = gpu.host_state(model, &prefix_state).unwrap();
     warm.insert(prefix, &saved, &logits).unwrap();
+    let mut exact = warm.prefill_on(&runner, prefix);
+    assert_eq!(exact.hit, batch);
+    assert_eq!(
+        bits(&exact.logits),
+        bits(&logits),
+        "whole-prefix Warm Start"
+    );
+    let unrelated = (tokens[batch] + 1) % gpu.n_vocab() as u32;
+    gpu.run(&mut exact.state, &[unrelated], false).unwrap();
     let mut resumed = warm.prefill_on(&runner, tokens);
     assert_eq!(resumed.hit, batch);
     assert_eq!(bits(&resumed.logits), expected, "resumed Warm Start");
