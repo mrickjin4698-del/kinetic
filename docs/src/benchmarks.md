@@ -259,6 +259,27 @@ With four slots, the short requests acquired slots immediately and spent most of
 
 In a separate one-slot copying fixture, RAD-1 produced the exact same note as ordinary decoding in all six measured trials per mode. Median decode time was 975 ms with RAD-1 off and 146 ms with it on, with 39 generated tokens in each trial. This fixture exercises copying from the prompt, where the context-based drafter can propose several correct tokens at once.
 
+### CUDA Warm Start intermediate batches
+
+Warm Start uses CUDA's state-only path for eligible intermediate prompt batches. It takes cache marks at the same boundaries and produces logits from the final batch to store with the state.
+
+On the RTX 5070 Ti Laptop GPU with Qwen3.5-4B Q8_0, the two paths alternated within one model instance for eight paired trials at each length, after one warm-up pair. The final logits agreed bit for bit in all 16 measured pairs. Both paths reused the same device state buffers between cold prefills.
+
+| Input tokens | Full outputs P50 / P95 (ms) | State only in intermediate batches P50 / P95 (ms) |
+|---:|---:|---:|
+| 4,096 | 1,005.3 / 1,136.2 | 956.2 / 1,015.3 |
+| 8,192 | 2,178.0 / 2,193.3 | 2,040.7 / 2,070.0 |
+
+The Responses comparison used one slot on the same device with Warm Start enabled and RAD-1 and draft prefill disabled. Two fresh servers per build ran four measured trials per case after each server's warm-up. The restored case replaced the resident sequence before extending a saved prefix. Both builds produced the expected text in every trial.
+
+| Responses input | Reused tokens | Stock prefill P50 / P95 (ms) | State-only prefill P50 / P95 (ms) |
+|---:|---:|---:|---:|
+| 4,464 | 0 | 1,352.2 / 1,374.1 | 1,293.5 / 1,312.6 |
+| 9,062 | 0 | 2,887.9 / 2,946.9 | 2,760.4 / 2,825.2 |
+| 9,062 | 4,096 | 2,170.1 / 2,184.8 | 2,085.5 / 2,122.7 |
+
+A compatibility trial loaded a 322 MB snapshot written by the stock server with `--cache-spacing 8192`. After restart, the state-only build restored its 4,096-token prefix and returned the expected reply. A separate default-spacing trial indexed a 533 MB snapshot for the same prefix and ran it cold because the estimated disk and restore cost exceeded the saved prefill time.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

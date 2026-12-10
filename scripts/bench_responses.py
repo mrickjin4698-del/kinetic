@@ -53,7 +53,7 @@ def request(port, route, body=None, timeout=30):
 
 
 @contextmanager
-def server(args, out, *, parallel=1, rad1=False):
+def server(args, out, *, parallel=1, rad1=False, cache_spacing=None):
     off = "zero-wait" if rad1 else "rad1,zero-wait"
     command = [
         str(args.binary.resolve()), "serve", str(args.model.resolve()), "--host", "127.0.0.1",
@@ -63,6 +63,8 @@ def server(args, out, *, parallel=1, rad1=False):
     ]
     if args.timing:
         command.append("--responses-timing")
+    if cache_spacing is not None:
+        command.extend(["--cache-spacing", str(cache_spacing)])
     log_file = out / "server.log"
     with log_file.open("wb") as log:
         process = subprocess.Popen(command, cwd=out, stdout=log, stderr=subprocess.STDOUT,
