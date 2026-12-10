@@ -5,9 +5,12 @@
 
 #![cfg(feature = "cuda")]
 
+use std::cell::Cell;
+
 use kinetic_gguf::GgufFile;
-use kinetic_models::cuda::{CudaModel, CudaState, Placement, Run};
+use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, Run};
 use kinetic_models::speculative::Target;
+use kinetic_models::warm::Warm;
 
 const PROMPT: [u32; 12] = [1, 400, 1000, 23, 5000, 77, 901, 12, 3333, 600, 45, 2024];
 const NEXT: [u32; 6] = [300, 3000, 30, 7, 777, 90];
@@ -305,4 +308,43 @@ fn prompt_cuts_change_no_bit() {
     ] {
         assert_eq!(run_cut(cuts), cold, "{cuts:?}");
     }
+    warm_batches_keep_last_logits_and_checkpoints(&gpu, &model, &tokens, &cold);
+}
+
+fn warm_batches_keep_last_logits_and_checkpoints<'m>(
+    gpu: &CudaModel<'m>,
+    model: &'m kinetic_models::Model<'m>,
+    tokens: &[u32],
+    expected: &[u32],
+) {
+    let batch = gpu.prefill_batch();
+    let runner = CudaRunner {
+        gpu,
+        model,
+        spare: Cell::new(None),
+    };
+    let cache = || Warm::new(model, 0, 1 << 30).aligned(batch);
+    let prefill = cache().prefill_on(&runner, tokens);
+    assert_eq!(bits(&prefill.logits), expected, "cold Warm Start");
+    drop(prefill);
+
+    // Untimed entries are reusable regardless of the machine's restore speed.
+    let mut warm = cache();
+    let mut prefix_state = gpu.new_state().unwrap();
+    let prefix = &tokens[..batch];
+    let logits = gpu.run(&mut prefix_state, prefix, false).unwrap().logits;
+    let saved = gpu.host_state(model, &prefix_state).unwrap();
+    warm.insert(prefix, &saved, &logits).unwrap();
+    let mut resumed = warm.prefill_on(&runner, tokens);
+    assert_eq!(resumed.hit, batch);
+    assert_eq!(bits(&resumed.logits), expected, "resumed Warm Start");
+
+    assert_eq!(
+        gpu.truncate(model, &mut resumed.state, batch).unwrap(),
+        batch
+    );
+    let replayed = gpu
+        .run(&mut resumed.state, &tokens[batch..], false)
+        .unwrap();
+    assert_eq!(bits(&replayed.logits), expected, "truncated Warm Start");
 }

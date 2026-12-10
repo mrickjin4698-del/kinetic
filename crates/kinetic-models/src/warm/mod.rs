@@ -51,6 +51,10 @@ pub trait Runner {
     fn len(&self, state: &Self::State) -> usize;
     /// Runs `tokens` and returns the logits after the last one.
     fn forward(&self, state: &mut Self::State, tokens: &[u32]) -> Vec<f32>;
+    /// Runs an intermediate prompt batch when only its state is needed.
+    fn advance_batch(&self, state: &mut Self::State, tokens: &[u32]) {
+        drop(self.forward(state, tokens));
+    }
     /// Saves what a later truncation needs to return to the current length,
     /// as [`Model::mark`] does.
     fn mark(&self, state: &mut Self::State);
@@ -544,7 +548,11 @@ impl<'m> Warm<'m> {
             };
             let stop = mark.unwrap_or(usize::MAX).min(cut);
             let (batch, tail) = rest.split_at((stop - len).min(rest.len()));
-            logits = runner.forward(state, batch);
+            if tail.is_empty() {
+                logits = runner.forward(state, batch);
+            } else {
+                runner.advance_batch(state, batch);
+            }
             if Some(runner.len(state)) == mark {
                 runner.mark(state);
             }

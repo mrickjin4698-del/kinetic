@@ -356,6 +356,12 @@ impl Runner for CudaRunner<'_, '_> {
         device(self.gpu.run(state, tokens, false)).logits
     }
 
+    fn advance_batch(&self, state: &mut CudaState, tokens: &[u32]) {
+        if !device(self.gpu.advance_prompt_state(state, tokens)) {
+            drop(self.forward(state, tokens));
+        }
+    }
+
     fn mark(&self, state: &mut CudaState) {
         device(self.gpu.mark(self.model, state));
     }
