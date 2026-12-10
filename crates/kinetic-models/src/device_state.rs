@@ -3,11 +3,6 @@
 
 use std::ops::Range;
 
-#[cfg(feature = "vulkan")]
-use half::f16;
-#[cfg(feature = "vulkan")]
-use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
-
 /// The last `taps - 1` inputs per channel before `pos`, oldest first and
 /// zero before the start, from a ring that holds position `p` at row
 /// `p % rows`.
@@ -92,18 +87,6 @@ pub(crate) fn slots_to_window<T: Copy + Default>(
     for p in pos - n..pos {
         out[p % window * row..][..row].copy_from_slice(&slots[p % count * row..][..row]);
     }
-    out
-}
-
-#[cfg(feature = "vulkan")]
-pub(crate) fn widen(bits: &[u16], out: &mut [f32]) {
-    bits.reinterpret_cast::<f16>().convert_to_f32_slice(out);
-}
-
-#[cfg(feature = "vulkan")]
-pub(crate) fn narrow(x: &[f32]) -> Vec<u16> {
-    let mut out = vec![0; x.len()];
-    out.reinterpret_cast_mut::<f16>().convert_from_f32_slice(x);
     out
 }
 

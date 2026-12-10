@@ -446,6 +446,25 @@ The benchmark isolated a single f16 cache with a 4,096-position window, 4,608 ph
 
 The Vulkan regression checks cover windows before and after wrapping, context shorter than the window, and live rows restored into reused device buffers. The Inkling 2 test also checks the subsequent logits after snapshot restore.
 
+### Batched Vulkan key-value snapshot transfers
+
+A Vulkan snapshot submits the key and value copies together for each staging block. Each block uses at most 16 MiB, and format conversion runs directly between the mapping and the host snapshot.
+
+Each build ran twice per adapter in an interleaved order, with 12 measured pairs per case in each run after a warm-up. The isolated f16 cache has 1,024 elements per key and value row. Both cases capture at position 9,472. The wrapped window holds 4,096 live rows, and the full context transfer spans three staging blocks.
+
+| GPU | Layout | Cache | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|:---|:---|:---|---:|---:|---:|---:|
+| RTX 5070 Ti Laptop GPU | Packed | Wrapped window | 22.02 | 14.16 | 16.34 | 6.88 |
+| RTX 5070 Ti Laptop GPU | Packed | Full context | 45.80 | 30.64 | 32.43 | 13.55 |
+| RTX 5070 Ti Laptop GPU | Planar | Wrapped window | 22.92 | 11.15 | 15.53 | 6.17 |
+| RTX 5070 Ti Laptop GPU | Planar | Full context | 51.65 | 25.42 | 40.35 | 16.84 |
+| Intel Graphics | Packed | Wrapped window | 20.81 | 13.39 | 14.07 | 5.88 |
+| Intel Graphics | Packed | Full context | 45.73 | 29.86 | 34.01 | 13.70 |
+| Intel Graphics | Planar | Wrapped window | 22.32 | 10.31 | 14.42 | 5.96 |
+| Intel Graphics | Planar | Full context | 42.72 | 22.03 | 30.75 | 11.48 |
+
+Both builds captured identical live rows and round-tripped them on both adapters. The regression suite also checks a full cache whose staging boundary falls inside a row.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

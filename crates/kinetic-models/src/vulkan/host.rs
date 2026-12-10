@@ -8,7 +8,7 @@ use kinetic_vulkan::{ConvRing, KvCache};
 
 use super::layer::{LayerState, VulkanLayer};
 use super::{VulkanModel, VulkanState};
-use crate::device_state::{narrow, past_to_ring, widen, window_spans};
+use crate::device_state::{past_to_ring, window_spans};
 use crate::model::Mark;
 use crate::warm::Runner;
 use crate::{Model, State};
@@ -24,34 +24,30 @@ fn load_ring(ring: &mut ConvRing, past: &[f32], pos: usize) -> R<()> {
     ring.load(&slots)
 }
 
-fn save_cache(c: &KvCache, window: Option<usize>, pos: usize) -> R<Vec<Vec<f32>>> {
+fn snapshot_spans(
+    c: &KvCache,
+    window: Option<usize>,
+    pos: usize,
+) -> (Vec<(usize, Range<usize>)>, usize) {
     let row = c.kv_dim();
     let len = window.map_or(pos, |w| pos.min(w)) * row;
-    let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
-    let mut read = |slot: usize, host: Range<usize>| -> R<()> {
-        let (keys, values) = c.save(slot..slot + host.len() / row)?;
-        widen(&keys, &mut k[host.clone()]);
-        widen(&values, &mut v[host]);
-        Ok(())
+    let Some(w) = window else {
+        return (vec![(0, 0..len)], len);
     };
-    if let Some(w) = window {
-        for (slot, host) in window_spans(c.slots(), w, pos, row) {
-            read(slot, host)?;
-        }
-    } else {
-        read(0, 0..len)?;
-    }
+    let mut spans: Vec<_> = window_spans(c.slots(), w, pos, row).collect();
+    spans.sort_unstable_by_key(|(_, host)| host.start);
+    (spans, len)
+}
+
+fn save_cache(c: &KvCache, window: Option<usize>, pos: usize) -> R<Vec<Vec<f32>>> {
+    let (spans, len) = snapshot_spans(c, window, pos);
+    let (k, v) = c.save_f32(&spans, len)?;
     Ok(vec![k, v])
 }
 
 fn load_cache(c: &mut KvCache, window: Option<usize>, pos: usize, k: &[f32], v: &[f32]) -> R<()> {
-    let Some(w) = window else {
-        return c.load(0, &narrow(k), &narrow(v));
-    };
-    for (slot, host) in window_spans(c.slots(), w, pos, c.kv_dim()) {
-        c.load(slot, &narrow(&k[host.clone()]), &narrow(&v[host]))?;
-    }
-    Ok(())
+    let (spans, _) = snapshot_spans(c, window, pos);
+    c.load_f32(&spans, k, v)
 }
 
 impl VulkanLayer {
@@ -222,19 +218,18 @@ mod tests {
 
     #[test]
     #[ignore = "needs a Vulkan device"]
-    fn window_snapshots_preserve_bits_in_packed_and_planar_caches() {
+    fn snapshots_preserve_bits_in_packed_and_planar_caches() {
         let devices = crate::vulkan::devices().unwrap();
         assert!(!devices.is_empty(), "a Vulkan device is required");
-        let (window, row) = (5, 256);
         let shape = AttentionShape {
             n_head: 1,
             n_head_kv: 1,
-            head_dim: row,
+            head_dim: 256,
             rope_dims: 0,
             rope_adjacent: false,
             norm_after_rope: false,
             gate: AttentionGate::None,
-            window: Some(window),
+            window: None,
             scale: 0.0625,
             eps: 1e-5,
         };
@@ -247,7 +242,19 @@ mod tests {
                 } else {
                     KvCache::new_planar
                 };
-                for (capacity, prefixes) in [(3, &[0usize, 3][..]), (32, &[3, 6, 10, 19, 26][..])] {
+                for (capacity, window, heads, prefixes) in [
+                    (3, Some(5), 1, &[0usize, 3][..]),
+                    (32, Some(5), 1, &[3, 6, 10, 19, 26][..]),
+                    // The staging boundary falls inside a row with three heads.
+                    (5_477, None, 3, &[5_477][..]),
+                ] {
+                    let shape = AttentionShape {
+                        n_head: heads,
+                        n_head_kv: heads,
+                        window,
+                        ..shape.clone()
+                    };
+                    let row = shape.kv_dim();
                     let mut source = new(&device, &shape, capacity, 3).unwrap();
                     let mut restored = new(&device, &shape, capacity, 3).unwrap();
                     let slots = source.slots();
@@ -260,19 +267,21 @@ mod tests {
                     source.load(0, &keys, &values).unwrap();
                     restored.load(0, &data(19), &data(113)).unwrap();
                     for &pos in prefixes {
-                        let capture = save_cache(&source, Some(window), pos).unwrap();
+                        let capture = save_cache(&source, window, pos).unwrap();
+                        let w = window.unwrap_or(pos);
                         for (plane, raw) in capture.iter().zip([&keys, &values]) {
-                            let expected = slots_to_window(raw, row, window, pos);
+                            let expected = slots_to_window(raw, row, w, pos);
                             assert!(plane.iter().map(|x| x.to_bits()).eq(expected
                                 .into_iter()
                                 .map(|b| f16::from_bits(b).to_f32().to_bits())));
                         }
                         let before = restored.save(0..slots).unwrap();
-                        load_cache(&mut restored, Some(window), pos, &capture[0], &capture[1])
-                            .unwrap();
+                        load_cache(&mut restored, window, pos, &capture[0], &capture[1]).unwrap();
                         let after = restored.save(0..slots).unwrap();
+                        let live_rows = pos.min(w);
+                        let first = (pos - live_rows) % slots;
                         for slot in 0..slots {
-                            let live = (pos.saturating_sub(window)..pos).any(|p| p % slots == slot);
+                            let live = (slot + slots - first) % slots < live_rows;
                             let (k, v) = if live {
                                 (&keys, &values)
                             } else {

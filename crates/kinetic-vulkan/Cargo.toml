@@ -15,6 +15,7 @@ metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "naga/msl-out"]
 
 [dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
+half.workspace = true
 kinetic-quant = { path = "../kinetic-quant" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -26,5 +27,4 @@ objc2-metal = { version = "0.3.2", optional = true }
 naga = { version = "30.0.1", default-features = false, features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
-half = "2.7.1"
 kinetic-gguf = { path = "../kinetic-gguf" }

@@ -9,6 +9,8 @@ use crate::gemv::GemvInput;
 use crate::kernels::{Kernels, MAX_GROUPS};
 use crate::memory::DeviceBuffer;
 
+mod snapshot;
+
 /// How an attention layer gates its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionGate {
