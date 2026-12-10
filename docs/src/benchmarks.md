@@ -232,6 +232,33 @@ Use a new output directory for each run. The script keeps the server log, respon
 python scripts/bench_responses.py <kinetic-binary> <model.gguf> <new-output-directory> --timing --pairs 16
 ```
 
+### Blackwell Q8 cold prefill prototype
+
+An experiment on `codex/q8-bulk-prefill` used bulk shared-memory loads for Q8_0 on SM120. It staged the original weight codes and retained the same scales and arithmetic. On the RTX 5070 Ti Laptop GPU, stock and experimental output fingerprints agreed for four model tensor shapes and five input batch sizes in three alternating trials. For 256 input rows, the bulk kernel took 1.70 to 3.38 times the stock kernel time across the four shapes. [Basalt reference revision](https://github.com/jesdga95/basalt/tree/41f19c6da35f9d8924dd6d23d66bae3ecf86bbe0)
+
+The same experimental binary served cold Responses requests with its bulk path toggled. Each mode and length had eight measured requests across two launches in alternating order. All requests reused zero input tokens and returned the complete expected note.
+
+| Input tokens | Stock prefill P50 / P95 (ms) | Bulk prefill P50 / P95 (ms) |
+|---:|---:|---:|
+| 618 | 306.5 / 386.2 | 377.2 / 454.4 |
+| 2,304 | 1,038.5 / 1,359.1 | 1,447.1 / 1,722.1 |
+
+The bulk path raised median model prefill time by 23% and 39%.
+
+### Parallel slots and RAD-1
+
+On the same model and GPU, each of six measured bursts submitted one 4,490-token prompt followed 18 ms later by three short prompts with a median of 154 input tokens. All requests streamed and stored their replies. The table reports short-request HTTP latency and the two server waits. Each mode used a fresh server and one warm-up burst.
+
+| Parallel slots | Short first text P50 / P95 (ms) | Short engine wait P50 (ms) | Short CUDA seat wait P50 (ms) |
+|---:|---:|---:|---:|
+| 1 | 2,774 / 3,376 | 2,641 | <0.1 |
+| 2 | 2,355 / 2,908 | 2,010 | 42.9 |
+| 4 | 2,200 / 2,884 | <0.1 | 1,835 |
+
+With four slots, the short requests acquired slots immediately and spent most of their time waiting for the GPU. The long request's first-text median was 2,468, 2,192 and 2,409 ms at one, two and four slots respectively.
+
+In a separate one-slot copying fixture, RAD-1 produced the exact same note as ordinary decoding in all six measured trials per mode. Median decode time was 975 ms with RAD-1 off and 146 ms with it on, with 39 generated tokens in each trial. This fixture exercises copying from the prompt, where the context-based drafter can propose several correct tokens at once.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
