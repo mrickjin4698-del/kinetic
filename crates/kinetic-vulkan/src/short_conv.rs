@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::batch::Batch;
@@ -55,20 +56,24 @@ impl ConvRing {
     /// `pos - (taps - 1) + i`, zero before the start. Reads only those
     /// slots, which a ring for long passes holds few of.
     pub fn save_past(&self, pos: usize) -> Result<Vec<f32>> {
-        let len = self.taps - 1;
-        let mut past = vec![0.0; self.channels * len];
-        let mut row = vec![0.0; self.channels];
-        for i in 0..len {
-            let Some(p) = (pos + i).checked_sub(len) else {
-                continue;
-            };
-            self.data
-                .copy_range_to(p % self.slots() * self.channels, &mut row)?;
-            for (ch, &x) in row.iter().enumerate() {
-                past[ch * len + i] = x;
-            }
+        let tail = self.tail(pos);
+        let mut rows = vec![0.0; tail.len()];
+        for (slot, host) in tail.spans() {
+            self.data.copy_range_to(slot, &mut rows[host])?;
         }
-        Ok(past)
+        Ok(tail.unpack(&rows))
+    }
+
+    /// Restores the live convolution rows from [`ConvRing::save_past`].
+    pub fn load_past(&mut self, pos: usize, past: &[f32]) -> Result<()> {
+        let tail = self.tail(pos);
+        tail.check(past)?;
+        let mut rows = vec![0.0; tail.len()];
+        tail.pack(past, &mut rows);
+        for (slot, host) in tail.spans() {
+            self.data.copy_range_from(slot, &rows[host])?;
+        }
+        Ok(())
     }
 
     /// Writes every slot, as [`ConvRing::save`] gives them.
@@ -78,6 +83,21 @@ impl ConvRing {
 
     pub(crate) fn data(&self) -> &DeviceBuffer<f32> {
         &self.data
+    }
+
+    pub(crate) fn tail(&self, pos: usize) -> ConvTail {
+        let width = self.taps - 1;
+        let live = pos.min(width);
+        let start = (pos - live) % self.slots();
+        let first = live.min(self.slots() - start);
+        ConvTail {
+            channels: self.channels,
+            width,
+            rows: [
+                start * self.channels..(start + first) * self.channels,
+                0..(live - first) * self.channels,
+            ],
+        }
     }
 
     /// Device bytes held.
@@ -93,6 +113,60 @@ impl ConvRing {
                 "ring of {} channels and {} taps for passes of {}",
                 self.channels, self.taps, self.rows
             )))
+        }
+    }
+}
+
+/// Live convolution rows and their channel-major host layout.
+pub(crate) struct ConvTail {
+    channels: usize,
+    width: usize,
+    rows: [Range<usize>; 2],
+}
+
+impl ConvTail {
+    pub(crate) fn len(&self) -> usize {
+        self.rows[0].len() + self.rows[1].len()
+    }
+
+    pub(crate) fn spans(&self) -> impl Iterator<Item = (usize, Range<usize>)> {
+        let split = self.rows[0].len();
+        [
+            (self.rows[0].start, 0..split),
+            (self.rows[1].start, split..self.len()),
+        ]
+        .into_iter()
+        .filter(|(_, host)| !host.is_empty())
+    }
+
+    pub(crate) fn check(&self, past: &[f32]) -> Result<()> {
+        if past.len() != self.channels * self.width {
+            return Err(Error::Shape(
+                "convolution snapshot has the wrong length".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unpack(&self, rows: &[f32]) -> Vec<f32> {
+        let mut past = vec![0.0; self.channels * self.width];
+        let channels = self.channels.max(1);
+        let before = self.width - rows.len() / channels;
+        for (i, row) in rows.chunks_exact(channels).enumerate() {
+            for (ch, &x) in row.iter().enumerate() {
+                past[ch * self.width + before + i] = x;
+            }
+        }
+        past
+    }
+
+    pub(crate) fn pack(&self, past: &[f32], rows: &mut [f32]) {
+        let channels = self.channels.max(1);
+        let before = self.width - rows.len() / channels;
+        for (i, row) in rows.chunks_exact_mut(channels).enumerate() {
+            for (ch, x) in row.iter_mut().enumerate() {
+                *x = past[ch * self.width + before + i];
+            }
         }
     }
 }

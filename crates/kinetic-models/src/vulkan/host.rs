@@ -4,25 +4,16 @@
 use std::cell::Cell;
 use std::ops::Range;
 
-use kinetic_vulkan::{ConvRing, KvCache};
+use kinetic_vulkan::{KvCache, SnapshotTransfer};
 
 use super::layer::{LayerState, VulkanLayer};
 use super::{VulkanModel, VulkanState};
-use crate::device_state::{past_to_ring, window_spans};
+use crate::device_state::window_spans;
 use crate::model::Mark;
 use crate::warm::Runner;
 use crate::{Model, State};
 
 type R<T> = kinetic_vulkan::Result<T>;
-
-fn ring_past(ring: &ConvRing, pos: usize) -> R<Vec<f32>> {
-    ring.save_past(pos)
-}
-
-fn load_ring(ring: &mut ConvRing, past: &[f32], pos: usize) -> R<()> {
-    let slots = past_to_ring(past, ring.channels(), ring.taps(), pos, ring.slots());
-    ring.load(&slots)
-}
 
 fn snapshot_spans(
     c: &KvCache,
@@ -39,29 +30,49 @@ fn snapshot_spans(
     (spans, len)
 }
 
-fn save_cache(c: &KvCache, window: Option<usize>, pos: usize) -> R<Vec<Vec<f32>>> {
+fn save_cache(
+    c: &KvCache,
+    window: Option<usize>,
+    pos: usize,
+    transfer: &mut SnapshotTransfer,
+) -> R<Vec<Vec<f32>>> {
     let (spans, len) = snapshot_spans(c, window, pos);
-    let (k, v) = c.save_f32(&spans, len)?;
+    let (k, v) = c.save_f32_with(&spans, len, transfer)?;
     Ok(vec![k, v])
 }
 
-fn load_cache(c: &mut KvCache, window: Option<usize>, pos: usize, k: &[f32], v: &[f32]) -> R<()> {
+fn load_cache(
+    c: &mut KvCache,
+    window: Option<usize>,
+    pos: usize,
+    k: &[f32],
+    v: &[f32],
+    transfer: &mut SnapshotTransfer,
+) -> R<()> {
     let (spans, _) = snapshot_spans(c, window, pos);
-    c.load_f32(&spans, k, v)
+    c.load_f32_with(&spans, k, v, transfer)
 }
 
 impl VulkanLayer {
     /// The state after `pos` tokens as the buffers of the CPU mixer state,
     /// in the order of `MixerState::buffers`.
-    fn save(&self, state: &LayerState, pos: usize) -> R<Vec<Vec<f32>>> {
+    fn save(
+        &self,
+        state: &LayerState,
+        pos: usize,
+        transfer: &mut SnapshotTransfer,
+    ) -> R<Vec<Vec<f32>>> {
         match state {
-            LayerState::Attention(c) => save_cache(c, self.window(), pos),
-            LayerState::ShortConv(ring) => Ok(vec![ring_past(ring, pos)?]),
-            LayerState::DeltaNet(s) => Ok(vec![s.save()?, ring_past(s.ring(), pos)?]),
+            LayerState::Attention(c) => save_cache(c, self.window(), pos, transfer),
+            LayerState::ShortConv(ring) => Ok(vec![ring.save_past(pos)?]),
+            LayerState::DeltaNet(s) => {
+                let (state, past) = s.save_snapshot(pos, transfer)?;
+                Ok(vec![state, past])
+            }
             LayerState::Relative(s) => {
-                let mut bufs = save_cache(&s.kv, self.window(), pos)?;
+                let mut bufs = save_cache(&s.kv, self.window(), pos, transfer)?;
                 for ring in &s.rings {
-                    bufs.push(ring_past(ring, pos)?);
+                    bufs.push(ring.save_past(pos)?);
                 }
                 Ok(bufs)
             }
@@ -69,18 +80,23 @@ impl VulkanLayer {
     }
 
     /// Fills `state` from buffers in the order [`VulkanLayer::save`] gives.
-    fn load(&self, state: &mut LayerState, pos: usize, bufs: &[&[f32]]) -> R<()> {
+    fn load(
+        &self,
+        state: &mut LayerState,
+        pos: usize,
+        bufs: &[&[f32]],
+        transfer: &mut SnapshotTransfer,
+    ) -> R<()> {
         match state {
-            LayerState::Attention(c) => load_cache(c, self.window(), pos, bufs[0], bufs[1]),
-            LayerState::ShortConv(ring) => load_ring(ring, bufs[0], pos),
-            LayerState::DeltaNet(s) => {
-                s.load(bufs[0])?;
-                load_ring(s.ring_mut(), bufs[1], pos)
+            LayerState::Attention(c) => {
+                load_cache(c, self.window(), pos, bufs[0], bufs[1], transfer)
             }
+            LayerState::ShortConv(ring) => ring.load_past(pos, bufs[0]),
+            LayerState::DeltaNet(s) => s.load_snapshot(pos, bufs[0], bufs[1], transfer),
             LayerState::Relative(s) => {
-                load_cache(&mut s.kv, self.window(), pos, bufs[0], bufs[1])?;
+                load_cache(&mut s.kv, self.window(), pos, bufs[0], bufs[1], transfer)?;
                 for (ring, past) in s.rings.iter_mut().zip(&bufs[2..]) {
-                    load_ring(ring, past, pos)?;
+                    ring.load_past(pos, past)?;
                 }
                 Ok(())
             }
@@ -97,8 +113,13 @@ impl VulkanModel<'_> {
         let mut host = model.new_state();
         host.pos = state.pos;
         let layers = self.slot_layers().zip(&state.layers).zip(&mut host.layers);
+        let mut transfer = self.gpu.snapshots.borrow_mut();
         for ((layer, s), hs) in layers {
-            for (dst, src) in hs.buffers_mut().into_iter().zip(layer.save(s, state.pos)?) {
+            for (dst, src) in
+                hs.buffers_mut()
+                    .into_iter()
+                    .zip(layer.save(s, state.pos, &mut transfer)?)
+            {
                 *dst = src;
             }
         }
@@ -120,8 +141,9 @@ impl VulkanModel<'_> {
         dev.pos = state.pos;
         dev.checkpoint = None;
         let layers = self.slot_layers().zip(&mut dev.layers).zip(&state.layers);
+        let mut transfer = self.gpu.snapshots.borrow_mut();
         for ((layer, s), hs) in layers {
-            layer.load(s, state.pos, &hs.buffers())?;
+            layer.load(s, state.pos, &hs.buffers(), &mut transfer)?;
         }
         dev.marks = state.marks.clone();
         Ok(())
@@ -135,11 +157,16 @@ impl VulkanModel<'_> {
         }
         let mut layers = Vec::with_capacity(self.layers.len());
         let all = self.slot_layers().zip(&state.layers).zip(&model.layers);
+        let mut transfer = self.gpu.snapshots.borrow_mut();
         for ((layer, s), host) in all {
             layers.push(match host.mixer.needs_mark() {
                 true => {
                     let mut hs = host.mixer.new_state();
-                    for (dst, src) in hs.buffers_mut().into_iter().zip(layer.save(s, state.pos)?) {
+                    for (dst, src) in
+                        hs.buffers_mut()
+                            .into_iter()
+                            .zip(layer.save(s, state.pos, &mut transfer)?)
+                    {
                         *dst = src;
                     }
                     Some(hs)
@@ -235,6 +262,7 @@ mod tests {
         };
         for physical in devices {
             let device = Device::new(&physical).unwrap();
+            let mut transfer = SnapshotTransfer::new(&device);
             println!("Testing snapshots on {}", device.info().name);
             for packed in [true, false] {
                 let new = if packed {
@@ -267,7 +295,7 @@ mod tests {
                     source.load(0, &keys, &values).unwrap();
                     restored.load(0, &data(19), &data(113)).unwrap();
                     for &pos in prefixes {
-                        let capture = save_cache(&source, window, pos).unwrap();
+                        let capture = save_cache(&source, window, pos, &mut transfer).unwrap();
                         let w = window.unwrap_or(pos);
                         for (plane, raw) in capture.iter().zip([&keys, &values]) {
                             let expected = slots_to_window(raw, row, w, pos);
@@ -276,7 +304,15 @@ mod tests {
                                 .map(|b| f16::from_bits(b).to_f32().to_bits())));
                         }
                         let before = restored.save(0..slots).unwrap();
-                        load_cache(&mut restored, window, pos, &capture[0], &capture[1]).unwrap();
+                        load_cache(
+                            &mut restored,
+                            window,
+                            pos,
+                            &capture[0],
+                            &capture[1],
+                            &mut transfer,
+                        )
+                        .unwrap();
                         let after = restored.save(0..slots).unwrap();
                         let live_rows = pos.min(w);
                         let first = (pos - live_rows) % slots;

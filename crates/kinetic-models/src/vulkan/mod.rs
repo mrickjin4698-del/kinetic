@@ -39,7 +39,8 @@ use std::rc::Rc;
 use kinetic_quant::{dequantize_row, Matrix, TensorType};
 use kinetic_vulkan::{
     Batch, Commands, DeltaPromptScratch, DeltaState, Device, DeviceBuffer, DeviceMatrix, Graph,
-    HostBuffer, Instance, Kernels, Out, PhysicalDevice, PlanarKvScratch, Rows, SplitKvScratch,
+    HostBuffer, Instance, Kernels, Out, PhysicalDevice, PlanarKvScratch, Rows, SnapshotTransfer,
+    SplitKvScratch,
 };
 use rayon::prelude::*;
 
@@ -84,6 +85,7 @@ const PLANAR_KV_START: usize = 1023;
 struct Gpu {
     device: Rc<Device>,
     kernels: Kernels,
+    snapshots: RefCell<SnapshotTransfer>,
     /// Matrices of types without kernels, uploaded expanded.
     expanded: RefCell<HostWeights>,
 }
@@ -351,6 +353,7 @@ impl<'m> VulkanModel<'m> {
         let device = Device::new(physical).map_err(vulkan_error)?;
         let gpu = Gpu {
             kernels: Kernels::load_with(&device, matrix).map_err(vulkan_error)?,
+            snapshots: RefCell::new(SnapshotTransfer::new(&device)),
             device,
             expanded: RefCell::default(),
         };

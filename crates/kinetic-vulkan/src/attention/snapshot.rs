@@ -7,18 +7,12 @@ use std::ops::Range;
 use half::f16;
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 
-use crate::{Commands, DeviceBuffer, Error, HostBuffer, Result};
+use crate::snapshot::Direction;
+use crate::{Commands, DeviceBuffer, Error, HostBuffer, Result, SnapshotTransfer};
 
 use super::KvCache;
 
-// Stage at most 16 MiB, even when a full attention cache is much longer.
-const STAGING_WORDS: usize = 4 << 20;
 const CONVERSION_VALUES: usize = 4096;
-
-enum Direction {
-    Download,
-    Upload,
-}
 
 impl KvCache {
     /// Captures complete rows into two planes of `len` values. Each span
@@ -29,12 +23,22 @@ impl KvCache {
         spans: &[(usize, Range<usize>)],
         len: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.save_f32_with(spans, len, &mut SnapshotTransfer::new(self.data.device()))
+    }
+
+    /// [`KvCache::save_f32`] with staging shared across snapshots.
+    pub fn save_f32_with(
+        &self,
+        spans: &[(usize, Range<usize>)],
+        len: usize,
+        transfer: &mut SnapshotTransfer,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         self.check_spans(spans, len)?;
         let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
-        if let Some(staging) = self.snapshot_staging(len)? {
+        if let Some(staging) = transfer.kv(self.data.device(), len)? {
             for first in (0..len).step_by(staging.len()) {
                 let host = first..(first + staging.len()).min(len);
-                self.copy_snapshot(&staging, spans, host.clone(), Direction::Download)?;
+                self.copy_snapshot(staging, spans, host.clone(), Direction::Download)?;
                 let raw = &staging.as_slice()[..host.len()];
                 if self.values.is_some() {
                     let (key, value) = raw.split_at(raw.len() / 2);
@@ -65,12 +69,24 @@ impl KvCache {
         k: &[f32],
         v: &[f32],
     ) -> Result<()> {
+        let mut transfer = SnapshotTransfer::new(self.data.device());
+        self.load_f32_with(spans, k, v, &mut transfer)
+    }
+
+    /// [`KvCache::load_f32`] with staging shared across snapshots.
+    pub fn load_f32_with(
+        &mut self,
+        spans: &[(usize, Range<usize>)],
+        k: &[f32],
+        v: &[f32],
+        transfer: &mut SnapshotTransfer,
+    ) -> Result<()> {
         let len = k.len();
         if len != v.len() {
             return Err(Error::Shape("snapshot key and value lengths differ".into()));
         }
         self.check_spans(spans, len)?;
-        if let Some(mut staging) = self.snapshot_staging(len)? {
+        if let Some(staging) = transfer.kv(self.data.device(), len)? {
             for first in (0..len).step_by(staging.len()) {
                 let host = first..(first + staging.len()).min(len);
                 let raw = &mut staging.as_mut_slice()[..host.len()];
@@ -82,7 +98,7 @@ impl KvCache {
                     narrow(raw.iter_mut().step_by(2), &k[host.clone()]);
                     narrow(raw.iter_mut().skip(1).step_by(2), &v[host.clone()]);
                 }
-                self.copy_snapshot(&staging, spans, host, Direction::Upload)?;
+                self.copy_snapshot(staging, spans, host, Direction::Upload)?;
             }
         } else if len > 0 {
             let bits = |input: &[f32]| {
@@ -121,19 +137,6 @@ impl KvCache {
         Ok(())
     }
 
-    fn snapshot_staging(&self, len: usize) -> Result<Option<HostBuffer<u32>>> {
-        // Metal's device buffers already support direct host copies.
-        if len == 0 || cfg!(metal_driver) {
-            return Ok(None);
-        }
-        // Both directions process the mapping on the CPU.
-        match HostBuffer::new_readback(self.data.device(), len.min(STAGING_WORDS)) {
-            Ok(buffer) => Ok(Some(buffer)),
-            Err(e) if e.does_not_fit() => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     fn copy_snapshot(
         &self,
         staging: &HostBuffer<u32>,
@@ -142,9 +145,8 @@ impl KvCache {
         direction: Direction,
     ) -> Result<()> {
         let mut commands = Commands::new(self.data.device())?;
-        let mut copy = |buffer: &DeviceBuffer<u32>, device_at, host_at, len| match direction {
-            Direction::Download => commands.download(buffer, device_at, staging, host_at, len),
-            Direction::Upload => commands.upload(staging, host_at, buffer, device_at, len),
+        let mut copy = |buffer: &DeviceBuffer<u32>, device_at, host_at, len| {
+            direction.copy(&mut commands, buffer, device_at, staging, host_at, len)
         };
         let row = self.kv_dim();
         for (slot, host) in spans {

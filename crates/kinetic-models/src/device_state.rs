@@ -30,6 +30,7 @@ pub(crate) fn ring_to_past(
 
 /// The ring `ring_to_past` reads `past` from; rows of other positions
 /// are zero, which is what a fresh ring holds before the start.
+#[cfg(feature = "cuda")]
 pub(crate) fn past_to_ring(
     past: &[f32],
     channels: usize,

@@ -465,6 +465,24 @@ Each build ran twice per adapter in an interleaved order, with 12 measured pairs
 
 Both builds captured identical live rows and round-tripped them on both adapters. The regression suite also checks a full cache whose staging boundary falls inside a row.
 
+### Reusable Vulkan snapshot staging
+
+A Vulkan model grows and reuses up to 16 MiB of mapped KV staging and 4 MiB of mapped recurrent staging. A delta-rule layer transfers its matrices and live convolution tail together when they fit in the recurrent staging. Restore writes the convolution rows that the saved prefix can still read.
+
+The Qwen3.5-4B Q8_0 model ran on the same RTX 5070 Ti Laptop GPU. Each build measured six whole-model captures and restores per prefix after one warm-up pair, reusing its device state. Both builds reproduced the continuation logits bit for bit.
+
+| Prefix | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 159.2 | 121.9 | 75.4 | 54.0 |
+| 8,192 | 287.6 | 233.0 | 124.9 | 96.5 |
+
+The same model also served five measured Responses request pairs per length and build after a warm-up. Each pair alternated a cold request with a replay of its prompt, with an unrelated short request in between. The replay restored the expected prefix from the memory cache. Both builds returned the expected text. These prefill times include cache handling.
+
+| Cached prefix | Cold before P50 (ms) | Cold after P50 (ms) | Warm before P50 (ms) | Warm after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,352 | 1,772.3 | 1,569.8 | 129.2 | 102.3 |
+| 8,192 | 3,379.3 | 3,018.7 | 172.7 | 147.3 |
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

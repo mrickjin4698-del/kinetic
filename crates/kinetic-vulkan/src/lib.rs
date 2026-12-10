@@ -61,6 +61,7 @@ mod matrix_tile;
 mod norm;
 mod relative;
 mod short_conv;
+mod snapshot;
 
 // The driver: what opens the device, holds its memory, builds its kernels
 // and runs them. Everything above is written against these six modules.
@@ -125,3 +126,4 @@ pub use norm::Residual;
 pub use physical::PhysicalDevice;
 pub use relative::RelativeShape;
 pub use short_conv::{ConvRing, Strided};
+pub use snapshot::SnapshotTransfer;

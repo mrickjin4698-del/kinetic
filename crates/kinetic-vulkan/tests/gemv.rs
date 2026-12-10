@@ -9,7 +9,7 @@ use kinetic_quant::{dequantize, Matrix, TensorType};
 use kinetic_vulkan::{
     AttentionGate, AttentionShape, Batch, Commands, DeltaShape, DeltaState, DeltaWeights, Device,
     DeviceBuffer, DeviceMatrix, Error, Gating, GemvInput, Glu, HostBuffer, Instance, Kernels,
-    KvCache, MatrixScratch, Out, QkvConsts, Rows, SplitKvScratch,
+    KvCache, MatrixScratch, Out, QkvConsts, Rows, SnapshotTransfer, SplitKvScratch,
 };
 
 struct Gpu {
@@ -1160,6 +1160,66 @@ fn delta_journal_mask_matches_modulo_through_replay() {
         // Prepared prompt passes use the paired rule for power-of-two journal
         // sizes. The drafts wrap the journal and span a partial tile.
         check_delta_journal_mask(&gpu, 128, 128, 126, 7);
+    }
+}
+
+#[test]
+fn recurrent_snapshots_restore_only_the_live_convolution_rows() {
+    let shape = DeltaShape {
+        n_k_heads: 1,
+        n_v_heads: 1,
+        head_k_dim: 128,
+        head_v_dim: 32,
+        conv_taps: 4,
+        eps: 1e-5,
+    };
+    let width = shape.conv_taps - 1;
+    let channels = shape.channels();
+    let bits = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .map(|x| x.to_bits())
+            .eq(b.iter().map(|x| x.to_bits()))
+    };
+    for gpu in gpus() {
+        let dev = &gpu.device;
+        let mut transfer = SnapshotTransfer::new(dev);
+        let mut source = DeltaState::new(dev, &shape, 4).unwrap();
+        let mut restored = DeltaState::new(dev, &shape, 4).unwrap();
+        let slots = source.ring().slots();
+        let mut matrices: Vec<f32> = (0..shape.head_v_dim * shape.head_k_dim)
+            .map(|i| i as f32 / 512.0)
+            .collect();
+        matrices[0] = -0.0;
+        let raw: Vec<f32> = (0..slots * channels).map(|i| i as f32 + 1.0).collect();
+        source.load(&matrices).unwrap();
+        source.ring_mut().load(&raw).unwrap();
+        for pos in [0usize, 1, 3, 7, 8, 15] {
+            let (state, past) = source.save_snapshot(pos, &mut transfer).unwrap();
+            assert!(bits(&state, &matrices));
+            for ch in 0..channels {
+                for i in 0..width {
+                    let want = (pos + i)
+                        .checked_sub(width)
+                        .map_or(0.0, |p| raw[(p % slots) * channels + ch]);
+                    assert_eq!(past[ch * width + i].to_bits(), want.to_bits(), "at {pos}");
+                }
+            }
+            let before = restored.ring().save().unwrap();
+            restored
+                .load_snapshot(pos, &state, &past, &mut transfer)
+                .unwrap();
+            assert!(bits(&restored.save().unwrap(), &matrices));
+            let after = restored.ring().save().unwrap();
+            for slot in 0..slots {
+                let range = slot * channels..(slot + 1) * channels;
+                let live = (pos.saturating_sub(width)..pos).any(|p| p % slots == slot);
+                let expected = if live { &raw } else { &before };
+                assert!(
+                    bits(&after[range.clone()], &expected[range]),
+                    "at {pos}, slot {slot}"
+                );
+            }
+        }
     }
 }
 

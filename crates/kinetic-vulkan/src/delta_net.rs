@@ -6,8 +6,9 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::gemv::GemvInput;
 use crate::kernels::Kernels;
-use crate::memory::DeviceBuffer;
-use crate::short_conv::ConvRing;
+use crate::memory::{DeviceBuffer, HostBuffer};
+use crate::short_conv::{ConvRing, ConvTail};
+use crate::snapshot::{Direction, SnapshotTransfer};
 
 /// The key head size the recurrence kernel handles, four values per lane.
 const HEAD_K_DIM: usize = 128;
@@ -182,6 +183,75 @@ impl DeltaState {
     /// Writes the matrices as [`DeltaState::save`] gives them.
     pub fn load(&mut self, matrices: &[f32]) -> Result<()> {
         self.state.copy_from(matrices)
+    }
+
+    /// Captures the recurrent matrices and live convolution rows together.
+    pub fn save_snapshot(
+        &self,
+        pos: usize,
+        transfer: &mut SnapshotTransfer,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let tail = self.ring.tail(pos);
+        let matrices = self.state.len();
+        let Some(staging) = transfer.recurrent(self.state.device(), matrices + tail.len())? else {
+            return Ok((self.save()?, self.ring.save_past(pos)?));
+        };
+        self.copy_snapshot(staging, &tail, Direction::Download)?;
+        let (state, rows) = staging.as_slice()[..matrices + tail.len()].split_at(matrices);
+        Ok((state.to_vec(), tail.unpack(rows)))
+    }
+
+    /// Restores the matrices and convolution tail as [`DeltaState::save_snapshot`] gives them.
+    pub fn load_snapshot(
+        &mut self,
+        pos: usize,
+        matrices: &[f32],
+        past: &[f32],
+        transfer: &mut SnapshotTransfer,
+    ) -> Result<()> {
+        let tail = self.ring.tail(pos);
+        tail.check(past)?;
+        if matrices.len() != self.state.len() {
+            return Err(Error::Shape(
+                "delta-rule snapshot has the wrong matrix length".into(),
+            ));
+        }
+        let Some(staging) = transfer.recurrent(self.state.device(), matrices.len() + tail.len())?
+        else {
+            self.load(matrices)?;
+            return self.ring.load_past(pos, past);
+        };
+        let (state, rows) =
+            staging.as_mut_slice()[..matrices.len() + tail.len()].split_at_mut(matrices.len());
+        state.copy_from_slice(matrices);
+        tail.pack(past, rows);
+        self.copy_snapshot(staging, &tail, Direction::Upload)
+    }
+
+    fn copy_snapshot(
+        &self,
+        staging: &HostBuffer<f32>,
+        tail: &ConvTail,
+        direction: Direction,
+    ) -> Result<()> {
+        let matrices = self.state.len();
+        let mut commands = Commands::new(self.state.device())?;
+        commands.independent(|commands| {
+            direction.copy(commands, &self.state, 0, staging, 0, matrices)?;
+            for (slot, host) in tail.spans() {
+                direction.copy(
+                    commands,
+                    self.ring.data(),
+                    slot,
+                    staging,
+                    matrices + host.start,
+                    host.len(),
+                )?;
+            }
+            Ok(())
+        })?;
+        commands.submit()?;
+        Ok(())
     }
 
     /// The convolution's recent inputs.
