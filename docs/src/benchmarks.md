@@ -400,6 +400,19 @@ Each build performed six measured captures and restores per length on the same m
 
 Across three fresh servers per build, the Responses disk lookup and restore median was 399.9 to 371.2 ms for 4,096 reused tokens and 816.5 to 824.6 ms for 8,192. All requests reused the expected prefix and returned the expected text. The 4,096-token snapshot pair had matching payload digests after excluding the measured prefill rate and the enclosing checksum.
 
+### CUDA snapshot capture from a current mark
+
+When Warm Start takes a mark at the end of the current CUDA prefix, snapshot capture copies the marked layers from that host checkpoint. Capture reads the live device buffers for layers without a proven current mark.
+
+Each build ran twice on the same Qwen3.5-4B Q8_0 model and RTX 5070 Ti Laptop GPU. Each run measured eight capture pairs per length after one warm-up pair. A pair captured the same live state on the marked and unmarked paths.
+
+| Prefix | Marked before P50 (ms) | Marked after P50 (ms) | Unmarked before P50 (ms) | Unmarked after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 62.4 | 51.8 | 58.5 | 59.3 |
+| 12,288 | 138.8 | 128.2 | 143.6 | 142.1 |
+
+Both builds wrote matching snapshot payloads at both lengths after excluding the measured prefill rate and the enclosing checksum. Each build restored the other's snapshot after restart and returned the expected Responses text.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

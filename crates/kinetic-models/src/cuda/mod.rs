@@ -271,6 +271,8 @@ pub struct CudaState {
     /// Host copies of recurrent layers at earlier lengths, for the warm
     /// cache; see [`Model::mark`].
     marks: Vec<Mark>,
+    /// The last mark was copied from the live buffers and they still match it.
+    mark_is_live: bool,
 }
 
 impl CudaState {
@@ -286,6 +288,7 @@ impl CudaState {
     /// Drops every mark, as [`State::forget_marks`] does.
     pub fn forget_marks(&mut self) {
         self.marks.clear();
+        self.mark_is_live = false;
     }
 }
 
@@ -700,6 +703,7 @@ impl<'m> CudaModel<'m> {
             step: None,
             id: lanes::next_id(),
             marks: Vec::new(),
+            mark_is_live: false,
         })
     }
 
@@ -825,6 +829,7 @@ impl<'m> CudaModel<'m> {
         if let Some(start) = state.checkpoint {
             self.rollback(state, state.pos - start)?;
         }
+        state.mark_is_live = false;
         state.checkpoint = Some(state.pos);
         self.checkpoint_front(&mut state.work);
         Ok(())
@@ -948,6 +953,7 @@ impl<'m> CudaModel<'m> {
             return Ok(false);
         }
         self.check_forward(state, tokens)?;
+        state.mark_is_live = false;
         self.with_prefill_work(state, tokens.len(), |state| {
             for chunk in batches(tokens, state.pos, true, self.batch_rows()) {
                 state.work.batch.set(state.pos, chunk, &self.gpu.stream)?;
@@ -991,6 +997,7 @@ impl<'m> CudaModel<'m> {
         logits: bool,
     ) -> kinetic_cuda::Result<Output> {
         let since = self.check_forward(state, tokens)?;
+        state.mark_is_live = false;
         let whole = since.is_some() && self.verify_rows() > MAX_BATCH;
         let _exact = whole.then(|| ExactRows::on(&self.gpu.kernels));
         let d = self.n_embd;

@@ -196,10 +196,19 @@ impl CudaModel<'_> {
         let mut host = model.new_state();
         host.pos = state.pos;
         host.layers[..self.front].clone_from_slice(&state.work.front);
-        for ((gpu, layer, ls), hs) in self
+        let mark = state
+            .marks
+            .last()
+            .filter(|m| state.mark_is_live && m.pos == state.pos);
+        for (i, ((gpu, layer, ls), hs)) in self
             .layer_states(&state.work)
             .zip(&mut host.layers[self.front..])
+            .enumerate()
         {
+            if let Some(saved) = mark.and_then(|m| m.layers[self.front + i].as_ref()) {
+                *hs = saved.clone();
+                continue;
+            }
             let bufs = layer.mixer.save(gpu, ls, state.pos)?;
             for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
                 *dst = src;
@@ -220,6 +229,9 @@ impl CudaModel<'_> {
     /// [`CudaModel::device_state`] into the buffers of `dev`, a state of
     /// this model whose contents it replaces, which saves allocating them.
     pub fn load_state(&self, dev: &mut CudaState, state: &State) -> kinetic_cuda::Result<()> {
+        // An imported mark can hold different values from the live layers
+        // at the same length.
+        dev.mark_is_live = false;
         if state.pos == 0 {
             return self.reset_state(dev);
         }
@@ -245,7 +257,7 @@ impl CudaModel<'_> {
         }
         dev.pos = 0;
         dev.checkpoint = None;
-        dev.marks.clear();
+        dev.forget_marks();
         dev.work.batch.set_grid_shift(0);
         dev.work.front = self.new_front();
         self.device_layers(&mut dev.work)
@@ -277,6 +289,7 @@ impl CudaModel<'_> {
             self.reset_state(state)?;
             return Ok(0);
         }
+        state.mark_is_live = false;
         let mark = state.marks.iter().position(|m| m.pos == to);
         let saved = |i: usize| mark.and_then(|m| state.marks[m].layers[i].as_ref());
         for (i, (host, ls)) in model.layers.iter().zip(&mut state.work.front).enumerate() {
@@ -328,6 +341,7 @@ impl CudaModel<'_> {
             pos: state.pos,
             layers: layers.into(),
         });
+        state.mark_is_live = state.checkpoint.is_none();
         Ok(())
     }
 }
@@ -384,5 +398,61 @@ impl Runner for CudaRunner<'_, '_> {
         // Narrowing keys and values and copying over PCIe, as measured on
         // an RTX 3060 Laptop; the cache then times its own restores.
         1.0 / 1.5e9
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kinetic_gguf::GgufFile;
+
+    use super::*;
+
+    fn same_buffers(a: &MixerState, b: &MixerState) -> bool {
+        let (a, b) = (a.buffers(), b.buffers());
+        a.len() == b.len()
+            && a.into_iter().zip(b).all(|(a, b)| {
+                a.iter()
+                    .map(|v| v.to_bits())
+                    .eq(b.iter().map(|v| v.to_bits()))
+            })
+    }
+
+    #[test]
+    #[ignore = "needs KINETIC_TEST_GGUF with marked layers and a CUDA device"]
+    fn host_capture_checks_live_mark_provenance() {
+        let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+        let file = GgufFile::open(&path).unwrap();
+        let model = crate::load(&file).unwrap();
+        let gpu = CudaModel::load(&model, 16).unwrap();
+        let mut state = gpu.new_state().unwrap();
+        gpu.run_greedy(&mut state, &[1, 400, 1000, 23], false)
+            .unwrap();
+        gpu.mark(&model, &mut state).unwrap();
+        let marked = gpu.host_state(&model, &state).unwrap();
+        let check = |actual: &State, expected: &State| {
+            assert_eq!(actual.pos, expected.pos);
+            assert_eq!(actual.layers.len(), expected.layers.len());
+            for (i, (a, b)) in actual.layers.iter().zip(&expected.layers).enumerate() {
+                assert!(same_buffers(a, b), "layer {i} differs");
+            }
+        };
+        state.forget_marks();
+        check(&marked, &gpu.host_state(&model, &state).unwrap());
+        gpu.mark(&model, &mut state).unwrap();
+
+        let mut other = gpu.new_state().unwrap();
+        gpu.run_greedy(&mut other, &[1, 400, 1000, 24], false)
+            .unwrap();
+        let mut imported = gpu.host_state(&model, &other).unwrap();
+        imported.marks = marked.marks;
+        assert!(imported.marks[0]
+            .layers
+            .iter()
+            .zip(&imported.layers)
+            .any(|(m, live)| m.as_ref().is_some_and(|s| !same_buffers(s, live))));
+        gpu.load_state(&mut state, &imported).unwrap();
+        // Deduplicating the imported mark at this length must preserve its provenance.
+        gpu.mark(&model, &mut state).unwrap();
+        check(&gpu.host_state(&model, &state).unwrap(), &imported);
     }
 }

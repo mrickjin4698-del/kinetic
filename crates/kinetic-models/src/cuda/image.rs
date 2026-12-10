@@ -52,6 +52,7 @@ impl CudaModel<'_> {
                 self.context
             )));
         }
+        state.mark_is_live = false;
         let grid_rope = self.host.grid_rope;
         let shift = state.work.batch.grid_shift();
         let t = (state.pos - shift) as u32;

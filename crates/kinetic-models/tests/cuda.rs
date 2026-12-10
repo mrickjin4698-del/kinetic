@@ -10,7 +10,7 @@ use std::cell::Cell;
 use kinetic_gguf::GgufFile;
 use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, Run};
 use kinetic_models::speculative::Target;
-use kinetic_models::warm::Warm;
+use kinetic_models::warm::{Runner, Warm};
 
 const PROMPT: [u32; 12] = [1, 400, 1000, 23, 5000, 77, 901, 12, 3333, 600, 45, 2024];
 const NEXT: [u32; 6] = [300, 3000, 30, 7, 777, 90];
@@ -195,9 +195,15 @@ fn rollback_leaves_the_state_as_if_never_run(gpu: &CudaModel) {
     assert_eq!(bits(&after_rollback), bits(&expected));
 }
 
-fn a_host_copy_restores_the_state(gpu: &CudaModel, model: &kinetic_models::Model) {
+fn a_host_copy_restores_the_state<'m>(gpu: &CudaModel<'m>, model: &kinetic_models::Model<'m>) {
     let mut state = gpu.new_state().unwrap();
     gpu.run(&mut state, &PROMPT, false).unwrap();
+    let runner = CudaRunner {
+        gpu,
+        model,
+        spare: Cell::new(None),
+    };
+    runner.mark(&mut state);
     let host = gpu.host_state(model, &state).unwrap();
     let mut restored = gpu.device_state(&host).unwrap();
     let expected = gpu.run(&mut state, &NEXT, true).unwrap().logits;

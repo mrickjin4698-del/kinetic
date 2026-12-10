@@ -213,6 +213,7 @@ impl CudaModel<'_> {
             })
             .collect();
         for r in runs.iter_mut() {
+            r.state.mark_is_live = false;
             r.state.work.batch.set(r.state.pos, r.tokens, stream)?;
         }
         let heads: Vec<Range<usize>> = runs
