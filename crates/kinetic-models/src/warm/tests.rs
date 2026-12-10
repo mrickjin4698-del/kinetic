@@ -122,6 +122,16 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
     assert_eq!(bits(&r.f32s(raw.len()).unwrap()), bits(&raw));
     r.finish().unwrap();
 
+    let keep = (1 << 15) + 1;
+    let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+    r.enable_compact();
+    assert_eq!(
+        bits(&r.f32_prefix(packed.len(), keep).unwrap()),
+        bits(&packed[..keep])
+    );
+    assert_eq!(bits(&r.f32_prefix(raw.len(), 2).unwrap()), bits(&raw[..2]));
+    r.finish().unwrap();
+
     let mut truncated = Reader::new(&encoded[..8], 8);
     truncated.enable_compact();
     assert_eq!(
@@ -129,11 +139,11 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
         io::ErrorKind::UnexpectedEof
     );
 
-    encoded[8] ^= 1;
+    encoded[8 + packed.len() * 2 - 1] ^= 1;
     let mut r = Reader::new(&encoded[..], encoded.len() as u64);
     r.enable_compact();
-    r.f32s(packed.len()).unwrap();
-    r.f32s(raw.len()).unwrap();
+    r.f32_prefix(packed.len(), keep).unwrap();
+    r.f32_prefix(raw.len(), 0).unwrap();
     assert_eq!(r.finish().unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
@@ -252,6 +262,10 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
 
     let next = tokens(8, 2, model.n_vocab());
     let expected = bits(&model.forward_batch(&mut full.clone(), &next));
+    let snapshot = meta(full.len(), &full.marks().collect::<Vec<_>>(), false);
+    let keep = a;
+    let mut reference = model.copy_prefix(&full, keep);
+    let expected_prefix = bits(&model.forward_batch(&mut reference, &next));
     for compact in [false, true] {
         let mut w = Writer::new(Vec::new());
         if compact {
@@ -263,10 +277,25 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
         if compact {
             r.enable_compact();
         }
-        let mut loaded = codec::read_state(&mut r, &model).unwrap();
+        let (mut loaded, bytes) = codec::read_state(&mut r, &model, &snapshot, full.len()).unwrap();
         r.finish().unwrap();
         assert!(loaded.marks().eq(full.marks()));
+        assert_eq!(bytes, codec::state_bytes(&full));
         assert_eq!(bits(&model.forward_batch(&mut loaded, &next)), expected);
+
+        let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+        if compact {
+            r.enable_compact();
+        }
+        let (mut prefix, bytes) = codec::read_state(&mut r, &model, &snapshot, keep).unwrap();
+        r.finish().unwrap();
+        assert_eq!(prefix.len(), keep);
+        assert!(prefix.marks().eq(full.marks().filter(|&pos| pos <= keep)));
+        assert_eq!(bytes, codec::state_bytes(&full));
+        assert_eq!(
+            bits(&model.forward_batch(&mut prefix, &next)),
+            expected_prefix
+        );
 
         let len = encoded.len();
         encoded[len / 2] ^= 1;
@@ -274,7 +303,7 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
         if compact {
             r.enable_compact();
         }
-        let read = codec::read_state(&mut r, &model).and_then(|_| r.finish());
+        let read = codec::read_state(&mut r, &model, &snapshot, keep).and_then(|_| r.finish());
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

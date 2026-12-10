@@ -336,6 +336,19 @@ Three fresh servers per build ran each request on the same model and GPU against
 
 A short-overlap control recomputed from the start, and the complete 8,192-token control restored from disk.
 
+### Warm Start prefix decoding
+
+When a snapshot exceeds the memory cache budget and a request reuses a shorter prefix, the reader materializes the reusable state and its checkpoints. The checksum covers every byte of the snapshot, including discarded buffers.
+
+Four fresh servers per build restored each prefix from the same 1.04 GB file, which expands to 1.49 GB. The model and GPU matched the preceding test. All requests resumed at the expected checkpoint and returned the expected text.
+
+| Prefix from the 12,288-token snapshot | Restore before P50 (ms) | Restore after P50 (ms) | First text before P50 (ms) | First text after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 9,216 | 1,102.8 | 932.0 | 1,605.3 | 1,461.4 |
+| 10,240 | 1,123.5 | 1,037.2 | 1,697.4 | 1,645.6 |
+
+Control requests restored the complete large snapshot, the shorter branch from a snapshot that fit in memory, and an earlier version 1 snapshot.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

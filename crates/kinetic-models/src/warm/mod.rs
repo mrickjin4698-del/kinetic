@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::{Model, State};
-use disk::Disk;
+use disk::{Disk, Loaded};
 use hash::Hasher;
 
 /// Marks are taken at multiples of this many tokens, or of a larger
@@ -490,7 +490,7 @@ impl<'m> Warm<'m> {
 
     /// The saved state, reusable length and original prefill rate for the
     /// hit expected to save the most time. Restoring costs the live prefix
-    /// bytes. A disk hit also costs reading and decoding the whole file.
+    /// bytes. A disk hit also costs reading and checking the whole file.
     fn find(&mut self, prompt: &[u32], initial_rate: f64) -> Option<(Arc<Saved>, usize, f64)> {
         if let Some(disk) = &mut self.disk {
             disk.refresh();
@@ -539,13 +539,23 @@ impl<'m> Warm<'m> {
         let disk = self.disk.as_mut().zip(on_disk);
         if let Some((disk, (i, hit, _))) = disk.filter(|d| memory.is_none_or(|m| d.1 .2 > m.2)) {
             let start = Instant::now();
-            if let Ok(entry) = disk.load(i, self.model) {
-                let bytes = disk.files[i].file_bytes;
-                let measured = start.elapsed().as_secs_f64() / bytes.max(1) as f64;
+            if let Ok(loaded) = disk.load(i, self.model, hit, self.budget) {
+                let file = &disk.files[i];
+                let rate = file.meta.rate;
+                let measured = start.elapsed().as_secs_f64() / file.file_bytes.max(1) as f64;
                 self.load_rate = average(Some(self.load_rate), measured);
-                let selected = (Arc::clone(&entry.saved), hit, entry.meta.rate);
-                self.keep(entry);
-                return Some(selected);
+                let saved = match loaded {
+                    Loaded::Complete(entry) => {
+                        let saved = Arc::clone(&entry.saved);
+                        self.keep(entry);
+                        saved
+                    }
+                    Loaded::Prefix(state) => Arc::new(Saved {
+                        state,
+                        logits: Vec::new(),
+                    }),
+                };
+                return Some((saved, hit, rate));
             }
         }
         memory.map(|(i, hit, _)| {

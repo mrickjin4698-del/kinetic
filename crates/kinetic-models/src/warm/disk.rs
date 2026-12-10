@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use super::codec::{self, invalid, Reader, Writer, MAX_TOKENS};
 use super::{hash::Hasher, Entry, Meta, Saved};
-use crate::Model;
+use crate::{Model, State};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"KNWARM\0\0");
 const RAW_VERSION: u64 = 1;
@@ -36,6 +36,11 @@ pub struct Indexed {
     pub path: PathBuf,
     pub meta: Meta,
     pub file_bytes: usize,
+}
+
+pub enum Loaded {
+    Complete(Entry),
+    Prefix(State),
 }
 
 impl Disk {
@@ -123,11 +128,19 @@ impl Disk {
         Ok(())
     }
 
-    /// Reads file `i` in full. A file that fails its checks is deleted.
-    pub fn load(&mut self, i: usize, model: &Model) -> io::Result<Entry> {
+    /// Checks file `i` in full and restores its state or just the requested
+    /// prefix if the complete entry would exceed the memory cache budget.
+    /// A file that fails its checks is deleted.
+    pub fn load(
+        &mut self,
+        i: usize,
+        model: &Model,
+        hit: usize,
+        memory_budget: usize,
+    ) -> io::Result<Loaded> {
         self.wait();
         let f = &self.files[i];
-        let entry = read_entry(&f.path, self.model_id, &f.meta, model);
+        let entry = read_entry(&f.path, self.model_id, &f.meta, model, hit, memory_budget);
         if entry.is_ok() {
             let _ = File::options()
                 .write(true)
@@ -237,6 +250,26 @@ struct Header {
     restore_bytes: Option<usize>,
 }
 
+impl Header {
+    fn expanded_bytes(&self, model: &Model) -> usize {
+        self.restore_bytes.unwrap_or_else(|| {
+            let len = self.meta.tokens.len();
+            let marks: usize = model
+                .layers
+                .iter()
+                .filter(|layer| layer.mixer.needs_mark())
+                .flat_map(|layer| {
+                    self.meta
+                        .marks
+                        .iter()
+                        .map(move |&pos| layer.mixer.state_bytes(pos))
+                })
+                .sum();
+            model.state_bytes(len) + marks + 4 * (len + model.n_vocab())
+        })
+    }
+}
+
 fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Header> {
     let magic = r.u64()?;
     let version = r.u64()?;
@@ -279,24 +312,42 @@ fn read_header(path: &Path, model_id: u64) -> io::Result<Header> {
     header(&mut reader(path, 1 << 13)?, model_id)
 }
 
-fn read_entry(path: &Path, model_id: u64, meta: &Meta, model: &Model) -> io::Result<Entry> {
+fn read_entry(
+    path: &Path,
+    model_id: u64,
+    meta: &Meta,
+    model: &Model,
+    hit: usize,
+    memory_budget: usize,
+) -> io::Result<Loaded> {
     let mut r = reader(path, 1 << 20)?;
     let header = header(&mut r, model_id)?;
     if header.meta != *meta {
         return Err(invalid("file changed since it was indexed"));
     }
-    let state = codec::read_state(&mut r, model)?;
-    let logits = r.f32s(model.n_vocab())?;
+    let len = meta.tokens.len();
+    let keep = if hit < len && header.expanded_bytes(model) > memory_budget {
+        hit
+    } else {
+        len
+    };
+    let (state, state_bytes) = codec::read_state(&mut r, model, meta, keep)?;
+    let logits = if keep == len {
+        r.f32s(model.n_vocab())?
+    } else {
+        r.f32_prefix(model.n_vocab(), 0)?
+    };
     r.finish()?;
-    if state.len() != meta.tokens.len() || !state.marks().eq(meta.marks.iter().copied()) {
-        return Err(invalid("state does not match its header"));
-    }
-    let entry = Entry::new(header.meta, state, logits);
+    let expanded_bytes = state_bytes + 4 * (len + model.n_vocab());
     if header
         .restore_bytes
-        .is_some_and(|bytes| bytes != entry.bytes)
+        .is_some_and(|bytes| bytes != expanded_bytes)
     {
         return Err(invalid("state size does not match its header"));
     }
-    Ok(entry)
+    if keep == len {
+        Ok(Loaded::Complete(Entry::new(header.meta, state, logits)))
+    } else {
+        Ok(Loaded::Prefix(state))
+    }
 }

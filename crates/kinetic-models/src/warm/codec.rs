@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use half::f16;
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 
-use super::hash::Hasher;
+use super::{hash::Hasher, Meta};
 use crate::blocks::{Mixer, MixerState};
 use crate::model::Mark;
 use crate::{Model, State};
@@ -139,13 +139,13 @@ impl<R: Read> Reader<R> {
     }
 
     /// Reserves the destination once the encoded payload fits in the input.
-    fn reserve_buffer<T>(&self, len: usize, width: usize) -> io::Result<Vec<T>> {
+    fn reserve_buffer<T>(&self, len: usize, keep: usize, width: usize) -> io::Result<Vec<T>> {
         let bytes = len
             .checked_mul(width)
             .ok_or_else(|| invalid("buffer is too large"))?;
         self.require(bytes as u64)?;
         let mut out = Vec::new();
-        out.try_reserve_exact(len)
+        out.try_reserve_exact(keep)
             .map_err(|_| invalid("buffer is too large"))?;
         Ok(out)
     }
@@ -166,61 +166,78 @@ impl<R: Read> Reader<R> {
 
     pub fn u32s(&mut self, max: usize) -> io::Result<Vec<u32>> {
         let len = self.len(max)?;
-        self.words(len)
+        self.words(len, len)
     }
 
     /// Exactly `len` values; anything else means the file is not for this
     /// model.
     pub fn f32s(&mut self, len: usize) -> io::Result<Vec<f32>> {
+        self.f32_prefix(len, len)
+    }
+
+    /// Checksums the entire encoded buffer and decodes its first `keep` values.
+    pub fn f32_prefix(&mut self, len: usize, keep: usize) -> io::Result<Vec<f32>> {
+        if keep > len {
+            return Err(invalid("buffer prefix is too long"));
+        }
         let size = self.u64()?;
         if size == len as u64 {
-            return Ok(self.words(len)?.into_iter().map(f32::from_bits).collect());
+            return Ok(self
+                .words(len, keep)?
+                .into_iter()
+                .map(f32::from_bits)
+                .collect());
         }
         if !self.compact || size != (len as u64 | HALF_BUFFER) {
             return Err(invalid("buffer size does not match the model"));
         }
 
-        let mut out = self.reserve_buffer(len, 2)?;
+        let mut out = self.reserve_buffer(len, keep, 2)?;
         let chunk = len.min(CHUNK / 2);
         let mut bytes = vec![0; 2 * chunk];
-        let mut bits = vec![0u16; chunk];
-        let mut values = vec![0.0; chunk];
-        while out.len() < len {
-            let n = (len - out.len()).min(chunk);
+        let mut bits = vec![0u16; chunk.min(keep)];
+        let mut values = vec![0.0; chunk.min(keep)];
+        let mut read = 0;
+        while read < len {
+            let n = (len - read).min(chunk);
             let bytes = &mut bytes[..2 * n];
-            let bits = &mut bits[..n];
             self.read_exact(bytes)?;
             self.hash.bytes(bytes);
-            for (word, &pair) in bits.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                *word = u16::from_le_bytes(pair);
+            let retained = n.min(keep - out.len());
+            if retained > 0 {
+                let bits = &mut bits[..retained];
+                for (word, &pair) in bits.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *word = u16::from_le_bytes(pair);
+                }
+                let values = &mut values[..retained];
+                bits.reinterpret_cast::<f16>().convert_to_f32_slice(values);
+                out.extend_from_slice(values);
             }
-            let values = &mut values[..n];
-            bits.reinterpret_cast::<f16>().convert_to_f32_slice(values);
-            out.extend_from_slice(values);
+            read += n;
         }
         Ok(out)
     }
 
-    fn words(&mut self, len: usize) -> io::Result<Vec<u32>> {
-        let mut out = self.reserve_buffer(len, 4)?;
+    fn words(&mut self, len: usize, keep: usize) -> io::Result<Vec<u32>> {
+        let mut out = self.reserve_buffer(len, keep, 4)?;
         let chunk = len.min(CHUNK / 4);
         let mut buf = vec![0; 4 * chunk];
-        while out.len() < len {
+        let mut read = 0;
+        while read < len {
             let start = out.len();
-            let n = (len - start).min(chunk);
+            let n = (len - read).min(chunk);
             let bytes = &mut buf[..4 * n];
             self.read_exact(bytes)?;
-            out.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u32::from_le_bytes),
-            );
+            let retained = n.min(keep - start);
+            let (kept, discarded) = bytes.as_chunks::<4>().0.split_at(retained);
+            out.extend(kept.iter().copied().map(u32::from_le_bytes));
             for &word in &out[start..] {
                 self.hash.word(word.into());
             }
+            for &word in discarded {
+                self.hash.word(u32::from_le_bytes(word).into());
+            }
+            read += n;
         }
         Ok(out)
     }
@@ -284,51 +301,98 @@ fn write_buffers<W: Write>(w: &mut Writer<W>, state: &MixerState) -> io::Result<
     state.buffers().into_iter().try_for_each(|b| w.f32s(b))
 }
 
-/// Reads a state written by [`write_state`] for the same model.
-pub fn read_state<R: Read>(r: &mut Reader<R>, model: &Model) -> io::Result<State> {
-    let mut state = model.new_state();
-    state.pos = r.len(MAX_TOKENS)?;
-    for (layer, ls) in model.layers.iter().zip(&mut state.layers) {
-        read_buffers(r, &layer.mixer, ls, state.pos)?;
+/// Reads a state and returns the requested prefix and the full expanded size.
+pub fn read_state<R: Read>(
+    r: &mut Reader<R>,
+    model: &Model,
+    meta: &Meta,
+    keep: usize,
+) -> io::Result<(State, usize)> {
+    let len = r.len(MAX_TOKENS)?;
+    if len != meta.tokens.len() || keep > len {
+        return Err(invalid("state does not match its header"));
     }
-    let n = r.len(state.pos + 1)?;
-    for _ in 0..n {
-        let pos = r.len(state.pos)?;
-        if state.marks.last().is_some_and(|m| m.pos >= pos) {
+    let cut_at_mark = keep < len && meta.marks.contains(&keep);
+    if keep < len && !cut_at_mark && !model.layers.iter().all(|l| l.mixer.truncates_in_place(len)) {
+        return Err(invalid("prefix has no checkpoint"));
+    }
+
+    let mut state = model.new_state();
+    state.pos = keep;
+    let mut floats = 0;
+    for (layer, ls) in model.layers.iter().zip(&mut state.layers) {
+        let use_live = !cut_at_mark || !layer.mixer.needs_mark();
+        floats += read_buffers(r, &layer.mixer, use_live.then_some(ls), len, keep)?;
+    }
+    if r.len(len + 1)? != meta.marks.len() {
+        return Err(invalid("state does not match its header"));
+    }
+    let mut previous = None;
+    for &expected in &meta.marks {
+        let pos = r.len(len)?;
+        if pos != expected || previous.is_some_and(|prev| prev >= pos) {
             return Err(invalid("marks out of order"));
         }
-        let mut layers = Vec::with_capacity(model.layers.len());
-        for (layer, live) in model.layers.iter().zip(&state.layers) {
+        previous = Some(pos);
+        let retain = pos <= keep;
+        let mut layers = Vec::new();
+        if retain {
+            layers.reserve_exact(model.layers.len());
+        }
+        for (layer, live) in model.layers.iter().zip(&mut state.layers) {
             let needs_mark = layer.mixer.needs_mark();
-            layers.push(match r.u64()? {
+            let saved = match r.u64()? {
                 0 if !needs_mark => None,
                 1 if needs_mark => {
-                    let mut s = layer.mixer.new_state();
-                    read_buffers(r, &layer.mixer, &mut s, pos)?;
-                    Some(s)
+                    let mut s = retain.then(|| layer.mixer.new_state());
+                    floats += read_buffers(r, &layer.mixer, s.as_mut(), pos, pos)?;
+                    s
                 }
-                2 if needs_mark && r.compact && pos == state.pos => Some(live.clone()),
+                2 if needs_mark && r.compact && pos == len => {
+                    floats += layer.mixer.buffer_lens(pos).iter().sum::<usize>();
+                    retain.then(|| live.clone())
+                }
                 _ => return Err(invalid("mark does not match the model")),
+            };
+            if cut_at_mark && pos == keep {
+                if let Some(s) = &saved {
+                    *live = s.clone();
+                }
+            }
+            if retain {
+                layers.push(saved);
+            }
+        }
+        if retain {
+            state.marks.push(Mark {
+                pos,
+                layers: layers.into(),
             });
         }
-        state.marks.push(Mark {
-            pos,
-            layers: layers.into(),
-        });
     }
-    Ok(state)
+    Ok((state, floats * size_of::<f32>()))
 }
 
 fn read_buffers<R: Read>(
     r: &mut Reader<R>,
     mixer: &Mixer,
-    state: &mut MixerState,
+    state: Option<&mut MixerState>,
     pos: usize,
-) -> io::Result<()> {
-    for (buf, len) in state.buffers_mut().into_iter().zip(mixer.buffer_lens(pos)) {
-        *buf = r.f32s(len)?;
+    keep: usize,
+) -> io::Result<usize> {
+    let lengths = mixer.buffer_lens(pos);
+    if let Some(state) = state {
+        let shortened = (keep < pos).then(|| mixer.buffer_lens(keep));
+        let retained = shortened.as_deref().unwrap_or(&lengths);
+        for ((buf, &len), &keep) in state.buffers_mut().into_iter().zip(&lengths).zip(retained) {
+            *buf = r.f32_prefix(len, keep)?;
+        }
+    } else {
+        for &len in &lengths {
+            r.f32_prefix(len, 0)?;
+        }
     }
-    Ok(())
+    Ok(lengths.iter().sum())
 }
 
 /// Bytes a state takes in memory, marks included.
