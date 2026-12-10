@@ -323,6 +323,19 @@ On the same model and GPU, four fresh servers per build restored each of the sam
 
 The new reader also restored a version 1 snapshot. The previous reader restored a version 2 snapshot written by the new build.
 
+### Warm Start cache selection
+
+A disk snapshot can serve a single request even if its expanded state exceeds the memory cache budget. Selection charges for reading and decoding the complete file and restoring the live bytes of the reusable prefix. Complete restores and shorter prefix restores have separate rate estimates.
+
+Three fresh servers per build ran each request on the same model and GPU against identical snapshots. The 12,288-token snapshot expanded to 1.49 GB, above the server's 1 GiB memory cache budget. The branch used the 7,168-token checkpoint from the 8,192-token snapshot. All requests returned the expected text.
+
+| Request after restart | Reused tokens before | Reused tokens after | First text before P50 (ms) | First text after P50 (ms) |
+|:---|---:|---:|---:|---:|
+| Complete 12,288-token prefix | 0 | 12,288 | 4,934.1 | 1,297.1 |
+| Branch from the 8,192-token snapshot | 0 | 7,168 | 2,462.6 | 1,387.0 |
+
+A short-overlap control recomputed from the start, and the complete 8,192-token control restored from disk.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

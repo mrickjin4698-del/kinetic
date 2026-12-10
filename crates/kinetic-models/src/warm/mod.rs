@@ -62,8 +62,8 @@ pub trait Runner {
     /// Saves what a later truncation needs to return to the current length,
     /// as [`Model::mark`] does.
     fn mark(&self, state: &mut Self::State);
-    /// Seconds per byte of host state that [`Runner::restore`] is expected
-    /// to take before any restore has been timed.
+    /// Seconds per byte of live host state that [`Runner::restore`] is
+    /// expected to take before any restore has been timed.
     fn restore_rate(&self) -> f64;
 }
 
@@ -217,9 +217,11 @@ pub struct Warm<'m> {
     disk: Option<Disk>,
     /// Seconds per token of the latest prefill.
     rate: f64,
-    /// Measured seconds per byte of restoring a state on the runner, and of
-    /// reading one from disk.
+    /// Measured seconds per live byte for a complete restore and for one
+    /// that first copies a shorter prefix.
     restore_rate: Option<f64>,
+    prefix_restore_rate: Option<f64>,
+    /// Measured seconds per encoded byte for loading a file from disk.
     load_rate: f64,
 }
 
@@ -240,6 +242,7 @@ impl<'m> Warm<'m> {
             disk: None,
             rate: 0.0,
             restore_rate: None,
+            prefix_restore_rate: None,
             load_rate: LOAD_RATE,
         }
     }
@@ -385,29 +388,41 @@ impl<'m> Warm<'m> {
         runner: &R,
         prompt: &[u32],
     ) -> (R::State, usize, Option<Vec<f32>>, f64) {
-        let restore_rate = self.restore_rate.unwrap_or_else(|| runner.restore_rate());
-        match self.find(prompt, restore_rate) {
-            Some((i, hit)) => {
-                let restore = Instant::now();
-                self.clock += 1;
-                let e = &mut self.entries[i];
-                e.used = self.clock;
-                let cached = &e.saved.state;
-                let logits = (hit == prompt.len()).then(|| e.saved.logits.clone());
-                let (rate, bytes) = (e.meta.rate, e.bytes);
-                let state = if hit == cached.len() && !cached.has_checkpoint() {
-                    runner.restore_ref(cached)
-                } else {
-                    let state = self.model.copy_prefix(cached, hit);
-                    debug_assert_eq!(state.len(), hit);
-                    runner.restore(state)
-                };
-                let measured = restore.elapsed().as_secs_f64() / bytes.max(1) as f64;
-                self.restore_rate = Some(average(self.restore_rate, measured));
-                (state, hit, logits, rate)
+        let Some((saved, hit, rate)) = self.find(prompt, runner.restore_rate()) else {
+            return (runner.restore(self.model.new_state()), 0, None, 0.0);
+        };
+        let saved = match Arc::try_unwrap(saved) {
+            // A disk hit can serve this request even when it did not fit in
+            // the memory cache. Its owned state can be cut back in place.
+            Ok(Saved { mut state, logits }) => {
+                let reached = self.model.truncate(&mut state, hit);
+                debug_assert_eq!(reached, hit);
+                let logits = (hit == prompt.len()).then_some(logits);
+                return (runner.restore(state), hit, logits, rate);
             }
-            None => (runner.restore(self.model.new_state()), 0, None, 0.0),
-        }
+            Err(shared) => shared,
+        };
+
+        let restore = Instant::now();
+        let cached = &saved.state;
+        let logits = (hit == prompt.len()).then(|| saved.logits.clone());
+        let shortened = hit < cached.len();
+        let state = if !shortened && !cached.has_checkpoint() {
+            runner.restore_ref(cached)
+        } else {
+            let state = self.model.copy_prefix(cached, hit);
+            debug_assert_eq!(state.len(), hit);
+            runner.restore(state)
+        };
+        let elapsed = restore.elapsed().as_secs_f64();
+        let measured = elapsed / self.model.state_bytes(hit).max(1) as f64;
+        let estimate = if shortened {
+            &mut self.prefix_restore_rate
+        } else {
+            &mut self.restore_rate
+        };
+        *estimate = Some(average(*estimate, measured));
+        (state, hit, logits, rate)
     }
 
     /// Whether keeping the state after the first `tokens` tokens of a
@@ -415,13 +430,7 @@ impl<'m> Warm<'m> {
     /// must save more prefill time than restoring and saving it cost. Until
     /// a prefill has been timed, every state is worth keeping.
     pub fn worth_keeping<R: Runner>(&self, runner: &R, tokens: usize) -> bool {
-        let bytes: usize = self
-            .model
-            .layers
-            .iter()
-            .flat_map(|l| l.mixer.buffer_lens(tokens))
-            .sum::<usize>()
-            * 4;
+        let bytes = self.model.state_bytes(tokens);
         let restore = self.restore_rate.unwrap_or_else(|| runner.restore_rate());
         tokens as f64 * self.rate >= 2.0 * bytes as f64 * restore
     }
@@ -429,9 +438,9 @@ impl<'m> Warm<'m> {
     /// Keeps a copy of `state`, which `tokens` produced and whose next-token
     /// logits are `logits`, with its marks off the grid thinned out as
     /// [`replaced`] says. Entries it makes redundant are dropped, and the
-    /// least recently used ones go once memory is over budget. The copy is
-    /// in memory either way and the disk write runs in the background; an
-    /// error means only that the write could not start.
+    /// least recently used ones go once memory is over budget. An entry
+    /// that exceeds the memory budget can still be written to disk. Disk
+    /// writes run in the background, and an error means the write could not start.
     pub fn insert(&mut self, tokens: &[u32], state: &State, logits: &[f32]) -> io::Result<()> {
         assert_eq!(tokens.len(), state.len(), "tokens do not match the state");
         assert_eq!(
@@ -453,23 +462,23 @@ impl<'m> Warm<'m> {
             in_place,
             rate: self.rate,
         };
-        let mut entry = Entry::new(meta, state, logits.to_vec());
+        let entry = Entry::new(meta, state, logits.to_vec());
         let saved = self.disk.as_mut().map_or(Ok(()), |d| {
             d.save(&entry.meta, &entry.saved, entry.bytes, self.grid)
         });
 
         self.entries
             .retain(|e| !entry.meta.covers(&e.meta, self.grid));
-        self.clock += 1;
-        entry.used = self.clock;
         self.keep(entry);
         saved
     }
 
-    fn keep(&mut self, entry: Entry) {
+    fn keep(&mut self, mut entry: Entry) {
         if entry.bytes > self.budget {
             return;
         }
+        self.clock += 1;
+        entry.used = self.clock;
         self.entries.push(entry);
         while self.memory_bytes() > self.budget {
             let oldest = (0..self.entries.len())
@@ -479,19 +488,22 @@ impl<'m> Warm<'m> {
         }
     }
 
-    /// The entry, by index into memory, to resume `prompt` from and how many
-    /// of its tokens to keep: the one that saves the most prefill time over
-    /// restoring it at `restore_rate` seconds per byte, and for a file also
-    /// over reading it; a file is loaded first. `None` when running the
-    /// prompt from the start is expected to be as fast.
-    fn find(&mut self, prompt: &[u32], restore_rate: f64) -> Option<(usize, usize)> {
+    /// The saved state, reusable length and original prefill rate for the
+    /// hit expected to save the most time. Restoring costs the live prefix
+    /// bytes. A disk hit also costs reading and decoding the whole file.
+    fn find(&mut self, prompt: &[u32], initial_rate: f64) -> Option<(Arc<Saved>, usize, f64)> {
         if let Some(disk) = &mut self.disk {
             disk.refresh();
         }
         let rate = self.rate;
         let align = self.align;
-        let gain = |m: &Meta, cost: f64| {
+        let complete_rate = self.restore_rate.unwrap_or(initial_rate);
+        let prefix_rate = self.prefix_restore_rate.unwrap_or(initial_rate);
+        let gain = |m: &Meta, load_cost: f64| {
             let hit = m.hit(prompt, align);
+            if hit == 0 {
+                return (0, 0.0);
+            }
             let per_token = if m.rate > 0.0 { m.rate } else { rate };
             // Until a prefill has been timed, any hit is taken.
             let saved = if per_token > 0.0 {
@@ -499,7 +511,13 @@ impl<'m> Warm<'m> {
             } else {
                 f64::INFINITY
             };
-            (hit, saved - cost)
+            let restore_rate = if hit < m.tokens.len() {
+                prefix_rate
+            } else {
+                complete_rate
+            };
+            let restore_cost = self.model.state_bytes(hit) as f64 * restore_rate;
+            (hit, saved - load_cost - restore_cost)
         };
         let best = |gains: &mut dyn Iterator<Item = (usize, f64)>| {
             gains
@@ -508,37 +526,34 @@ impl<'m> Warm<'m> {
                 .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
                 .map(|(i, (hit, gain))| (i, hit, gain))
         };
-        let memory = best(
-            &mut self
-                .entries
-                .iter()
-                .map(|e| gain(&e.meta, e.bytes as f64 * restore_rate)),
-        );
+        let memory = best(&mut self.entries.iter().map(|e| gain(&e.meta, 0.0)));
         let load_rate = self.load_rate;
         let on_disk = self.disk.as_ref().and_then(|d| {
-            best(&mut d.files.iter().map(|f| {
-                gain(
-                    &f.meta,
-                    f.restore_bytes as f64 * restore_rate + f.file_bytes as f64 * load_rate,
-                )
-            }))
+            best(
+                &mut d
+                    .files
+                    .iter()
+                    .map(|f| gain(&f.meta, f.file_bytes as f64 * load_rate)),
+            )
         });
         let disk = self.disk.as_mut().zip(on_disk);
         if let Some((disk, (i, hit, _))) = disk.filter(|d| memory.is_none_or(|m| d.1 .2 > m.2)) {
             let start = Instant::now();
-            if let Ok(mut entry) = disk.load(i, self.model) {
+            if let Ok(entry) = disk.load(i, self.model) {
                 let bytes = disk.files[i].file_bytes;
                 let measured = start.elapsed().as_secs_f64() / bytes.max(1) as f64;
                 self.load_rate = average(Some(self.load_rate), measured);
-                self.clock += 1;
-                entry.used = self.clock;
+                let selected = (Arc::clone(&entry.saved), hit, entry.meta.rate);
                 self.keep(entry);
-                if let Some(at) = self.entries.iter().position(|e| e.used == self.clock) {
-                    return Some((at, hit));
-                }
+                return Some(selected);
             }
         }
-        memory.map(|(i, hit, _)| (i, hit))
+        memory.map(|(i, hit, _)| {
+            self.clock += 1;
+            let entry = &mut self.entries[i];
+            entry.used = self.clock;
+            (Arc::clone(&entry.saved), hit, entry.meta.rate)
+        })
     }
 
     /// Runs `tokens` in batches that end on the grid, at length `branch`

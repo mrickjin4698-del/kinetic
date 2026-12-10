@@ -160,6 +160,36 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn disk_restore_works_without_a_memory_cache() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let prompt = tokens(64, 17, model.n_vocab());
+    let mut state = model.new_state();
+    model.forward_batch(&mut state, &prompt[..32]);
+    model.mark(&mut state);
+    let expected_short = model.forward_batch(&mut state.clone(), &prompt[32..33]);
+    let expected_full = model.forward_batch(&mut state, &prompt[32..]);
+
+    let dir = temp_dir("warm-disk-only");
+    Warm::new(&model, 0, 0)
+        .with_disk(&dir, 1 << 30)
+        .unwrap()
+        .insert(&prompt, &state, &expected_full)
+        .unwrap();
+    let mut reopened = Warm::new(&model, 0, 0).with_disk(&dir, 1 << 30).unwrap();
+    let full = reopened.prefill(&prompt);
+    assert_eq!(full.hit, prompt.len());
+    assert_eq!(bits(&full.logits), bits(&expected_full));
+    let short = reopened.prefill(&prompt[..33]);
+    assert_eq!(short.hit, 32);
+    assert_eq!(bits(&short.logits), bits(&expected_short));
+    assert_eq!(reopened.memory_bytes(), 0);
+    drop(reopened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Runs the rest of `prompt` in batches that end at `cuts`, returning the
 /// logits after the last token.
 fn run_split(model: &Model, state: &mut State, prompt: &[u32], cuts: &[usize]) -> Vec<f32> {

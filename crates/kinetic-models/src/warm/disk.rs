@@ -36,7 +36,6 @@ pub struct Indexed {
     pub path: PathBuf,
     pub meta: Meta,
     pub file_bytes: usize,
-    pub restore_bytes: usize,
 }
 
 impl Disk {
@@ -54,7 +53,6 @@ impl Disk {
                         path,
                         meta: header.meta,
                         file_bytes,
-                        restore_bytes: header.restore_bytes.unwrap_or(file_bytes),
                     });
                 }
             }
@@ -120,7 +118,6 @@ impl Disk {
             path,
             meta: meta.clone(),
             file_bytes: bytes,
-            restore_bytes: bytes,
         });
         self.writing = Some((index, writing));
         Ok(())
