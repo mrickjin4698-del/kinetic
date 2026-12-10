@@ -1,6 +1,9 @@
 //! Conversions between the state layouts GPUs keep and the CPU's, for the
 //! warm cache. Every value comes back bit for bit.
 
+#[cfg(feature = "cuda")]
+use std::ops::Range;
+
 #[cfg(feature = "vulkan")]
 use half::f16;
 #[cfg(feature = "vulkan")]
@@ -54,9 +57,32 @@ pub(crate) fn past_to_ring(
     ring
 }
 
+/// Consecutive live rows that cross neither ring's wrap boundary. Each span
+/// gives its first device slot and the range of values in the host window.
+#[cfg(feature = "cuda")]
+pub(crate) fn window_spans(
+    slots: usize,
+    window: usize,
+    pos: usize,
+    row: usize,
+) -> impl Iterator<Item = (usize, Range<usize>)> {
+    let mut first = pos.saturating_sub(window);
+    std::iter::from_fn(move || {
+        if first == pos {
+            return None;
+        }
+        let slot = first % slots;
+        let host = first % window;
+        let rows = (pos - first).min(slots - slot).min(window - host);
+        first += rows;
+        Some((slot, host * row..(host + rows) * row))
+    })
+}
+
 /// The positions a window of `window` keeps after `pos` tokens, at index
 /// `p % window` as the CPU keeps them, from cache rows of `row` values that
 /// hold position `p` at slot `p % slots`.
+#[cfg(any(feature = "vulkan", test))]
 pub(crate) fn slots_to_window<T: Copy + Default>(
     slots: &[T],
     row: usize,
@@ -74,6 +100,7 @@ pub(crate) fn slots_to_window<T: Copy + Default>(
 /// The `slots` cache rows [`slots_to_window`] reads `window` from.
 /// The window holds `min(pos, window size)` positions, so that count works
 /// as its modulus too.
+#[cfg(any(feature = "vulkan", test))]
 pub(crate) fn window_to_slots<T: Copy + Default>(
     window: &[T],
     row: usize,

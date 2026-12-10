@@ -354,17 +354,42 @@ impl KvCache {
         transfer: &mut KvTransfer,
         stream: &Stream,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let len = slots.len() * self.kv_dim;
+        let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
+        self.save_staged_into(slots.start, &mut k, &mut v, transfer, stream)?;
+        Ok((k, v))
+    }
+
+    /// Captures complete rows starting at slot `at` into existing slices.
+    pub fn save_staged_into(
+        &self,
+        at: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+        transfer: &mut KvTransfer,
+        stream: &Stream,
+    ) -> Result<()> {
+        let len = k.len();
+        if len != v.len()
+            || !len.is_multiple_of(self.kv_dim)
+            || !at
+                .checked_add(len / self.kv_dim)
+                .is_some_and(|end| end <= self.slots)
+        {
+            return Err(Error::Shape(format!(
+                "cannot capture {len} key and {} value elements at slot {at}",
+                v.len()
+            )));
+        }
+        let start = at * self.kv_dim;
         if let (Store::F16(keys), Store::F16(values)) = (&self.k, &self.v) {
-            let len = slots.len() * self.kv_dim;
             if let Some(staging) = transfer.staging(keys, stream, len) {
-                let start = slots.start * self.kv_dim;
-                let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
-                staging.capture(keys, start, &mut k, stream)?;
-                staging.capture(values, start, &mut v, stream)?;
-                return Ok((k, v));
+                staging.capture(keys, start, k, stream)?;
+                return staging.capture(values, start, v, stream);
             }
         }
-        self.save(slots)
+        self.k.save(start, k)?;
+        self.v.save(start, v)
     }
 
     /// Writes keys and values from [`KvCache::save`] at slot `at` on.
@@ -401,7 +426,8 @@ impl KvCache {
         }
     }
 
-    pub(crate) fn kv_dim(&self) -> usize {
+    /// Key or value elements per slot.
+    pub fn kv_dim(&self) -> usize {
         self.kv_dim
     }
 }

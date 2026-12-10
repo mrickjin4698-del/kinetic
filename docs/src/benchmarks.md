@@ -413,6 +413,20 @@ Each build ran twice on the same Qwen3.5-4B Q8_0 model and RTX 5070 Ti Laptop GP
 
 Both builds wrote matching snapshot payloads at both lengths after excluding the measured prefill rate and the enclosing checksum. Each build restored the other's snapshot after restart and returned the expected Responses text.
 
+### CUDA sliding-window snapshot transfers
+
+Capture and restore transfer the live keys and values of a window in contiguous spans. Each span ends at the next wrap in either the host window or the device ring. Capture converts each span into its final position in the host snapshot.
+
+This benchmark isolated one f16 cache on an RTX 5070 Ti Laptop GPU. The window holds 4,096 positions, the device ring has 4,608 slots, and each key and value row holds 1,024 elements. Each build ran twice, with 12 measured capture and restore pairs per position in each run, after one warm-up pair.
+
+| Position | Live rows | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 128 | 8.88 | 0.15 | 9.55 | 0.06 |
+| 1,024 | 1,024 | 11.07 | 1.82 | 10.44 | 0.63 |
+| 9,472 | 4,096 | 17.92 | 7.27 | 13.53 | 2.75 |
+
+The captured rows agree bit for bit with the full-ring capture mapped into host order. CUDA tests cover f16 and q8_0 windows, both wrap boundaries, and restoring the live rows into reused device buffers.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

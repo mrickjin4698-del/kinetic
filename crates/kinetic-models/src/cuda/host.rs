@@ -9,7 +9,7 @@ use kinetic_cuda::{HostState, KvCache, Stream};
 use super::layer::{CudaMixer, LayerState};
 use super::{CudaModel, CudaState, Gpu};
 use crate::blocks::MixerState;
-use crate::device_state::{past_to_ring, ring_to_past, slots_to_window, window_to_slots};
+use crate::device_state::{past_to_ring, ring_to_past, window_spans};
 use crate::model::Mark;
 use crate::warm::Runner;
 use crate::{Model, State};
@@ -146,11 +146,19 @@ fn save_cache(
     let Some(w) = window else {
         return c.save_staged(0..pos, &mut transfer, &gpu.stream);
     };
-    let slots = c.slots();
-    let (k, v) = c.save_staged(0..slots, &mut transfer, &gpu.stream)?;
-    let kv_dim = k.len() / slots;
-    let host = |x: &[f32]| slots_to_window(x, kv_dim, w, pos);
-    Ok((host(&k), host(&v)))
+    let row = c.kv_dim();
+    let len = pos.min(w) * row;
+    let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
+    for (slot, host) in window_spans(c.slots(), w, pos, row) {
+        c.save_staged_into(
+            slot,
+            &mut k[host.clone()],
+            &mut v[host],
+            &mut transfer,
+            &gpu.stream,
+        )?;
+    }
+    Ok((k, v))
 }
 
 /// Writes a cache in the layout of [`save_cache`] back to the device.
@@ -166,13 +174,10 @@ fn load_cache(
     let Some(w) = window else {
         return c.load_staged(0, k, v, &mut transfer, &gpu.stream);
     };
-    let n = pos.min(w);
-    if n == 0 {
-        return Ok(());
+    for (slot, host) in window_spans(c.slots(), w, pos, c.kv_dim()) {
+        c.load_staged(slot, &k[host.clone()], &v[host], &mut transfer, &gpu.stream)?;
     }
-    let (slots, kv_dim) = (c.slots(), k.len() / n);
-    let device = |x: &[f32]| window_to_slots(x, kv_dim, slots, pos);
-    c.load_staged(0, &device(k), &device(v), &mut transfer, &gpu.stream)
+    Ok(())
 }
 
 /// Zeroes a recurrent layer's state; caches simply start over.
@@ -403,18 +408,74 @@ impl Runner for CudaRunner<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use kinetic_cuda::{AttentionShape, Context, Device, KvType};
     use kinetic_gguf::GgufFile;
 
     use super::*;
+    use crate::device_state::slots_to_window;
+
+    fn same_bits(a: &[f32], b: &[f32]) -> bool {
+        a.iter()
+            .map(|v| v.to_bits())
+            .eq(b.iter().map(|v| v.to_bits()))
+    }
 
     fn same_buffers(a: &MixerState, b: &MixerState) -> bool {
         let (a, b) = (a.buffers(), b.buffers());
-        a.len() == b.len()
-            && a.into_iter().zip(b).all(|(a, b)| {
-                a.iter()
-                    .map(|v| v.to_bits())
-                    .eq(b.iter().map(|v| v.to_bits()))
-            })
+        a.len() == b.len() && a.into_iter().zip(b).all(|(a, b)| same_bits(a, b))
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn window_snapshots_restore_live_rows_across_both_wraps() {
+        let gpu = Gpu::new(Context::new(Device::get(0).unwrap()).unwrap()).unwrap();
+        let (window, slots, row) = (5, 8, 64);
+        let shape = AttentionShape {
+            n_head: 1,
+            n_head_kv: 1,
+            head_dim: row,
+            rope_dims: row,
+            rope_base: 10_000.0,
+            rope_adjacent: false,
+            rope_mscale: 1.0,
+            norm_after_rope: false,
+            scale: 0.125,
+            eps: 1e-5,
+            window: Some(window),
+            interleaved_gate: false,
+            v_norm: false,
+        };
+        let data = |offset: usize| -> Vec<f32> {
+            (0..slots * row)
+                .map(|i| (1 + (i * 17 + offset) % 251) as f32 / 128.0)
+                .collect()
+        };
+        for kind in [KvType::F16, KvType::Q8_0] {
+            let mut src = KvCache::with_types(&gpu.ctx, &shape, slots, kind, kind).unwrap();
+            let mut dst = KvCache::with_types(&gpu.ctx, &shape, slots, kind, kind).unwrap();
+            src.load(0, &data(0), &data(113)).unwrap();
+            dst.load(0, &data(27), &data(209)).unwrap();
+            let (source_k, source_v) = src.save(0..slots).unwrap();
+            for pos in [0usize, 3, 5, 6, 10, 19, 26] {
+                let (k, v) = save_cache(&gpu, &src, Some(window), pos).unwrap();
+                assert!(same_bits(&k, &slots_to_window(&source_k, row, window, pos)));
+                assert!(same_bits(&v, &slots_to_window(&source_v, row, window, pos)));
+                let (before_k, before_v) = dst.save(0..slots).unwrap();
+                load_cache(&gpu, &mut dst, Some(window), pos, &k, &v).unwrap();
+                let (after_k, after_v) = dst.save(0..slots).unwrap();
+                for slot in 0..slots {
+                    let live = (pos.saturating_sub(window)..pos).any(|p| p % slots == slot);
+                    let (want_k, want_v) = if live {
+                        (&source_k, &source_v)
+                    } else {
+                        (&before_k, &before_v)
+                    };
+                    let range = slot * row..(slot + 1) * row;
+                    assert!(same_bits(&after_k[range.clone()], &want_k[range.clone()]));
+                    assert!(same_bits(&after_v[range.clone()], &want_v[range]));
+                }
+            }
+        }
     }
 
     #[test]
