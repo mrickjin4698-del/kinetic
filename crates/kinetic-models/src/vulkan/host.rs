@@ -122,15 +122,8 @@ impl VulkanModel<'_> {
                 snapshot.push(saved.clone());
                 continue;
             }
-            let mut hs = host.mixer.new_state();
-            for (dst, src) in
-                hs.buffers_mut()
-                    .into_iter()
-                    .zip(layer.save(s, state.pos, &mut transfer)?)
-            {
-                *dst = src;
-            }
-            snapshot.push(hs);
+            let bufs = layer.save(s, state.pos, &mut transfer)?;
+            snapshot.push(host.mixer.state_from_buffers(bufs));
         }
         Ok(State::from_layers(state.pos, snapshot, state.marks.clone()))
     }
@@ -171,15 +164,8 @@ impl VulkanModel<'_> {
         for ((layer, s), host) in all {
             layers.push(match host.mixer.needs_mark() {
                 true => {
-                    let mut hs = host.mixer.new_state();
-                    for (dst, src) in
-                        hs.buffers_mut()
-                            .into_iter()
-                            .zip(layer.save(s, state.pos, &mut transfer)?)
-                    {
-                        *dst = src;
-                    }
-                    Some(hs)
+                    let bufs = layer.save(s, state.pos, &mut transfer)?;
+                    Some(host.mixer.state_from_buffers(bufs))
                 }
                 false => None,
             });

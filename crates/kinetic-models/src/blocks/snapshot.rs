@@ -1,9 +1,11 @@
 //! What exact copies of a sequence need from each mixer: its state as plain
 //! buffers in a fixed order, and cutting attention caches back in place.
 
+#[cfg(test)]
 use std::sync::Arc;
 
-use super::{Mixer, MixerState};
+use super::conv_window::ConvWindow;
+use super::{DeltaNetState, KvCache, Mamba2State, Mixer, MixerState, RelState, ShortConvState};
 
 impl MixerState {
     /// The buffers that make up the state, in a fixed order. An open
@@ -24,6 +26,7 @@ impl MixerState {
     }
 
     /// The buffers of [`MixerState::buffers`], to fill in place.
+    #[cfg(test)]
     pub fn buffers_mut(&mut self) -> Vec<&mut Vec<f32>> {
         match self {
             MixerState::Attention(c) => vec![&mut c.k, &mut c.v],
@@ -40,6 +43,41 @@ impl MixerState {
 }
 
 impl Mixer<'_> {
+    /// Takes ownership of snapshot buffers in the order of [`MixerState::buffers`].
+    pub(crate) fn state_from_buffers(&self, buffers: Vec<Vec<f32>>) -> MixerState {
+        let mut buffers = buffers.into_iter();
+        let state = self.take_state(&mut buffers);
+        assert!(buffers.next().is_none(), "extra mixer snapshot buffers");
+        state
+    }
+
+    fn take_state(&self, buffers: &mut std::vec::IntoIter<Vec<f32>>) -> MixerState {
+        let mut next = || buffers.next().expect("missing mixer snapshot buffer");
+        match self {
+            Mixer::Attention(_) => MixerState::Attention(KvCache::with_planes(next(), next())),
+            Mixer::DeltaNet(d) => {
+                let s = next();
+                let conv = ConvWindow::with_past(d.conv_taps, next());
+                MixerState::DeltaNet(DeltaNetState::with_buffers(conv, s))
+            }
+            Mixer::ShortConv(s) => MixerState::ShortConv(ShortConvState {
+                window: ConvWindow::with_past(s.taps, next()),
+            }),
+            Mixer::Mamba2(m) => {
+                let s = next();
+                let conv = ConvWindow::with_past(m.conv_taps, next());
+                MixerState::Mamba2(Mamba2State::with_buffers(conv, s))
+            }
+            Mixer::Parallel(ms) => {
+                MixerState::Parallel(ms.iter().map(|m| m.take_state(buffers)).collect())
+            }
+            Mixer::Relative(a) => MixerState::Relative(Box::new(RelState {
+                kv: KvCache::with_planes(next(), next()),
+                convs: std::array::from_fn(|_| ConvWindow::with_past(a.taps, next())),
+            })),
+        }
+    }
+
     /// The length of each buffer of a state after `pos` tokens, in the order
     /// of [`MixerState::buffers`].
     pub fn buffer_lens(&self, pos: usize) -> Vec<usize> {

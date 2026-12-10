@@ -24,9 +24,13 @@ struct Journal {
 
 impl ConvWindow {
     pub fn new(channels: usize, taps: usize) -> Self {
+        Self::with_past(taps, vec![0.0; channels * (taps - 1)])
+    }
+
+    pub(super) fn with_past(taps: usize, past: Vec<f32>) -> Self {
         ConvWindow {
             len: taps - 1,
-            past: vec![0.0; channels * (taps - 1)],
+            past,
             journal: None,
         }
     }

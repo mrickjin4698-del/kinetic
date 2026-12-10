@@ -161,6 +161,14 @@ enum Undo {
 }
 
 impl KvCache {
+    pub(super) fn with_planes(k: Vec<f32>, v: Vec<f32>) -> Self {
+        Self {
+            k,
+            v,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn copy_prefix(&self, len: usize) -> Self {
         Self {
             k: self.k[..len.min(self.k.len())].to_vec(),

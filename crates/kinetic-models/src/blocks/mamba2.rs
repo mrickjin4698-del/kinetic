@@ -47,6 +47,14 @@ struct Journal {
 }
 
 impl Mamba2State {
+    pub(super) fn with_buffers(conv: ConvWindow, s: Vec<f32>) -> Self {
+        Self {
+            conv,
+            s,
+            journal: None,
+        }
+    }
+
     pub fn checkpoint(&mut self) {
         self.conv.checkpoint();
         self.journal = Some(Journal {
@@ -76,11 +84,10 @@ impl Mamba2<'_> {
     }
 
     pub fn new_state(&self) -> Mamba2State {
-        Mamba2State {
-            conv: ConvWindow::new(self.channels(), self.conv_taps),
-            s: vec![0.0; self.inner() * self.d_state],
-            journal: None,
-        }
+        Mamba2State::with_buffers(
+            ConvWindow::new(self.channels(), self.conv_taps),
+            vec![0.0; self.inner() * self.d_state],
+        )
     }
 
     /// The projection runs over the whole batch, the convolution steps

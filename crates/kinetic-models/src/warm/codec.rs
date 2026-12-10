@@ -318,16 +318,18 @@ pub fn read_state<R: Read>(
         return Err(invalid("prefix has no checkpoint"));
     }
 
-    let mut state = model.new_state();
-    state.pos = keep;
+    let mut live_layers = Vec::with_capacity(model.layers.len());
     let mut floats = 0;
-    for (layer, ls) in model.layers.iter().zip(&mut state.layers) {
+    for layer in &model.layers {
         let use_live = !cut_at_mark || !layer.mixer.needs_mark();
-        floats += read_buffers(r, &layer.mixer, use_live.then_some(ls), len, keep)?;
+        let (live, count) = read_buffers(r, &layer.mixer, use_live, len, keep)?;
+        live_layers.push(live);
+        floats += count;
     }
     if r.len(len + 1)? != meta.marks.len() {
         return Err(invalid("state does not match its header"));
     }
+    let mut marks = Vec::new();
     let mut previous = None;
     for &expected in &meta.marks {
         let pos = r.len(len)?;
@@ -340,24 +342,28 @@ pub fn read_state<R: Read>(
         if retain {
             layers.reserve_exact(model.layers.len());
         }
-        for (layer, live) in model.layers.iter().zip(&mut state.layers) {
+        for (layer, live) in model.layers.iter().zip(&mut live_layers) {
             let needs_mark = layer.mixer.needs_mark();
             let saved = match r.u64()? {
                 0 if !needs_mark => None,
                 1 if needs_mark => {
-                    let mut s = retain.then(|| layer.mixer.new_state());
-                    floats += read_buffers(r, &layer.mixer, s.as_mut(), pos, pos)?;
-                    s
+                    let (saved, count) = read_buffers(r, &layer.mixer, retain, pos, pos)?;
+                    floats += count;
+                    saved
                 }
                 2 if needs_mark && r.compact && pos == len => {
                     floats += layer.mixer.buffer_lens(pos).iter().sum::<usize>();
-                    retain.then(|| live.clone())
+                    if retain {
+                        live.clone()
+                    } else {
+                        None
+                    }
                 }
                 _ => return Err(invalid("mark does not match the model")),
             };
             if cut_at_mark && pos == keep {
                 if let Some(s) = &saved {
-                    *live = s.clone();
+                    *live = Some(s.clone());
                 }
             }
             if retain {
@@ -365,35 +371,46 @@ pub fn read_state<R: Read>(
             }
         }
         if retain {
-            state.marks.push(Mark {
+            marks.push(Mark {
                 pos,
                 layers: layers.into(),
             });
         }
     }
-    Ok((state, floats * size_of::<f32>()))
+    let layers = live_layers
+        .into_iter()
+        .map(|s| s.ok_or_else(|| invalid("prefix has no stored state")))
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok((
+        State::from_layers(keep, layers, marks),
+        floats * size_of::<f32>(),
+    ))
 }
 
 fn read_buffers<R: Read>(
     r: &mut Reader<R>,
     mixer: &Mixer,
-    state: Option<&mut MixerState>,
+    retain: bool,
     pos: usize,
     keep: usize,
-) -> io::Result<usize> {
+) -> io::Result<(Option<MixerState>, usize)> {
     let lengths = mixer.buffer_lens(pos);
-    if let Some(state) = state {
+    let floats = lengths.iter().sum();
+    if retain {
         let shortened = (keep < pos).then(|| mixer.buffer_lens(keep));
         let retained = shortened.as_deref().unwrap_or(&lengths);
-        for ((buf, &len), &keep) in state.buffers_mut().into_iter().zip(&lengths).zip(retained) {
-            *buf = r.f32_prefix(len, keep)?;
-        }
+        let buffers = lengths
+            .iter()
+            .zip(retained)
+            .map(|(&len, &keep)| r.f32_prefix(len, keep))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((Some(mixer.state_from_buffers(buffers)), floats))
     } else {
-        for &len in &lengths {
+        for len in lengths {
             r.f32_prefix(len, 0)?;
         }
+        Ok((None, floats))
     }
-    Ok(lengths.iter().sum())
 }
 
 /// Bytes a state takes in memory, marks included.

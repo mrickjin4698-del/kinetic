@@ -165,29 +165,25 @@ impl CudaModel<'_> {
     /// so [`CudaModel::device_state`] gives the same state back.
     pub fn host_state(&self, model: &Model, state: &CudaState) -> kinetic_cuda::Result<State> {
         assert!(state.checkpoint.is_none(), "host copy inside a checkpoint");
-        let mut host = model.new_state();
-        host.pos = state.pos;
-        host.layers[..self.front].clone_from_slice(&state.work.front);
+        let mut snapshot = Vec::with_capacity(model.layers.len());
+        snapshot.extend_from_slice(&state.work.front);
         let mark = state
             .marks
             .last()
             .filter(|m| state.mark_is_live && m.pos == state.pos);
-        for (i, ((gpu, layer, ls), hs)) in self
+        for (i, ((gpu, layer, ls), host)) in self
             .layer_states(&state.work)
-            .zip(&mut host.layers[self.front..])
+            .zip(&model.layers[self.front..])
             .enumerate()
         {
             if let Some(saved) = mark.and_then(|m| m.layers[self.front + i].as_ref()) {
-                *hs = saved.clone();
+                snapshot.push(saved.clone());
                 continue;
             }
             let bufs = layer.mixer.save(gpu, ls, state.pos)?;
-            for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
-                *dst = src;
-            }
+            snapshot.push(host.mixer.state_from_buffers(bufs));
         }
-        host.marks = state.marks.clone();
-        Ok(host)
+        Ok(State::from_layers(state.pos, snapshot, state.marks.clone()))
     }
 
     /// A new device state holding `state`, the host form of one this model
@@ -299,12 +295,8 @@ impl CudaModel<'_> {
         {
             layers.push(match host.mixer.needs_mark() {
                 true => {
-                    let mut hs = host.mixer.new_state();
                     let bufs = layer.mixer.save(gpu, ls, state.pos)?;
-                    for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
-                        *dst = src;
-                    }
-                    Some(hs)
+                    Some(host.mixer.state_from_buffers(bufs))
                 }
                 false => None,
             });

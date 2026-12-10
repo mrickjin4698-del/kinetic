@@ -605,6 +605,46 @@ launches after excluding measured prefill rate and the enclosing checksum.
 The three CUDA Inkling integration tests and 18 stateful Responses checks
 passed, including tool call continuation across restart.
 
+### Snapshot buffer ownership
+
+CUDA and Vulkan capture and the disk reader build mixer states directly from
+the buffers they produce. For a marked disk prefix the reader builds the
+retained state from the saved mark and checksums the discarded buffers.
+
+The allocation probe used Qwen3.5-4B Q8_0 and alternated the old and new paths
+within each pair. Each decode measured four pairs after a warm-up. It started
+after header parsing and used existing cache files. Allocated MiB counts the
+total requested from the allocator during that interval.
+
+| Disk case | Allocated before (MiB) | Allocated after (MiB) | Decode before P50 (ms) | Decode after P50 (ms) |
+|:---|---:|---:|---:|---:|
+| Version 1 raw, 4,096 tokens | 360.5 | 310.3 | 200.8 | 199.3 |
+| Version 2 compact, 8,192 tokens | 1,449.9 | 997.6 | 526.8 | 531.4 |
+| 4,096-token mark from the compact file | 741.6 | 490.3 | 380.7 | 378.9 |
+
+The resulting live state and marks matched bit for bit in all three cases.
+The same probe measured eight pairs after warm-up for the host assembly step,
+with its buffers prepared before timing. The full capture assembly allocated
+50.26 MiB before and 6.94 KiB after, with median time of 1.131 ms and 0.006 ms.
+With a reusable current mark, assembly allocated 52.51 MiB before and
+2.26 MiB after, with median time of 0.536 ms and 0.251 ms.
+
+The CUDA Responses comparison against `dc03629` used Qwen3.5-4B Q8_0 on
+the RTX 5070 Ti Laptop GPU with an in-memory cache. Each build ran in two
+fresh servers in baseline, candidate, candidate, baseline order. Each launch
+measured three capture and replay pairs per length after a warm-up. The
+4,608-token capture started cold and the 8,192-token capture extended a
+saved 7,680-token prefix.
+
+| Saved prefix | Capture prefill before / after P50 (ms) | Replay first token before / after P50 (ms) |
+|---:|---:|---:|
+| 4,608 | 1,256.2 / 1,287.4 | 123.9 / 126.5 |
+| 8,192 | 390.0 / 389.3 | 139.5 / 140.5 |
+
+Fresh candidate servers replayed 4,096 tokens from the existing version 1
+file and 8,192 tokens from the existing version 2 file. The 18 stateful
+Responses checks passed.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

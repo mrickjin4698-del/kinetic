@@ -61,6 +61,14 @@ struct Journal {
 }
 
 impl DeltaNetState {
+    pub(super) fn with_buffers(conv: ConvWindow, s: Vec<f32>) -> Self {
+        Self {
+            conv,
+            s: Arc::new(s),
+            journal: None,
+        }
+    }
+
     pub fn checkpoint(&mut self) {
         self.conv.checkpoint();
         self.journal = Some(Journal {
@@ -83,14 +91,10 @@ impl DeltaNet<'_> {
     }
 
     pub fn new_state(&self) -> DeltaNetState {
-        DeltaNetState {
-            conv: ConvWindow::new(self.qkv.rows, self.conv_taps),
-            s: Arc::new(vec![
-                0.0;
-                self.n_v_heads * self.head_v_dim * self.head_k_dim
-            ]),
-            journal: None,
-        }
+        DeltaNetState::with_buffers(
+            ConvWindow::new(self.qkv.rows, self.conv_taps),
+            vec![0.0; self.n_v_heads * self.head_v_dim * self.head_k_dim],
+        )
     }
 
     /// Projections run over the whole batch. The convolution then steps
