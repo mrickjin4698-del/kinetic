@@ -3,55 +3,6 @@
 
 use std::ops::Range;
 
-/// The last `taps - 1` inputs per channel before `pos`, oldest first and
-/// zero before the start, from a ring that holds position `p` at row
-/// `p % rows`.
-#[cfg(feature = "cuda")]
-pub(crate) fn ring_to_past(
-    ring: &[f32],
-    rows: usize,
-    channels: usize,
-    taps: usize,
-    pos: usize,
-) -> Vec<f32> {
-    let len = taps - 1;
-    let mut past = vec![0.0; channels * len];
-    for i in 0..len {
-        let Some(p) = (pos + i).checked_sub(len) else {
-            continue;
-        };
-        let row = &ring[p % rows * channels..][..channels];
-        for (ch, &x) in row.iter().enumerate() {
-            past[ch * len + i] = x;
-        }
-    }
-    past
-}
-
-/// The ring `ring_to_past` reads `past` from; rows of other positions
-/// are zero, which is what a fresh ring holds before the start.
-#[cfg(feature = "cuda")]
-pub(crate) fn past_to_ring(
-    past: &[f32],
-    channels: usize,
-    taps: usize,
-    pos: usize,
-    rows: usize,
-) -> Vec<f32> {
-    let len = taps - 1;
-    let mut ring = vec![0.0; rows * channels];
-    for i in 0..len {
-        let Some(p) = (pos + i).checked_sub(len) else {
-            continue;
-        };
-        let row = &mut ring[p % rows * channels..][..channels];
-        for (ch, x) in row.iter_mut().enumerate() {
-            *x = past[ch * len + i];
-        }
-    }
-    ring
-}
-
 /// Consecutive live rows that cross neither ring's wrap boundary. Each span
 /// gives its first device slot and the range of values in the host window.
 pub(crate) fn window_spans(

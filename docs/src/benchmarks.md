@@ -565,6 +565,46 @@ lengths after excluding the measured prefill rate and the enclosing checksum.
 The 18 stateful Responses checks passed, including streaming and tool call
 continuation across a server restart.
 
+### CUDA recurrent snapshot history
+
+CUDA captures the live convolution rows and restores the history needed to
+resume at the saved position. Restore writes zeros into the history before
+position zero so a short prefix can reuse a populated device buffer. DeltaNet
+and Mamba-2 restore directly from the snapshot's recurrent matrices.
+
+The RTX 5070 Ti Laptop GPU test used one DeltaNet layer with the same shape as
+Qwen3.5-4B. Its convolution history is three rows of 8,192 floats in a 19-row
+ring, and its recurrent matrices hold 524,288 floats. Each pair used the same
+device state, alternating the order for 16 measured pairs after a warm-up.
+The history wraps at position 8,191 and is contiguous at position 8,192.
+
+| Position | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 2 | 0.652 | 0.579 | 0.885 | 0.349 |
+| 8,191 | 0.649 | 0.590 | 0.875 | 0.326 |
+| 8,192 | 0.669 | 0.595 | 0.886 | 0.204 |
+
+One- and two-token Qwen prefixes reproduced continuation logits bit for bit
+after restoration into populated device buffers. The fixed-shape Mamba-2
+state also round-tripped a short prefix and wrapped history.
+
+The Responses test used Qwen3.5-4B Q8_0 on the same GPU and compared with
+`2394402`. Each build ran in two fresh servers in baseline, candidate,
+candidate, baseline order. Each launch measured three capture and replay
+pairs per length after a warm-up. The 4,608-token capture started cold,
+and the 8,192-token capture extended a saved 7,680-token prefix. Each replay
+restored the expected prefix after an unrelated short request.
+
+| Saved prefix | Capture prefill before / after P50 (ms) | Replay cache lookup and restore before / after P50 (ms) | Replay first token before / after P50 (ms) |
+|---:|---:|---:|---:|
+| 4,608 | 1,281.9 / 1,248.4 | 45.5 / 28.3 | 140.1 / 124.3 |
+| 8,192 | 403.0 / 377.2 | 65.5 / 46.1 | 148.7 / 134.1 |
+
+Sampled snapshots at both lengths had matching payload hashes across the four
+launches after excluding measured prefill rate and the enclosing checksum.
+The three CUDA Inkling integration tests and 18 stateful Responses checks
+passed, including tool call continuation across restart.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

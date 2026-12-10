@@ -54,11 +54,6 @@ impl CudaDeltaNet {
         })
     }
 
-    /// Convolution channels and taps.
-    pub fn conv(&self) -> (usize, usize) {
-        (self.shape.channels(), self.shape.conv_taps)
-    }
-
     pub fn size_bytes(&self) -> usize {
         [&self.qkv, &self.z, &self.beta, &self.alpha, &self.out]
             .into_iter()

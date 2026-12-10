@@ -79,7 +79,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         self.len * size_of::<T>()
     }
 
-    fn check_len(&self, other: usize) -> Result<()> {
+    pub(crate) fn check_len(&self, other: usize) -> Result<()> {
         if other == self.len {
             Ok(())
         } else {

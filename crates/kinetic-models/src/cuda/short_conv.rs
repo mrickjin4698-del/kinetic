@@ -31,11 +31,6 @@ impl CudaShortConv {
         self.out_proj.cols()
     }
 
-    /// Convolution channels and taps.
-    pub fn conv(&self) -> (usize, usize) {
-        (self.channels(), self.taps)
-    }
-
     pub fn new_state(&self, gpu: &Gpu) -> kinetic_cuda::Result<ConvState> {
         ConvState::new(&gpu.ctx, &gpu.stream, self.channels(), self.taps, MAX_BATCH)
     }

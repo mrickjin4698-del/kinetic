@@ -61,6 +61,7 @@ mod moe;
 mod norm;
 pub mod peer;
 mod pinned;
+mod recurrent_snapshot;
 mod relative;
 mod short_conv;
 mod ssm;

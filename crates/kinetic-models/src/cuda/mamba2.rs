@@ -41,11 +41,6 @@ impl CudaMamba2 {
         })
     }
 
-    /// Convolution channels and taps.
-    pub fn conv(&self) -> (usize, usize) {
-        (self.shape.channels(), self.shape.conv_taps)
-    }
-
     pub fn size_bytes(&self) -> usize {
         self.in_proj.size_bytes() + self.out.size_bytes()
     }

@@ -8,6 +8,7 @@ use crate::gemv::{Act, GemvInput, MAX_BATCH};
 use crate::kernels::{launch_struct, Kernels};
 use crate::memory::DeviceBuffer;
 use crate::module::LaunchConfig;
+use crate::recurrent_snapshot::{load_past, save_past};
 use crate::stream::Stream;
 
 /// State rows per `ssm_scan` block and threads; must match ssm.cuh.
@@ -155,6 +156,26 @@ impl SsmState {
         check_rows(host, self.ring_len)?;
         self.ring.copy_from(&host.ring)?;
         self.state.copy_from(&host.state)
+    }
+
+    /// Captures the recurrent state and the convolution history needed
+    /// at `pos`. History is stored channel by channel, oldest input first.
+    pub fn save_snapshot(&self, pos: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let past = save_past(&self.ring, self.ring_len, self.ring_len - MAX_BATCH, pos)?;
+        Ok((self.state.to_vec()?, past))
+    }
+
+    /// Restores the buffers from [`SsmState::save_snapshot`].
+    pub fn load_snapshot(&mut self, pos: usize, state: &[f32], past: &[f32]) -> Result<()> {
+        self.state.check_len(state.len())?;
+        load_past(
+            &mut self.ring,
+            self.ring_len,
+            self.ring_len - MAX_BATCH,
+            pos,
+            past,
+        )?;
+        self.state.copy_from(state)
     }
 }
 

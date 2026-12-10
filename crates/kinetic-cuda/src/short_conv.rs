@@ -8,6 +8,7 @@ use crate::gemv::{Act, GemvInput, MAX_BATCH};
 use crate::kernels::{launch_struct, Kernels};
 use crate::memory::DeviceBuffer;
 use crate::module::LaunchConfig;
+use crate::recurrent_snapshot::{load_past, save_past};
 use crate::stream::Stream;
 
 const THREADS: u32 = 128;
@@ -75,6 +76,17 @@ impl ConvState {
     pub fn load(&mut self, host: &HostState) -> Result<()> {
         check_rows(host, self.ring_len)?;
         self.ring.copy_from(&host.ring)
+    }
+
+    /// Captures the convolution history needed at `pos`, channel by channel
+    /// and oldest input first.
+    pub fn save_past(&self, pos: usize) -> Result<Vec<f32>> {
+        save_past(&self.ring, self.ring_len, self.taps - 1, pos)
+    }
+
+    /// Restores the live history from [`ConvState::save_past`].
+    pub fn load_past(&mut self, pos: usize, past: &[f32]) -> Result<()> {
+        load_past(&mut self.ring, self.ring_len, self.taps - 1, pos, past)
     }
 }
 

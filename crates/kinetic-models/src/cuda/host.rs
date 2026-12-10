@@ -4,12 +4,12 @@
 
 use std::cell::Cell;
 
-use kinetic_cuda::{HostState, KvCache, Stream};
+use kinetic_cuda::{KvCache, Stream};
 
 use super::layer::{CudaMixer, LayerState};
 use super::{CudaModel, CudaState, Gpu};
 use crate::blocks::MixerState;
-use crate::device_state::{past_to_ring, ring_to_past, window_spans};
+use crate::device_state::window_spans;
 use crate::model::Mark;
 use crate::warm::Runner;
 use crate::{Model, State};
@@ -28,21 +28,15 @@ impl CudaMixer {
                 let (k, v) = save_cache(gpu, c, a.window(), pos)?;
                 vec![k, v]
             }
-            (CudaMixer::DeltaNet(d), LayerState::DeltaNet(s)) => {
-                recurrent(s.save()?, d.conv(), pos)
+            (CudaMixer::DeltaNet(_), LayerState::DeltaNet(s)) => {
+                let (state, past) = s.save_snapshot(pos)?;
+                vec![state, past]
             }
-            (CudaMixer::ShortConv(c), LayerState::ShortConv(s)) => {
-                let (channels, taps) = c.conv();
-                let host = s.save()?;
-                vec![ring_to_past(
-                    &host.ring,
-                    host.ring_rows,
-                    channels,
-                    taps,
-                    pos,
-                )]
+            (CudaMixer::ShortConv(_), LayerState::ShortConv(s)) => vec![s.save_past(pos)?],
+            (CudaMixer::Mamba2(_), LayerState::Mamba2(s)) => {
+                let (state, past) = s.save_snapshot(pos)?;
+                vec![state, past]
             }
-            (CudaMixer::Mamba2(m), LayerState::Mamba2(s)) => recurrent(s.save()?, m.conv(), pos),
             (CudaMixer::Parallel(ms), LayerState::Parallel(ss)) => {
                 let mut out = Vec::new();
                 for (m, s) in ms.iter().zip(ss) {
@@ -53,15 +47,8 @@ impl CudaMixer {
             (CudaMixer::Relative(r), LayerState::Relative(s)) => {
                 let (k, v) = save_cache(gpu, &s.kv, r.weights.window(), pos)?;
                 let mut out = vec![k, v];
-                for ((channels, taps), conv) in r.weights.convs().into_iter().zip(&s.convs) {
-                    let host = conv.save()?;
-                    out.push(ring_to_past(
-                        &host.ring,
-                        host.ring_rows,
-                        channels,
-                        taps,
-                        pos,
-                    ));
+                for conv in &s.convs {
+                    out.push(conv.save_past(pos)?);
                 }
                 out
             }
@@ -78,34 +65,21 @@ impl CudaMixer {
         pos: usize,
         bufs: &'b [&'b [f32]],
     ) -> kinetic_cuda::Result<&'b [&'b [f32]]> {
-        let ring = |rows, (channels, taps), past| HostState {
-            ring: past_to_ring(past, channels, taps, pos, rows),
-            ring_rows: rows,
-            state: Vec::new(),
-        };
         match (self, state) {
             (CudaMixer::Attention(a), LayerState::Attention(c)) => {
                 load_cache(gpu, c, a.window(), pos, bufs[0], bufs[1])?;
                 Ok(&bufs[2..])
             }
-            (CudaMixer::DeltaNet(d), LayerState::DeltaNet(s)) => {
-                let host = ring(s.ring_rows(), d.conv(), bufs[1]);
-                s.load(&HostState {
-                    state: bufs[0].to_vec(),
-                    ..host
-                })?;
+            (CudaMixer::DeltaNet(_), LayerState::DeltaNet(s)) => {
+                s.load_snapshot(pos, bufs[0], bufs[1])?;
                 Ok(&bufs[2..])
             }
-            (CudaMixer::ShortConv(c), LayerState::ShortConv(s)) => {
-                s.load(&ring(s.ring_rows(), c.conv(), bufs[0]))?;
+            (CudaMixer::ShortConv(_), LayerState::ShortConv(s)) => {
+                s.load_past(pos, bufs[0])?;
                 Ok(&bufs[1..])
             }
-            (CudaMixer::Mamba2(m), LayerState::Mamba2(s)) => {
-                let host = ring(s.ring_rows(), m.conv(), bufs[1]);
-                s.load(&HostState {
-                    state: bufs[0].to_vec(),
-                    ..host
-                })?;
+            (CudaMixer::Mamba2(_), LayerState::Mamba2(s)) => {
+                s.load_snapshot(pos, bufs[0], bufs[1])?;
                 Ok(&bufs[2..])
             }
             (CudaMixer::Parallel(ms), LayerState::Parallel(ss)) => {
@@ -117,21 +91,14 @@ impl CudaMixer {
             }
             (CudaMixer::Relative(r), LayerState::Relative(s)) => {
                 load_cache(gpu, &mut s.kv, r.weights.window(), pos, bufs[0], bufs[1])?;
-                let convs = r.weights.convs().into_iter().zip(&mut s.convs);
-                for ((shape, conv), past) in convs.zip(&bufs[2..6]) {
-                    conv.load(&ring(conv.ring_rows(), shape, past))?;
+                for (conv, past) in s.convs.iter_mut().zip(&bufs[2..6]) {
+                    conv.load_past(pos, past)?;
                 }
                 Ok(&bufs[6..])
             }
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
-}
-
-/// The CPU buffers of a recurrent state: the state, then the window.
-fn recurrent(host: HostState, (channels, taps): (usize, usize), pos: usize) -> Vec<Vec<f32>> {
-    let past = ring_to_past(&host.ring, host.ring_rows, channels, taps, pos);
-    vec![host.state, past]
 }
 
 /// The CPU layout of a cache after `pos` tokens: every position in order,
