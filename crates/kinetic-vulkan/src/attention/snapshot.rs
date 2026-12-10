@@ -12,7 +12,9 @@ use crate::{Commands, DeviceBuffer, Error, HostBuffer, Result, SnapshotTransfer}
 
 use super::KvCache;
 
-const CONVERSION_VALUES: usize = 4096;
+mod convert;
+
+use convert::{expand_packed, expand_plane, narrow_packed, narrow_plane};
 
 impl KvCache {
     /// Captures complete rows into two planes of `len` values. Each span
@@ -42,11 +44,10 @@ impl KvCache {
                 let raw = &staging.as_slice()[..host.len()];
                 if self.values.is_some() {
                     let (key, value) = raw.split_at(raw.len() / 2);
-                    expand(key.iter().copied(), &mut k[host.clone()]);
-                    expand(value.iter().copied(), &mut v[host]);
+                    expand_plane(key, &mut k[host.clone()]);
+                    expand_plane(value, &mut v[host]);
                 } else {
-                    expand(raw.iter().step_by(2).copied(), &mut k[host.clone()]);
-                    expand(raw.iter().skip(1).step_by(2).copied(), &mut v[host]);
+                    expand_packed(raw, &mut k[host.clone()], &mut v[host]);
                 }
             }
         } else if len > 0 {
@@ -92,11 +93,10 @@ impl KvCache {
                 let raw = &mut staging.as_mut_slice()[..host.len()];
                 if self.values.is_some() {
                     let (key, value) = raw.split_at_mut(raw.len() / 2);
-                    narrow(key.iter_mut(), &k[host.clone()]);
-                    narrow(value.iter_mut(), &v[host.clone()]);
+                    narrow_plane(key, &k[host.clone()]);
+                    narrow_plane(value, &v[host.clone()]);
                 } else {
-                    narrow(raw.iter_mut().step_by(2), &k[host.clone()]);
-                    narrow(raw.iter_mut().skip(1).step_by(2), &v[host.clone()]);
+                    narrow_packed(raw, &k[host.clone()], &v[host.clone()]);
                 }
                 self.copy_snapshot(staging, spans, host, Direction::Upload)?;
             }
@@ -167,29 +167,5 @@ impl KvCache {
         }
         commands.submit()?;
         Ok(())
-    }
-}
-
-fn expand(mut words: impl Iterator<Item = u32>, output: &mut [f32]) {
-    let mut bits = [0; CONVERSION_VALUES];
-    for chunk in output.chunks_mut(CONVERSION_VALUES) {
-        let bits = &mut bits[..chunk.len()];
-        for (pair, word) in bits.chunks_exact_mut(2).zip(words.by_ref()) {
-            pair[0] = word as u16;
-            pair[1] = (word >> 16) as u16;
-        }
-        bits.reinterpret_cast::<f16>().convert_to_f32_slice(chunk);
-    }
-}
-
-fn narrow<'a>(mut words: impl Iterator<Item = &'a mut u32>, input: &[f32]) {
-    let mut bits = [0u16; CONVERSION_VALUES];
-    for chunk in input.chunks(CONVERSION_VALUES) {
-        let bits = &mut bits[..chunk.len()];
-        bits.reinterpret_cast_mut::<f16>()
-            .convert_from_f32_slice(chunk);
-        for (pair, word) in bits.chunks_exact(2).zip(words.by_ref()) {
-            *word = u32::from(pair[0]) | (u32::from(pair[1]) << 16);
-        }
     }
 }

@@ -521,6 +521,50 @@ Both builds returned the expected Responses text. The first saved snapshot at
 each length had the same SHA-256 payload hash across builds after excluding
 the measured prefill rate and the enclosing checksum.
 
+### Vulkan Warm Start key and value conversion
+
+The packed path converts both planes in one pass on hosts with AVX2 and F16C.
+On little-endian hosts the planar path converts directly between mapped half
+values and the CPU snapshot planes. Runtime CPU feature selection uses the
+portable packed converter on other hosts.
+
+Each pair measured the original and new conversions using the same cache and
+staging buffer. The order alternated over eight measured pairs per case and
+launch after one warm-up pair. The values below pool two launches per adapter.
+The test cache holds 1,024 elements per key and value row.
+
+| GPU | Layout | Positions | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|:---|:---|---:|---:|---:|---:|---:|
+| RTX 5070 Ti Laptop GPU | Packed | 1,024 | 3.33 | 1.83 | 1.24 | 0.89 |
+| RTX 5070 Ti Laptop GPU | Packed | 8,192 | 24.74 | 13.37 | 10.32 | 5.80 |
+| RTX 5070 Ti Laptop GPU | Planar | 1,024 | 2.25 | 2.01 | 1.04 | 0.96 |
+| RTX 5070 Ti Laptop GPU | Planar | 8,192 | 17.91 | 16.36 | 8.53 | 7.14 |
+| Intel Graphics | Packed | 1,024 | 3.10 | 1.75 | 1.19 | 0.86 |
+| Intel Graphics | Packed | 8,192 | 25.69 | 13.92 | 11.92 | 6.68 |
+| Intel Graphics | Planar | 1,024 | 2.31 | 2.22 | 1.68 | 1.19 |
+| Intel Graphics | Planar | 8,192 | 18.78 | 16.31 | 9.38 | 7.89 |
+
+Both conversions captured and restored the same bits on both adapters.
+The conversion regression exercises every half-precision bit pattern,
+arbitrary single-precision inputs, and a final partial vector.
+
+The Responses test used Qwen3.5-4B Q8_0 on the RTX 5070 Ti Laptop GPU. Each
+build ran in two fresh servers, in baseline, candidate, candidate, baseline
+order, with three measured capture and replay pairs per case and launch after
+a warm-up. The baseline was `68832df`. The 4,352-token capture started cold.
+The 8,192-token capture extended a saved 7,936-token prefix. Each replay
+restored the expected prefix after an unrelated short request.
+
+| Saved prefix | Capture prefill before / after P50 (ms) | Capture first token before / after P50 (ms) | Replay prefill before / after P50 (ms) |
+|---:|---:|---:|---:|
+| 4,352 | 1,582.4 / 1,515.1 | 1,597.1 / 1,545.1 | 97.7 / 75.7 |
+| 8,192 | 473.9 / 329.3 | 486.4 / 338.6 | 146.2 / 97.8 |
+
+The snapshots sampled in all four launches had matching payload hashes at both
+lengths after excluding the measured prefill rate and the enclosing checksum.
+The 18 stateful Responses checks passed, including streaming and tool call
+continuation across a server restart.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
