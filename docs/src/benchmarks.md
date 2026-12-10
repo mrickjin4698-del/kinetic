@@ -280,6 +280,19 @@ The Responses comparison used one slot on the same device with Warm Start enable
 
 A compatibility trial loaded a 322 MB snapshot written by the stock server with `--cache-spacing 8192`. After restart, the state-only build restored its 4,096-token prefix and returned the expected reply. A separate default-spacing trial indexed a 533 MB snapshot for the same prefix and ran it cold because the estimated disk and restore cost exceeded the saved prefill time.
 
+### Compact Warm Start snapshots
+
+The compact format packs buffers that round-trip exactly through half precision and references the live state from an identical final checkpoint. The cache uses the file size for the disk-read estimate and the expanded size for the restore estimate.
+
+One slot on the RTX 5070 Ti Laptop GPU ran Qwen3.5-4B Q8_0 with the default checkpoint spacing. Each build wrote a snapshot for the same prompt. Three fresh server processes per build then extended a copy of that snapshot with the same additional input. All requests returned the expected text. The stock server chose to prefill again in these trials, while the compact build restored the entire saved prefix.
+
+| Saved prefix | Stock file (MB) | Compact file (MB) | Stock first text P50 (ms) | Compact first text P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 532.9 | 346.0 | 1,709.2 | 1,301.2 |
+| 8,192 | 1,012.1 | 691.0 | 3,070.9 | 2,200.2 |
+
+The compact build also loaded the earlier format's 4,096-token prefix saved with `--cache-spacing 8192` and produced the expected reply after restart.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

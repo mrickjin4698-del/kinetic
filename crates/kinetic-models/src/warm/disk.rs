@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
@@ -15,9 +16,8 @@ use super::{hash::Hasher, Entry, Meta, Saved};
 use crate::Model;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"KNWARM\0\0");
-/// Bump whenever the layout of a file changes; older files are then skipped
-/// and age out.
-const VERSION: u64 = 1;
+const RAW_VERSION: u64 = 1;
+const COMPACT_VERSION: u64 = 2;
 const EXT: &str = "kwarm";
 const TEMP_EXT: &str = "kwarm-tmp";
 
@@ -28,14 +28,15 @@ pub struct Disk {
     /// The usable files for this model.
     pub files: Vec<Indexed>,
     /// The file being written in the background, if any.
-    writing: Option<JoinHandle<()>>,
+    writing: Option<(usize, JoinHandle<Option<usize>>)>,
 }
 
 /// A cache file: where it is, what it holds and its size.
 pub struct Indexed {
     pub path: PathBuf,
     pub meta: Meta,
-    pub bytes: usize,
+    pub file_bytes: usize,
+    pub restore_bytes: usize,
 }
 
 impl Disk {
@@ -46,11 +47,14 @@ impl Disk {
         let mut files = Vec::new();
         for (path, len, _) in cache_files(&dir)? {
             if path.extension().is_some_and(|e| e == EXT) {
-                if let Ok(meta) = read_header(&path, model_id) {
+                if let (Ok(file_bytes), Ok(header)) =
+                    (usize::try_from(len), read_header(&path, model_id))
+                {
                     files.push(Indexed {
                         path,
-                        meta,
-                        bytes: len as usize,
+                        meta: header.meta,
+                        file_bytes,
+                        restore_bytes: header.restore_bytes.unwrap_or(file_bytes),
                     });
                 }
             }
@@ -81,33 +85,44 @@ impl Disk {
         key.word(self.model_id);
         meta.tokens.iter().for_each(|&t| key.word(t.into()));
         let path = self.dir.join(format!("{:016x}.{EXT}", key.finish()));
-        let temp = path.with_extension(format!("{}.{TEMP_EXT}", std::process::id()));
+        static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+        let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}.{write}.{TEMP_EXT}", std::process::id()));
 
-        let (covered, kept): (Vec<_>, Vec<_>) = self
+        let covered: Vec<_> = self
             .files
-            .drain(..)
-            .filter(|f| f.path != path)
-            .partition(|f| meta.covers(&f.meta, grid));
-        self.files = kept;
-        self.files.push(Indexed {
-            path: path.clone(),
-            meta: meta.clone(),
-            bytes,
-        });
+            .iter()
+            .filter(|f| f.path != path && meta.covers(&f.meta, grid))
+            .map(|f| f.path.clone())
+            .collect();
         let (dir, budget, model_id) = (self.dir.clone(), self.budget, self.model_id);
-        let (meta, saved) = (meta.clone(), Arc::clone(saved));
-        self.writing = Some(thread::Builder::new().spawn(move || {
+        let (target, entry_meta, saved) = (path.clone(), meta.clone(), Arc::clone(saved));
+        let writing = thread::Builder::new().spawn(move || {
             let written =
-                write_entry(&temp, model_id, &meta, &saved).and_then(|()| fs::rename(&temp, &path));
-            if written.is_err() {
+                write_entry(&temp, model_id, &entry_meta, &saved, bytes).and_then(|file_bytes| {
+                    fs::rename(&temp, &target)?;
+                    Ok(file_bytes)
+                });
+            let Ok(file_bytes) = written else {
                 let _ = fs::remove_file(&temp);
-                return;
-            }
+                return None;
+            };
             for f in covered {
-                let _ = fs::remove_file(&f.path);
+                let _ = fs::remove_file(f);
             }
             let _ = trim(&dir, budget);
-        })?);
+            Some(file_bytes)
+        })?;
+        self.files
+            .retain(|f| f.path != path && !meta.covers(&f.meta, grid));
+        let index = self.files.len();
+        self.files.push(Indexed {
+            path,
+            meta: meta.clone(),
+            file_bytes: bytes,
+            restore_bytes: bytes,
+        });
+        self.writing = Some((index, writing));
         Ok(())
     }
 
@@ -128,10 +143,23 @@ impl Disk {
         entry
     }
 
+    /// Updates the file size after a background write has finished.
+    pub fn refresh(&mut self) {
+        if self
+            .writing
+            .as_ref()
+            .is_some_and(|(_, writing)| writing.is_finished())
+        {
+            self.wait();
+        }
+    }
+
     /// Waits for the background write, if one is running.
     fn wait(&mut self) {
-        if let Some(writing) = self.writing.take() {
-            let _ = writing.join();
+        if let Some((index, writing)) = self.writing.take() {
+            if let Ok(Some(bytes)) = writing.join() {
+                self.files[index].file_bytes = bytes;
+            }
         }
     }
 }
@@ -182,9 +210,15 @@ fn cache_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> {
     Ok(out)
 }
 
-fn write_entry(path: &Path, model_id: u64, meta: &Meta, saved: &Saved) -> io::Result<()> {
-    let mut w = Writer::new(BufWriter::new(File::create(path)?));
-    for v in [MAGIC, VERSION, model_id] {
+fn write_entry(
+    path: &Path,
+    model_id: u64,
+    meta: &Meta,
+    saved: &Saved,
+    restore_bytes: usize,
+) -> io::Result<usize> {
+    let mut w = Writer::new(BufWriter::new(File::create(path)?)).compact();
+    for v in [MAGIC, COMPACT_VERSION, model_id, restore_bytes as u64] {
         w.u64(v)?;
     }
     w.u32s(&meta.tokens)?;
@@ -196,13 +230,30 @@ fn write_entry(path: &Path, model_id: u64, meta: &Meta, saved: &Saved) -> io::Re
     w.u64(meta.rate.to_bits())?;
     codec::write_state(&mut w, &saved.state)?;
     w.f32s(&saved.logits)?;
-    io::Write::flush(&mut w.finish()?)
+    let mut out = w.finish()?;
+    io::Write::flush(&mut out)?;
+    usize::try_from(out.get_ref().metadata()?.len()).map_err(|_| invalid("cache file is too large"))
 }
 
-fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Meta> {
-    if r.u64()? != MAGIC || r.u64()? != VERSION || r.u64()? != model_id {
+struct Header {
+    meta: Meta,
+    restore_bytes: Option<usize>,
+}
+
+fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Header> {
+    let magic = r.u64()?;
+    let version = r.u64()?;
+    if magic != MAGIC || r.u64()? != model_id {
         return Err(invalid("not a cache file for this model and version"));
     }
+    let restore_bytes = match version {
+        RAW_VERSION => None,
+        COMPACT_VERSION => {
+            r.enable_compact();
+            Some(r.len(usize::MAX)?)
+        }
+        _ => return Err(invalid("unknown cache file version")),
+    };
     let tokens = r.u32s(MAX_TOKENS)?;
     let n = r.len(tokens.len() + 1)?;
     let marks = (0..n)
@@ -210,15 +261,18 @@ fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Meta> {
         .collect::<io::Result<_>>()?;
     let in_place = r.u64()? == 1;
     let rate = f64::from_bits(r.u64()?);
-    Ok(Meta {
-        tokens,
-        marks,
-        in_place,
-        rate,
+    Ok(Header {
+        meta: Meta {
+            tokens,
+            marks,
+            in_place,
+            rate,
+        },
+        restore_bytes,
     })
 }
 
-fn read_header(path: &Path, model_id: u64) -> io::Result<Meta> {
+fn read_header(path: &Path, model_id: u64) -> io::Result<Header> {
     header(
         &mut Reader::new(BufReader::new(File::open(path)?)),
         model_id,
@@ -227,7 +281,8 @@ fn read_header(path: &Path, model_id: u64) -> io::Result<Meta> {
 
 fn read_entry(path: &Path, model_id: u64, meta: &Meta, model: &Model) -> io::Result<Entry> {
     let mut r = Reader::new(BufReader::with_capacity(1 << 20, File::open(path)?));
-    if header(&mut r, model_id)? != *meta {
+    let header = header(&mut r, model_id)?;
+    if header.meta != *meta {
         return Err(invalid("file changed since it was indexed"));
     }
     let state = codec::read_state(&mut r, model)?;
@@ -236,5 +291,12 @@ fn read_entry(path: &Path, model_id: u64, meta: &Meta, model: &Model) -> io::Res
     if state.len() != meta.tokens.len() || !state.marks().eq(meta.marks.iter().copied()) {
         return Err(invalid("state does not match its header"));
     }
-    Ok(Entry::new(meta.clone(), state, logits))
+    let entry = Entry::new(header.meta, state, logits);
+    if header
+        .restore_bytes
+        .is_some_and(|bytes| bytes != entry.bytes)
+    {
+        return Err(invalid("state size does not match its header"));
+    }
+    Ok(entry)
 }

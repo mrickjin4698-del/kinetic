@@ -477,9 +477,12 @@ impl<'m> Warm<'m> {
     /// over reading it; a file is loaded first. `None` when running the
     /// prompt from the start is expected to be as fast.
     fn find(&mut self, prompt: &[u32], restore_rate: f64) -> Option<(usize, usize)> {
+        if let Some(disk) = &mut self.disk {
+            disk.refresh();
+        }
         let rate = self.rate;
         let align = self.align;
-        let gain = |m: &Meta, bytes: usize, read: f64| {
+        let gain = |m: &Meta, cost: f64| {
             let hit = m.hit(prompt, align);
             let per_token = if m.rate > 0.0 { m.rate } else { rate };
             // Until a prefill has been timed, any hit is taken.
@@ -488,7 +491,7 @@ impl<'m> Warm<'m> {
             } else {
                 f64::INFINITY
             };
-            (hit, saved - bytes as f64 * (restore_rate + read))
+            (hit, saved - cost)
         };
         let best = |gains: &mut dyn Iterator<Item = (usize, f64)>| {
             gains
@@ -497,17 +500,26 @@ impl<'m> Warm<'m> {
                 .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
                 .map(|(i, (hit, gain))| (i, hit, gain))
         };
-        let memory = best(&mut self.entries.iter().map(|e| gain(&e.meta, e.bytes, 0.0)));
+        let memory = best(
+            &mut self
+                .entries
+                .iter()
+                .map(|e| gain(&e.meta, e.bytes as f64 * restore_rate)),
+        );
         let load_rate = self.load_rate;
-        let on_disk = self
-            .disk
-            .as_ref()
-            .and_then(|d| best(&mut d.files.iter().map(|f| gain(&f.meta, f.bytes, load_rate))));
+        let on_disk = self.disk.as_ref().and_then(|d| {
+            best(&mut d.files.iter().map(|f| {
+                gain(
+                    &f.meta,
+                    f.restore_bytes as f64 * restore_rate + f.file_bytes as f64 * load_rate,
+                )
+            }))
+        });
         let disk = self.disk.as_mut().zip(on_disk);
         if let Some((disk, (i, hit, _))) = disk.filter(|d| memory.is_none_or(|m| d.1 .2 > m.2)) {
             let start = Instant::now();
-            let bytes = disk.files[i].bytes;
             if let Ok(mut entry) = disk.load(i, self.model) {
+                let bytes = disk.files[i].file_bytes;
                 let measured = start.elapsed().as_secs_f64() / bytes.max(1) as f64;
                 self.load_rate = average(Some(self.load_rate), measured);
                 self.clock += 1;

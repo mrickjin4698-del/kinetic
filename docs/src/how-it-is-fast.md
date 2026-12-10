@@ -129,9 +129,13 @@ again.
 
 - States are kept in memory (up to 1 GiB) and in your cache directory (up
   to 2 GiB, least recently used out first), so they survive a restart.
+- Disk snapshots pack exactly representable buffers into half precision and
+  reference the live state from an identical final checkpoint. Existing
+  snapshots can still be read.
 - A state is restored only when the prompt processing it saves outweighs
-  restoring it, at speeds Kinetic measures as it goes; files are written in
-  the background.
+  reading the file and restoring the state, at speeds Kinetic measures as
+  it goes. The estimate uses file size for disk reads and expanded size for
+  restoring the state. Files are written in the background.
 - A restored state is bit for bit the state its run left behind, and prompts
   are split into the same batches cold or warm, so a warm start gives
   exactly the answer of a cold one.

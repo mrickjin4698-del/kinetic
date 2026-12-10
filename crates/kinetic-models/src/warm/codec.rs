@@ -4,6 +4,9 @@
 
 use std::io::{self, Read, Write};
 
+use half::f16;
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+
 use super::hash::Hasher;
 use crate::blocks::{Mixer, MixerState};
 use crate::model::Mark;
@@ -13,6 +16,7 @@ use crate::{Model, State};
 pub const MAX_TOKENS: usize = 1 << 26;
 
 const CHUNK: usize = 1 << 16;
+const HALF_BUFFER: u64 = 1 << 63;
 
 pub fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
@@ -21,6 +25,7 @@ pub fn invalid(what: &str) -> io::Error {
 pub struct Writer<W> {
     inner: W,
     hash: Hasher,
+    compact: bool,
 }
 
 impl<W: Write> Writer<W> {
@@ -28,7 +33,13 @@ impl<W: Write> Writer<W> {
         Writer {
             inner,
             hash: Hasher::default(),
+            compact: false,
         }
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn u64(&mut self, v: u64) -> io::Result<()> {
@@ -41,7 +52,24 @@ impl<W: Write> Writer<W> {
     }
 
     pub fn f32s(&mut self, v: &[f32]) -> io::Result<()> {
-        self.words(v.len(), v.iter().map(|x| x.to_bits()))
+        if !self.compact || v.is_empty() || !v.iter().copied().all(exact_half) {
+            return self.words(v.len(), v.iter().map(|x| x.to_bits()));
+        }
+
+        self.u64(v.len() as u64 | HALF_BUFFER)?;
+        let mut packed = vec![f16::ZERO; v.len().min(CHUNK / 2)];
+        let mut bytes = Vec::with_capacity(CHUNK);
+        for chunk in v.chunks(CHUNK / 2) {
+            let packed = &mut packed[..chunk.len()];
+            packed.convert_from_f32_slice(chunk);
+            for bits in packed.reinterpret_cast() {
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            self.hash.bytes(&bytes);
+            self.inner.write_all(&bytes)?;
+            bytes.clear();
+        }
+        Ok(())
     }
 
     fn words(&mut self, len: usize, words: impl Iterator<Item = u32>) -> io::Result<()> {
@@ -69,6 +97,7 @@ impl<W: Write> Writer<W> {
 pub struct Reader<R> {
     inner: R,
     hash: Hasher,
+    compact: bool,
 }
 
 impl<R: Read> Reader<R> {
@@ -76,7 +105,12 @@ impl<R: Read> Reader<R> {
         Reader {
             inner,
             hash: Hasher::default(),
+            compact: false,
         }
+    }
+
+    pub fn enable_compact(&mut self) {
+        self.compact = true;
     }
 
     fn raw(&mut self) -> io::Result<u64> {
@@ -107,10 +141,34 @@ impl<R: Read> Reader<R> {
     /// Exactly `len` values; anything else means the file is not for this
     /// model.
     pub fn f32s(&mut self, len: usize) -> io::Result<Vec<f32>> {
-        if self.len(usize::MAX)? != len {
+        let size = self.u64()?;
+        if size == len as u64 {
+            return Ok(self.words(len)?.into_iter().map(f32::from_bits).collect());
+        }
+        if !self.compact || size != (len as u64 | HALF_BUFFER) {
             return Err(invalid("buffer size does not match the model"));
         }
-        Ok(self.words(len)?.into_iter().map(f32::from_bits).collect())
+
+        let mut out = Vec::new();
+        let mut bytes = vec![0; CHUNK];
+        let mut bits = vec![0u16; CHUNK / 2];
+        let mut values = vec![0.0; CHUNK / 2];
+        while out.len() < len {
+            let n = (len - out.len()).min(CHUNK / 2);
+            let bytes = &mut bytes[..2 * n];
+            let bits = &mut bits[..n];
+            self.inner.read_exact(bytes)?;
+            self.hash.bytes(bytes);
+            for (word, pair) in bits.iter_mut().zip(bytes.chunks_exact(2)) {
+                *word = u16::from_le_bytes([pair[0], pair[1]]);
+            }
+            let values = &mut values[..n];
+            bits.reinterpret_cast::<f16>().convert_to_f32_slice(values);
+            out.try_reserve(n)
+                .map_err(|_| invalid("buffer is too large"))?;
+            out.extend_from_slice(values);
+        }
+        Ok(out)
     }
 
     fn words(&mut self, len: usize) -> io::Result<Vec<u32>> {
@@ -138,6 +196,18 @@ impl<R: Read> Reader<R> {
     }
 }
 
+/// Finite values whose half-precision form preserves their bits, including signed zero.
+fn exact_half(value: f32) -> bool {
+    let magnitude = value.to_bits() & 0x7fff_ffff;
+    let exponent = magnitude >> 23;
+    let discarded = match exponent {
+        113..=142 => 13,             // normal f16, ten fraction bits
+        103..=112 => 126 - exponent, // subnormal f16, multiples of 2^-24
+        _ => return magnitude == 0,
+    };
+    magnitude & ((1 << discarded) - 1) == 0
+}
+
 pub fn write_state<W: Write>(w: &mut Writer<W>, state: &State) -> io::Result<()> {
     w.u64(state.pos as u64)?;
     for layer in &state.layers {
@@ -146,14 +216,29 @@ pub fn write_state<W: Write>(w: &mut Writer<W>, state: &State) -> io::Result<()>
     w.u64(state.marks.len() as u64)?;
     for mark in &state.marks {
         w.u64(mark.pos as u64)?;
-        for layer in &mark.layers {
-            w.u64(layer.is_some().into())?;
-            if let Some(s) = layer {
-                write_buffers(w, s)?;
+        for (saved, live) in mark.layers.iter().zip(&state.layers) {
+            match saved {
+                None => w.u64(0)?,
+                Some(s) if w.compact && mark.pos == state.pos && same_buffers(s, live) => {
+                    w.u64(2)?;
+                }
+                Some(s) => {
+                    w.u64(1)?;
+                    write_buffers(w, s)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+fn same_buffers(a: &MixerState, b: &MixerState) -> bool {
+    let a = a.buffers();
+    let b = b.buffers();
+    a.len() == b.len()
+        && a.into_iter().zip(b).all(|(x, y)| {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits())
+        })
 }
 
 fn write_buffers<W: Write>(w: &mut Writer<W>, state: &MixerState) -> io::Result<()> {
@@ -174,17 +259,17 @@ pub fn read_state<R: Read>(r: &mut Reader<R>, model: &Model) -> io::Result<State
             return Err(invalid("marks out of order"));
         }
         let mut layers = Vec::with_capacity(model.layers.len());
-        for layer in &model.layers {
-            let present = r.u64()?;
-            if present != u64::from(layer.mixer.needs_mark()) {
-                return Err(invalid("mark does not match the model"));
-            }
-            layers.push(if present == 1 {
-                let mut s = layer.mixer.new_state();
-                read_buffers(r, &layer.mixer, &mut s, pos)?;
-                Some(s)
-            } else {
-                None
+        for (layer, live) in model.layers.iter().zip(&state.layers) {
+            let needs_mark = layer.mixer.needs_mark();
+            layers.push(match r.u64()? {
+                0 if !needs_mark => None,
+                1 if needs_mark => {
+                    let mut s = layer.mixer.new_state();
+                    read_buffers(r, &layer.mixer, &mut s, pos)?;
+                    Some(s)
+                }
+                2 if needs_mark && r.compact && pos == state.pos => Some(live.clone()),
+                _ => return Err(invalid("mark does not match the model")),
             });
         }
         state.marks.push(Mark { pos, layers });
