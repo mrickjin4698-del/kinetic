@@ -645,6 +645,39 @@ Fresh candidate servers replayed 4,096 tokens from the existing version 1
 file and 8,192 tokens from the existing version 2 file. The 18 stateful
 Responses checks passed.
 
+### Direct snapshot decoding
+
+The decoder reads retained raw words into the destination and converts packed
+halves from one input block directly into the output. On x86-64 with AVX and
+F16C, the conversion fills the destination's reserved capacity. Both readers
+checksum the entire payload, including any discarded words and half blocks.
+
+The CPU probe used the same Qwen3.5-4B Q8_0 cache files and started timing
+after header parsing. For each case, six measured pairs after a warm-up
+alternated between the original and direct decoders. The decoded live state
+and marks matched bit for bit in both formats and at the retained checkpoint.
+
+| Disk case | Decode before P50 (ms) | Decode after P50 (ms) | Median paired saving (ms) | Allocated MiB saved |
+|:---|---:|---:|---:|---:|
+| Version 1 raw, 4,096 tokens | 223.33 | 204.60 | 18.39 | 4 |
+| Version 2 compact, 8,192 tokens | 543.60 | 521.33 | 26.48 | 30 |
+| 4,096-token mark from the compact file | 392.43 | 384.17 | 6.61 | 15 |
+
+The CUDA Responses comparison against `f9e6c3d` ran the same model on the
+RTX 5070 Ti Laptop GPU. All observations came from fresh servers whose cache
+files had already been read to verify their digests. Each build ran four
+complete compact restores, two restores of an earlier checkpoint, and two
+version 1 restores. Each request returned the expected text and reused the
+expected token count.
+
+| Saved file and reuse | Cache lookup and restore before / after P50 (ms) | First text before / after P50 (ms) |
+|:---|---:|---:|
+| Compact 8,192 tokens, full | 563.1 / 531.6 | 635.2 / 603.1 |
+| Compact 12,288 tokens, reused 9,216 | 714.1 / 660.3 | 1,061.8 / 1,000.8 |
+| Version 1, reused 4,096 | 228.1 / 208.8 | 1,815.4 / 1,757.4 |
+
+The 18 stateful Responses checks also passed.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

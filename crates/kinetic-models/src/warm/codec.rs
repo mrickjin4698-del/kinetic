@@ -194,24 +194,23 @@ impl<R: Read> Reader<R> {
 
         let mut out = self.reserve_buffer(len, keep, 2)?;
         let chunk = len.min(CHUNK / 2);
-        let mut bytes = vec![0; 2 * chunk];
-        let mut bits = vec![0u16; chunk.min(keep)];
-        let mut values = vec![0.0; chunk.min(keep)];
+        let mut bits = vec![0u16; chunk];
         let mut read = 0;
         while read < len {
             let n = (len - read).min(chunk);
-            let bytes = &mut bytes[..2 * n];
+            let bits = &mut bits[..n];
+            // SAFETY: each initialized u16 consists of two writable bytes,
+            // and every bit pattern is valid. The byte view ends before we
+            // access the words again.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(bits.as_mut_ptr().cast(), 2 * n) };
             self.read_exact(bytes)?;
             self.hash.bytes(bytes);
-            let retained = n.min(keep - out.len());
-            if retained > 0 {
-                let bits = &mut bits[..retained];
-                for (word, &pair) in bits.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                    *word = u16::from_le_bytes(pair);
-                }
-                let values = &mut values[..retained];
-                bits.reinterpret_cast::<f16>().convert_to_f32_slice(values);
-                out.extend_from_slice(values);
+            let start = out.len();
+            let retained = n.min(keep - start);
+            let bits = &mut bits[..retained];
+            if !bits.is_empty() {
+                bits.iter_mut().for_each(|word| *word = u16::from_le(*word));
+                append_half(bits, &mut out);
             }
             read += n;
         }
@@ -220,24 +219,32 @@ impl<R: Read> Reader<R> {
 
     fn words(&mut self, len: usize, keep: usize) -> io::Result<Vec<u32>> {
         let mut out = self.reserve_buffer(len, keep, 4)?;
-        let chunk = len.min(CHUNK / 4);
-        let mut buf = vec![0; 4 * chunk];
-        let mut read = 0;
-        while read < len {
-            let start = out.len();
-            let n = (len - read).min(chunk);
+        let chunk = CHUNK / 4;
+        for start in (0..keep).step_by(chunk) {
+            let n = (keep - start).min(chunk);
+            out.resize(start + n, 0);
+            let words = &mut out[start..];
+            // SAFETY: each initialized u32 consists of four writable bytes,
+            // and every bit pattern is valid. The byte view ends before we
+            // access the words again.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), 4 * n) };
+            self.read_exact(bytes)?;
+            for word in words {
+                *word = u32::from_le(*word);
+                self.hash.word((*word).into());
+            }
+        }
+
+        let mut remaining = len - keep;
+        let mut buf = vec![0; 4 * remaining.min(chunk)];
+        while remaining > 0 {
+            let n = remaining.min(chunk);
             let bytes = &mut buf[..4 * n];
             self.read_exact(bytes)?;
-            let retained = n.min(keep - start);
-            let (kept, discarded) = bytes.as_chunks::<4>().0.split_at(retained);
-            out.extend(kept.iter().copied().map(u32::from_le_bytes));
-            for &word in &out[start..] {
-                self.hash.word(word.into());
-            }
-            for &word in discarded {
+            for &word in bytes.as_chunks::<4>().0 {
                 self.hash.word(u32::from_le_bytes(word).into());
             }
-            read += n;
+            remaining -= n;
         }
         Ok(out)
     }
@@ -249,6 +256,97 @@ impl<R: Read> Reader<R> {
             return Err(invalid("checksum mismatch"));
         }
         Ok(())
+    }
+}
+
+fn append_half(bits: &[u16], out: &mut Vec<f32>) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c") {
+        let (blocks, tail) = bits.as_chunks::<8>();
+        let start = out.len();
+        let count = blocks.len() * 8;
+        let (dst, _) = out.spare_capacity_mut()[..count].as_chunks_mut::<8>();
+        // SAFETY: the CPU supports AVX and F16C and each destination block
+        // is backed by spare capacity. The conversion initializes it all.
+        unsafe {
+            widen_half(blocks, dst);
+            out.set_len(start + count);
+        }
+        out.extend(tail.iter().map(|&x| f16::from_bits(x).to_f32()));
+        return;
+    }
+    let start = out.len();
+    out.resize(start + bits.len(), 0.0);
+    bits.reinterpret_cast::<f16>()
+        .convert_to_f32_slice(&mut out[start..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+fn widen_half(bits: &[[u16; 8]], out: &mut [[std::mem::MaybeUninit<f32>; 8]]) {
+    use std::arch::x86_64::{_mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+
+    for (src, dst) in bits.iter().zip(out) {
+        // SAFETY: the unaligned load reads eight initialized u16s and the
+        // unaligned store writes the eight selected output elements.
+        unsafe {
+            let halves = _mm_loadu_si128(src.as_ptr().cast());
+            _mm256_storeu_ps(dst.as_mut_ptr().cast(), _mm256_cvtph_ps(halves));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_conversion_appends_all_bit_patterns_and_partial_vectors() {
+        let mut bits: Vec<u16> = (0..=u16::MAX).collect();
+        bits.extend([0x7c01, 0x8000, 0xfc79]);
+        let mut expected = vec![-0.0; bits.len() + 1];
+        bits.reinterpret_cast::<f16>()
+            .convert_to_f32_slice(&mut expected[1..]);
+
+        let mut out = Vec::with_capacity(expected.len());
+        out.push(-0.0);
+        let (first, rest) = bits.split_at(4095);
+        append_half(first, &mut out);
+        append_half(rest, &mut out);
+        assert!(out
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected.iter().map(|x| x.to_bits())));
+    }
+
+    #[test]
+    fn raw_reader_checks_discarded_words_after_a_block_boundary() {
+        let keep = CHUNK / 4 - 1;
+        let values: Vec<f32> = (0..keep + 6)
+            .map(|i| f32::from_bits((i as u32).wrapping_mul(2_654_435_761)))
+            .collect();
+        let mut writer = Writer::new(Vec::new());
+        writer.f32s(&values).unwrap();
+        let mut encoded = writer.finish().unwrap();
+        for damaged in [false, true] {
+            if damaged {
+                encoded[8 + 4 * (keep + 1)] ^= 0x80;
+            }
+            let mut reader = Reader::new(&encoded[..], encoded.len() as u64);
+            let prefix = reader.f32_prefix(values.len(), keep).unwrap();
+            assert!(prefix
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(values[..keep].iter().map(|x| x.to_bits())));
+            if damaged {
+                assert_eq!(
+                    reader.finish().unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            } else {
+                reader.finish().unwrap();
+            }
+        }
     }
 }
 
