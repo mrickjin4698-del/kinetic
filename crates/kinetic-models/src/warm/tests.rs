@@ -103,11 +103,12 @@ fn bits(x: &[f32]) -> Vec<u32> {
 
 #[test]
 fn compact_buffers_preserve_exact_float_bits_and_checksum() {
-    let packed: Vec<f32> = (0..=u16::MAX)
+    let mut packed: Vec<f32> = (0..=u16::MAX)
         .map(half::f16::from_bits)
         .filter(|x| x.is_finite())
         .map(half::f16::to_f32)
         .collect();
+    packed.push(1.0); // A packed buffer can end partway through a checksum word.
     let raw = [1.0 / 3.0, -0.0, f32::INFINITY, f32::from_bits(0x7fc0_0123)];
     let mut w = Writer::new(Vec::new()).compact();
     w.f32s(&packed).unwrap();
@@ -115,13 +116,13 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
     let mut encoded = w.finish().unwrap();
     assert_eq!(encoded.len(), packed.len() * 2 + raw.len() * 4 + 24);
 
-    let mut r = Reader::new(&encoded[..]);
+    let mut r = Reader::new(&encoded[..], encoded.len() as u64);
     r.enable_compact();
     assert_eq!(bits(&r.f32s(packed.len()).unwrap()), bits(&packed));
     assert_eq!(bits(&r.f32s(raw.len()).unwrap()), bits(&raw));
     r.finish().unwrap();
 
-    let mut truncated = Reader::new(&encoded[..8]);
+    let mut truncated = Reader::new(&encoded[..8], 8);
     truncated.enable_compact();
     assert_eq!(
         truncated.f32s(packed.len()).unwrap_err().kind(),
@@ -129,7 +130,7 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
     );
 
     encoded[8] ^= 1;
-    let mut r = Reader::new(&encoded[..]);
+    let mut r = Reader::new(&encoded[..], encoded.len() as u64);
     r.enable_compact();
     r.f32s(packed.len()).unwrap();
     r.f32s(raw.len()).unwrap();
@@ -228,7 +229,7 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
         }
         codec::write_state(&mut w, &full).unwrap();
         let mut encoded = w.finish().unwrap();
-        let mut r = Reader::new(&encoded[..]);
+        let mut r = Reader::new(&encoded[..], encoded.len() as u64);
         if compact {
             r.enable_compact();
         }
@@ -239,7 +240,7 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
 
         let len = encoded.len();
         encoded[len / 2] ^= 1;
-        let mut r = Reader::new(&encoded[..]);
+        let mut r = Reader::new(&encoded[..], encoded.len() as u64);
         if compact {
             r.enable_compact();
         }

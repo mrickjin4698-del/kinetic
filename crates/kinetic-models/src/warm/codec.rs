@@ -98,14 +98,16 @@ pub struct Reader<R> {
     inner: R,
     hash: Hasher,
     compact: bool,
+    remaining: u64,
 }
 
 impl<R: Read> Reader<R> {
-    pub fn new(inner: R) -> Self {
+    pub fn new(inner: R, bytes: u64) -> Self {
         Reader {
             inner,
             hash: Hasher::default(),
             compact: false,
+            remaining: bytes,
         }
     }
 
@@ -115,8 +117,37 @@ impl<R: Read> Reader<R> {
 
     fn raw(&mut self) -> io::Result<u64> {
         let mut b = [0; 8];
-        self.inner.read_exact(&mut b)?;
+        self.read_exact(&mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
+        self.require(bytes.len() as u64)?;
+        self.inner.read_exact(bytes)?;
+        self.remaining -= bytes.len() as u64;
+        Ok(())
+    }
+
+    fn require(&self, bytes: u64) -> io::Result<()> {
+        if bytes > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated snapshot",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserves the destination once the encoded payload fits in the input.
+    fn reserve_buffer<T>(&self, len: usize, width: usize) -> io::Result<Vec<T>> {
+        let bytes = len
+            .checked_mul(width)
+            .ok_or_else(|| invalid("buffer is too large"))?;
+        self.require(bytes as u64)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| invalid("buffer is too large"))?;
+        Ok(out)
     }
 
     pub fn u64(&mut self) -> io::Result<u64> {
@@ -149,38 +180,46 @@ impl<R: Read> Reader<R> {
             return Err(invalid("buffer size does not match the model"));
         }
 
-        let mut out = Vec::new();
-        let mut bytes = vec![0; CHUNK];
-        let mut bits = vec![0u16; CHUNK / 2];
-        let mut values = vec![0.0; CHUNK / 2];
+        let mut out = self.reserve_buffer(len, 2)?;
+        let chunk = len.min(CHUNK / 2);
+        let mut bytes = vec![0; 2 * chunk];
+        let mut bits = vec![0u16; chunk];
+        let mut values = vec![0.0; chunk];
         while out.len() < len {
-            let n = (len - out.len()).min(CHUNK / 2);
+            let n = (len - out.len()).min(chunk);
             let bytes = &mut bytes[..2 * n];
             let bits = &mut bits[..n];
-            self.inner.read_exact(bytes)?;
+            self.read_exact(bytes)?;
             self.hash.bytes(bytes);
-            for (word, pair) in bits.iter_mut().zip(bytes.chunks_exact(2)) {
-                *word = u16::from_le_bytes([pair[0], pair[1]]);
+            for (word, &pair) in bits.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *word = u16::from_le_bytes(pair);
             }
             let values = &mut values[..n];
             bits.reinterpret_cast::<f16>().convert_to_f32_slice(values);
-            out.try_reserve(n)
-                .map_err(|_| invalid("buffer is too large"))?;
             out.extend_from_slice(values);
         }
         Ok(out)
     }
 
     fn words(&mut self, len: usize) -> io::Result<Vec<u32>> {
-        let mut out = Vec::with_capacity(len);
-        let mut buf = vec![0; CHUNK];
+        let mut out = self.reserve_buffer(len, 4)?;
+        let chunk = len.min(CHUNK / 4);
+        let mut buf = vec![0; 4 * chunk];
         while out.len() < len {
-            let n = (len - out.len()).min(CHUNK / 4);
-            self.inner.read_exact(&mut buf[..4 * n])?;
-            for b in buf[..4 * n].chunks_exact(4) {
-                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                self.hash.word(w.into());
-                out.push(w);
+            let start = out.len();
+            let n = (len - start).min(chunk);
+            let bytes = &mut buf[..4 * n];
+            self.read_exact(bytes)?;
+            out.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            );
+            for &word in &out[start..] {
+                self.hash.word(word.into());
             }
         }
         Ok(out)

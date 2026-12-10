@@ -21,9 +21,13 @@ impl Hasher {
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
+        let (words, tail) = bytes.as_chunks::<8>();
+        for &word in words {
+            self.word(u64::from_le_bytes(word));
+        }
+        if !tail.is_empty() {
             let mut w = [0; 8];
-            w[..chunk.len()].copy_from_slice(chunk);
+            w[..tail.len()].copy_from_slice(tail);
             self.word(u64::from_le_bytes(w));
         }
         self.word(bytes.len() as u64);
@@ -51,5 +55,20 @@ mod tests {
         assert_eq!(hash(&[1, 2, 3]), 0xecef_e578_94f7_3f07);
         assert_ne!(hash(&[1, 2, 3]), hash(&[3, 2, 1]));
         assert_ne!(hash(&[]), hash(&[0]));
+    }
+
+    #[test]
+    fn byte_checksums_keep_the_packed_snapshot_encoding() {
+        let bytes = b"0123456789:;<=>?@";
+        for (len, expected) in [
+            (0, 0x9091_d607_2657_4ae6),
+            (7, 0x2fac_0430_78d5_1af0),
+            (8, 0xc35b_5c4c_fca1_78d7),
+            (17, 0x4b31_3445_c353_9a37),
+        ] {
+            let mut h = Hasher::default();
+            h.bytes(&bytes[..len]);
+            assert_eq!(h.finish(), expected);
+        }
     }
 }

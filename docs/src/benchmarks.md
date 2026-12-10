@@ -310,6 +310,19 @@ One slot on the RTX 5070 Ti Laptop GPU ran Qwen3.5-4B Q8_0 against identical com
 
 After restart, median time to first text fell from 959.3 to 607.2 ms with the 4,096-token prefix and from 1,726.4 to 1,103.0 ms with the 8,192-token prefix.
 
+### Warm Start disk decoding
+
+In a profile of the 8,192-token snapshot, decoding and checksum verification took about 582 ms, and reading the file took 126 ms. The decoder now checks the encoded length against the remaining file before reserving each output buffer once. It unpacks and checksums full words in batches.
+
+On the same model and GPU, four fresh servers per build restored each of the same compact snapshots. Every trial returned the expected text and reused the entire saved prefix.
+
+| Saved prefix | Restore before P50 (ms) | Restore after P50 (ms) | First text before P50 (ms) | First text after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 473.4 | 372.1 | 628.5 | 520.2 |
+| 8,192 | 916.4 | 729.3 | 1,008.2 | 824.2 |
+
+The new reader also restored a version 1 snapshot. The previous reader restored a version 2 snapshot written by the new build.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

@@ -272,15 +272,18 @@ fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Header> {
     })
 }
 
+fn reader(path: &Path, capacity: usize) -> io::Result<Reader<BufReader<File>>> {
+    let file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    Ok(Reader::new(BufReader::with_capacity(capacity, file), bytes))
+}
+
 fn read_header(path: &Path, model_id: u64) -> io::Result<Header> {
-    header(
-        &mut Reader::new(BufReader::new(File::open(path)?)),
-        model_id,
-    )
+    header(&mut reader(path, 1 << 13)?, model_id)
 }
 
 fn read_entry(path: &Path, model_id: u64, meta: &Meta, model: &Model) -> io::Result<Entry> {
-    let mut r = Reader::new(BufReader::with_capacity(1 << 20, File::open(path)?));
+    let mut r = reader(path, 1 << 20)?;
     let header = header(&mut r, model_id)?;
     if header.meta != *meta {
         return Err(invalid("file changed since it was indexed"));
