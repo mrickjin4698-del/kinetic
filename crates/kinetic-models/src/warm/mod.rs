@@ -442,13 +442,23 @@ impl<'m> Warm<'m> {
     /// writes run in the background, and an error means the writer could not
     /// accept the snapshot.
     pub fn insert(&mut self, tokens: &[u32], state: &State, logits: &[f32]) -> io::Result<()> {
+        self.insert_owned(tokens.to_vec(), state.clone(), logits.to_vec())
+    }
+
+    /// Keeps an owned snapshot. See [`Warm::insert`] for mark selection,
+    /// eviction, and disk writing.
+    pub fn insert_owned(
+        &mut self,
+        tokens: Vec<u32>,
+        mut state: State,
+        logits: Vec<f32>,
+    ) -> io::Result<()> {
         assert_eq!(tokens.len(), state.len(), "tokens do not match the state");
         assert_eq!(
             logits.len(),
             self.model.n_vocab(),
             "logits of another model"
         );
-        let mut state = state.clone();
         let marks: Vec<usize> = state.marks().collect();
         state.marks.retain(|m| !replaced(&marks, m.pos, self.grid));
         let in_place = self
@@ -457,12 +467,12 @@ impl<'m> Warm<'m> {
             .iter()
             .all(|l| l.mixer.truncates_in_place(state.len()));
         let meta = Meta {
-            tokens: tokens.to_vec(),
+            tokens,
             marks: state.marks().collect(),
             in_place,
             rate: self.rate,
         };
-        let entry = Entry::new(meta, state, logits.to_vec());
+        let entry = Entry::new(meta, state, logits);
         let saved = self.disk.as_mut().map_or(Ok(()), |d| {
             d.save(
                 &entry.meta,

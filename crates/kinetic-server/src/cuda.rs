@@ -630,9 +630,7 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
             sequence::decode(&*self.gpu, &mut self.decoder, policy, &mut seq, job, emit);
         let decode = start.elapsed();
         if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
-            // The state is kept in memory either way; a failed disk write
-            // only means the next run starts colder.
-            let _ = warm.insert(&k.tokens, &k.state, &k.logits);
+            let _ = warm.insert_owned(k.tokens, k.state, k.logits);
         }
         // placeholder tokens do not tell images apart
         self.cached = job.images.is_empty().then_some(seq);

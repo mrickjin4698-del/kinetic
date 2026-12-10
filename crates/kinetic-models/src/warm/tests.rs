@@ -172,6 +172,39 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 #[ignore = "needs KINETIC_TEST_GGUF"]
+fn owned_snapshot_keeps_the_original_buffers() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let prompt = tokens(32, 17, model.n_vocab());
+    let mut state = model.new_state();
+    let logits = model.forward_batch(&mut state, &prompt);
+    let expected = bits(&logits);
+    let largest_buffer = |state: &State| {
+        state
+            .layers
+            .iter()
+            .flat_map(|layer| layer.buffers())
+            .max_by_key(|buffer| buffer.len())
+            .unwrap()
+            .as_ptr()
+    };
+    let (token_ptr, state_ptr, logits_ptr) =
+        (prompt.as_ptr(), largest_buffer(&state), logits.as_ptr());
+
+    let mut warm = Warm::new(&model, 0, 1 << 30);
+    warm.insert_owned(prompt, state, logits).unwrap();
+    let entry = &warm.entries[0];
+    assert_eq!(entry.meta.tokens.as_ptr(), token_ptr);
+    assert_eq!(largest_buffer(&entry.saved.state), state_ptr);
+    assert_eq!(entry.saved.logits.as_ptr(), logits_ptr);
+
+    let resumed = warm.prefill(&tokens(32, 17, model.n_vocab()));
+    assert_eq!(resumed.hit, 32);
+    assert_eq!(bits(&resumed.logits), expected);
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
 fn disk_restore_works_without_a_memory_cache() {
     let (_, file) = test_model();
     let model = crate::load(&file).unwrap();

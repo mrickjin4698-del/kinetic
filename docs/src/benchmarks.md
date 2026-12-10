@@ -363,6 +363,19 @@ Three fresh servers per build ran each case on the same model and GPU. In both c
 
 Both snapshots in the write case were published, and a fresh server restored the 12,288-token prefix from that directory.
 
+### Warm Start snapshot handoff
+
+The CPU, CUDA, and Vulkan servers transfer their owned snapshot buffers to Warm Start. The memory cache and background writer share that state.
+
+Three fresh Windows servers per build saved each cold prompt on the same model and GPU. The timing covers the interval from first text to response completion. Peak working set is the peak resident memory of the server process, read after the snapshot was published. Prefill timing varied across launches.
+
+| Saved prefix | Response tail before P50 (ms) | Response tail after P50 (ms) | Peak memory before P50 (MB) | Peak memory after P50 (MB) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 156.8 | 32.9 | 5,651.0 | 5,331.3 |
+| 12,288 | 368.0 | 17.6 | 7,147.2 | 6,290.8 |
+
+One pair of files for each prefix had identical SHA-256 digests after excluding the measured prefill rate and the checksum that covers it. The previous build restored the candidate's 12,288-token snapshot after restart.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
