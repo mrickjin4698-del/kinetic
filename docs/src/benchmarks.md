@@ -678,6 +678,38 @@ expected token count.
 
 The 18 stateful Responses checks also passed.
 
+### Direct snapshot encoding
+
+The writer checks half eligibility in batches on AVX2 hosts. It writes a
+prepared half block as little-endian bytes and writes raw words directly on
+little-endian hosts. The checksum still covers the same encoded words and
+blocks in the same order.
+
+The CPU probe encoded the state and logits from existing Qwen3.5-4B Q8_0
+snapshots into a counting sink. Each case used six measured pairs after a
+warm-up, alternating the original and direct writers. The two implementations
+produced identical bytes in a separate comparison of both streams.
+
+| Encoded snapshot | Encode before P50 (ms) | Encode after P50 (ms) | Median paired saving (ms) |
+|:---|---:|---:|---:|
+| Raw, 4,096 tokens | 76.26 | 74.57 | 1.63 |
+| Compact, 8,192 tokens | 306.97 | 219.40 | 90.12 |
+
+The CUDA Responses comparison against `2c9f7c1` used the same model on the
+RTX 5070 Ti Laptop GPU. Each build ran three cold requests per length in
+fresh servers, with independent cache directories. Publication was measured
+when the final snapshot file appeared.
+
+| Saved prefix | Publication after reply before / after P50 (ms) | Publication after request start before / after P50 (ms) | First text before / after P50 (ms) |
+|---:|---:|---:|---:|
+| 4,608 | 343.9 / 266.0 | 1,687.7 / 1,612.1 | 1,323.8 / 1,333.7 |
+| 8,192 | 593.3 / 455.1 | 3,036.5 / 2,908.6 | 2,418.0 / 2,445.0 |
+
+The snapshots matched across all launches after excluding the measured prefill
+rate and the enclosing checksum. A fresh server of each build restored all
+8,192 tokens from the other build's file and returned the expected text.
+The 18 stateful Responses checks passed.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

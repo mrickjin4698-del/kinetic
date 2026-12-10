@@ -3,6 +3,7 @@
 //! allocated. An open checkpoint is not part of it.
 
 use std::io::{self, Read, Write};
+use std::mem::size_of_val;
 
 use half::f16;
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
@@ -48,30 +49,61 @@ impl<W: Write> Writer<W> {
     }
 
     pub fn u32s(&mut self, v: &[u32]) -> io::Result<()> {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: u32 has four initialized bytes and no padding.
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) };
+            self.raw_word_bytes(bytes)
+        }
+        #[cfg(target_endian = "big")]
         self.words(v.len(), v.iter().copied())
     }
 
     pub fn f32s(&mut self, v: &[f32]) -> io::Result<()> {
-        if !self.compact || v.is_empty() || !v.iter().copied().all(exact_half) {
+        if !self.compact || v.is_empty() || !all_exact_half(v) {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: f32 has four initialized bytes and no padding.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) };
+                return self.raw_word_bytes(bytes);
+            }
+            #[cfg(target_endian = "big")]
             return self.words(v.len(), v.iter().map(|x| x.to_bits()));
         }
 
         self.u64(v.len() as u64 | HALF_BUFFER)?;
-        let mut packed = vec![f16::ZERO; v.len().min(CHUNK / 2)];
-        let mut bytes = Vec::with_capacity(CHUNK);
+        let mut packed = vec![0u16; v.len().min(CHUNK / 2)];
         for chunk in v.chunks(CHUNK / 2) {
             let packed = &mut packed[..chunk.len()];
-            packed.convert_from_f32_slice(chunk);
-            for bits in packed.reinterpret_cast() {
-                bytes.extend_from_slice(&bits.to_le_bytes());
+            packed
+                .reinterpret_cast_mut::<f16>()
+                .convert_from_f32_slice(chunk);
+            for word in &mut *packed {
+                *word = word.to_le();
             }
-            self.hash.bytes(&bytes);
-            self.inner.write_all(&bytes)?;
-            bytes.clear();
+            // SAFETY: the packed u16s are initialized and have no padding.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(packed.as_ptr().cast(), size_of_val(packed)) };
+            self.hash.bytes(bytes);
+            self.inner.write_all(bytes)?;
         }
         Ok(())
     }
 
+    #[cfg(target_endian = "little")]
+    fn raw_word_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.u64((bytes.len() / 4) as u64)?;
+        for chunk in bytes.chunks(CHUNK) {
+            for &word in chunk.as_chunks::<4>().0 {
+                self.hash.word(u32::from_le_bytes(word).into());
+            }
+            self.inner.write_all(chunk)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_endian = "big")]
     fn words(&mut self, len: usize, words: impl Iterator<Item = u32>) -> io::Result<()> {
         self.u64(len as u64)?;
         let mut buf = Vec::with_capacity(CHUNK);
@@ -301,6 +333,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batched_half_eligibility_matches_scalar_in_each_lane() {
+        for sign in [0, 0x8000_0000] {
+            for exponent in 0..=255 {
+                for fraction in [0, 1, 0x1fff, 0x2000, 0x400000, 0x7fe000, 0x7fffff] {
+                    let value = f32::from_bits(sign | (exponent << 23) | fraction);
+                    for lane in 0..9 {
+                        let mut values = [1.0; 9];
+                        values[lane] = value;
+                        assert_eq!(all_exact_half(&values), exact_half(value));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn half_conversion_appends_all_bit_patterns_and_partial_vectors() {
         let mut bits: Vec<u16> = (0..=u16::MAX).collect();
         bits.extend([0x7c01, 0x8000, 0xfc79]);
@@ -360,6 +408,53 @@ fn exact_half(value: f32) -> bool {
         _ => return magnitude == 0,
     };
     magnitude & ((1 << discarded) - 1) == 0
+}
+
+fn all_exact_half(values: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if values.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked at runtime.
+        return unsafe { all_exact_half_avx2(values) };
+    }
+    values.iter().copied().all(exact_half)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn all_exact_half_avx2(values: &[f32]) -> bool {
+    use std::arch::x86_64::*;
+
+    let signless = _mm256_set1_epi32(0x7fff_ffff);
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi32(1);
+    let min_exponent = _mm256_set1_epi32(102);
+    let max_exponent = _mm256_set1_epi32(143);
+    let mantissa_bits = _mm256_set1_epi32(13);
+    let subnormal_scale = _mm256_set1_epi32(126);
+    let (blocks, tail) = values.as_chunks::<8>();
+    for block in blocks {
+        // SAFETY: the unaligned load reads the eight initialized values.
+        let words = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        let magnitude = _mm256_and_si256(words, signless);
+        let exponent = _mm256_srli_epi32::<23>(magnitude);
+        let in_range = _mm256_and_si256(
+            _mm256_cmpgt_epi32(exponent, min_exponent),
+            _mm256_cmpgt_epi32(max_exponent, exponent),
+        );
+        // Subnormal half values require more trailing zero bits than normal ones.
+        let discarded =
+            _mm256_max_epi32(mantissa_bits, _mm256_sub_epi32(subnormal_scale, exponent));
+        let mask = _mm256_sub_epi32(_mm256_sllv_epi32(one, discarded), one);
+        let exact = _mm256_cmpeq_epi32(_mm256_and_si256(magnitude, mask), zero);
+        let valid = _mm256_or_si256(
+            _mm256_and_si256(in_range, exact),
+            _mm256_cmpeq_epi32(magnitude, zero),
+        );
+        if _mm256_movemask_ps(_mm256_castsi256_ps(valid)) != 0xff {
+            return false;
+        }
+    }
+    tail.iter().copied().all(exact_half)
 }
 
 pub fn write_state<W: Write>(w: &mut Writer<W>, state: &State) -> io::Result<()> {
