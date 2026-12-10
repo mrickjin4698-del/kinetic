@@ -8,7 +8,7 @@ use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
 use kinetic_models::warm::Warm;
 use kinetic_models::{LoadError, Model, State};
 
-use crate::backend::{Backend, Job, Timings};
+use crate::backend::{Backend, BackendProfile, Job, Timings};
 use crate::cpu::CpuBackend;
 use crate::drafter::{self, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK};
@@ -262,6 +262,7 @@ impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
         job: &Job,
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
+        _profile: Option<&mut BackendProfile>,
     ) -> Timings {
         let start = Instant::now();
         let (mut seq, cached_tokens, keep) = self.prefill(prompt, policy);
@@ -301,7 +302,7 @@ impl Backend for VulkanBackend<'_> {
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
         if job.images.is_empty() {
-            sequence::generate(self, prompt, job, emit)
+            sequence::generate(self, prompt, job, emit, None)
         } else {
             self.cpu.generate(prompt, job, emit)
         }

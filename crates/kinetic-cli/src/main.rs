@@ -135,6 +135,9 @@ enum Command {
         /// SQLite file for stored /v1/responses and previous_response_id
         #[arg(long, value_name = "FILE")]
         responses_store: Option<PathBuf>,
+        /// Log per-Responses timings and cache decisions to stderr
+        #[arg(long)]
+        responses_timing: bool,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
@@ -739,6 +742,7 @@ fn run(cli: Cli) -> Result<()> {
             alias,
             api_key,
             responses_store,
+            responses_timing,
             runtime,
         } => {
             signals::exit_on_stop();
@@ -777,7 +781,15 @@ fn run(cli: Cli) -> Result<()> {
                 |engine, device, technologies| {
                     let listener = listen(engine.name(), device)?;
                     eprintln!("Speed technologies {technologies}");
-                    if let Some(path) = responses_store.as_deref() {
+                    if responses_timing {
+                        kinetic_server::serve_with_responses_timing(
+                            engine,
+                            listener,
+                            &options,
+                            responses_store.as_deref(),
+                        )
+                        .map_err(|error| format!("cannot start Responses timing: {error}"))?;
+                    } else if let Some(path) = responses_store.as_deref() {
                         kinetic_server::serve_with_response_store(engine, listener, &options, path)
                             .map_err(|error| {
                                 format!("cannot open Responses store {}: {error}", path.display())

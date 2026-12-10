@@ -59,6 +59,19 @@ pub struct Timings {
     pub decode: Duration,
 }
 
+/// Cache decisions and device waiting recorded by an opted-in generation.
+#[derive(Debug, Default)]
+pub struct BackendProfile {
+    pub device_wait: Option<Duration>,
+    pub resident_prefix_tokens: Option<usize>,
+    pub resident_reusable_tokens: Option<usize>,
+    pub warm_head_tokens: Option<usize>,
+    pub warm_prefix_tokens: Option<usize>,
+    pub warm_lookup_restore: Option<Duration>,
+    pub cache_source: Option<&'static str>,
+    pub cache_miss: Option<&'static str>,
+}
+
 /// Runs a model on some device. Implementations keep whatever per-sequence
 /// state they like between calls, such as the cache of the last prompt.
 pub trait Backend: Send {
@@ -71,6 +84,17 @@ pub trait Backend: Send {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings;
+
+    /// The same generation with optional device and cache diagnostics.
+    fn generate_profiled(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+        _profile: &mut BackendProfile,
+    ) -> Timings {
+        self.generate(prompt, job, emit)
+    }
 
     /// How many leading tokens of `prompt` this backend has run already and
     /// would not run again. Of several free backends, a request goes to

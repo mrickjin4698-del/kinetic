@@ -98,6 +98,13 @@ pub struct Prefill<S = State> {
     pub saved: Duration,
 }
 
+/// Lookup and state restoration in a warm prefill, before running uncached tokens.
+#[derive(Debug, Default)]
+pub struct PrefillProfile {
+    pub common_prefix_tokens: usize,
+    pub lookup_restore: Duration,
+}
+
 /// What an entry holds, without its state: enough to rank it for a prompt.
 #[derive(Clone, PartialEq)]
 struct Meta {
@@ -291,23 +298,45 @@ impl<'m> Warm<'m> {
     /// states must give the same results as the ones cached here, which
     /// is what [`device_id`] keeps apart.
     pub fn prefill_on<R: Runner>(&mut self, runner: &R, prompt: &[u32]) -> Prefill<R::State> {
+        self.prefill_on_inner(runner, prompt, None)
+    }
+
+    /// [`Warm::prefill_on`] with separate lookup and restore timings.
+    pub fn prefill_on_profiled<R: Runner>(
+        &mut self,
+        runner: &R,
+        prompt: &[u32],
+        profile: &mut PrefillProfile,
+    ) -> Prefill<R::State> {
+        self.prefill_on_inner(runner, prompt, Some(profile))
+    }
+
+    fn prefill_on_inner<R: Runner>(
+        &mut self,
+        runner: &R,
+        prompt: &[u32],
+        profile: Option<&mut PrefillProfile>,
+    ) -> Prefill<R::State> {
         assert!(!prompt.is_empty(), "empty prompt");
         let start = Instant::now();
         let disk = self
             .disk
             .iter()
             .flat_map(|d| d.files.iter().map(|f| &f.meta));
-        let branch = self
+        let common = self
             .entries
             .iter()
             .map(|e| &e.meta)
             .chain(disk)
             .map(|m| common_prefix(&m.tokens, prompt))
             .max()
-            .unwrap_or(0)
-            / self.align
-            * self.align;
+            .unwrap_or(0);
+        let branch = common / self.align * self.align;
         let (mut state, hit, cached, rate) = self.restore(runner, prompt);
+        if let Some(profile) = profile {
+            profile.common_prefix_tokens = common;
+            profile.lookup_restore = start.elapsed();
+        }
         let logits = match cached {
             Some(logits) => logits,
             None => {

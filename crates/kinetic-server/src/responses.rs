@@ -3,15 +3,79 @@
 use std::io::Write;
 use std::mem;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::api::responses::{ResponsesRequest, Turn};
 use crate::api::{ApiError, ChatRequest};
-use crate::engine::{Completion, Engine, Finish, Prompt, Request, RequestError};
+use crate::engine::{Completion, Engine, Finish, GenerationProfile, Prompt, Request, RequestError};
 use crate::response_store::{self, ResponseStore};
 use crate::server::{id_nonce, invalid, now, prefill_chat, prepare_chat, send_json, Events};
 use crate::text::Split;
+
+struct ResponseProfile {
+    start: Instant,
+    history: Duration,
+    resolve: Duration,
+    prepare: Duration,
+    generation: GenerationProfile,
+}
+
+impl ResponseProfile {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            history: Duration::ZERO,
+            resolve: Duration::ZERO,
+            prepare: Duration::ZERO,
+            generation: GenerationProfile::default(),
+        }
+    }
+
+    fn report(
+        &self,
+        response: &Value,
+        completion: &Completion,
+        first: Option<(&str, Duration)>,
+        persisted: Option<Duration>,
+        sent: bool,
+    ) {
+        let ms = |time: Duration| time.as_secs_f64() * 1_000.0;
+        let t = &completion.timings;
+        let p = &self.generation;
+        let cache = &p.backend;
+        let report = json!({
+            "response_id": response["id"],
+            "status": response["status"],
+            "terminal_sent": sent,
+            "continued": response["previous_response_id"].is_string(),
+            "prompt_tokens": t.prompt_tokens,
+            "cached_tokens": t.cached_tokens,
+            "generated_tokens": t.generated,
+            "first_output": first.map(|(kind, time)| json!({"kind": kind, "ms": ms(time)})),
+            "cache": {
+                "source": cache.cache_source, "miss": cache.cache_miss,
+                "resident_prefix_tokens": cache.resident_prefix_tokens,
+                "resident_reusable_tokens": cache.resident_reusable_tokens,
+                "warm_head_tokens": cache.warm_head_tokens,
+                "warm_prefix_tokens": cache.warm_prefix_tokens,
+            },
+            "ms": {
+                "history": ms(self.history), "resolve": ms(self.resolve),
+                "prepare": ms(self.prepare), "tokenize": ms(p.tokenize),
+                "queue": ms(p.queue), "device_wait": cache.device_wait.map(ms),
+                "warm_lookup_restore": cache.warm_lookup_restore.map(ms),
+                "prefill": ms(t.prefill), "decode": ms(t.decode),
+                "persist": persisted.map(ms), "total": ms(self.start.elapsed()),
+            },
+        });
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "kinetic: responses_timing {report}"
+        );
+    }
+}
 
 pub(crate) fn count_input_tokens(
     engine: &Engine,
@@ -19,7 +83,7 @@ pub(crate) fn count_input_tokens(
     body: ResponsesRequest,
     out: &mut impl Write,
 ) -> Result<(), ApiError> {
-    let Turn { chat, .. } = resolve(body, store)?;
+    let Turn { chat, .. } = resolve(body, store, None)?;
     let (prompt, _) = prepare(engine, &chat)?;
     let count = engine.count_prompt_tokens(&prompt).map_err(invalid)?;
     send_json(
@@ -34,7 +98,7 @@ pub(crate) fn prefill(
     body: ResponsesRequest,
     out: &mut impl Write,
 ) -> Result<(), ApiError> {
-    let Turn { chat, .. } = resolve(body, store)?;
+    let Turn { chat, .. } = resolve(body, store, None)?;
     prefill_chat(engine, &chat, out)
 }
 
@@ -47,19 +111,30 @@ pub(crate) fn retrieve(
     send_json(out, &response)
 }
 
-fn resolve(body: ResponsesRequest, store: Option<&ResponseStore>) -> Result<Turn, ApiError> {
+fn resolve(
+    body: ResponsesRequest,
+    store: Option<&ResponseStore>,
+    history_time: Option<&mut Duration>,
+) -> Result<Turn, ApiError> {
     let persist = body.store.unwrap_or(store.is_some());
     if persist && store.is_none() {
         return Err(ApiError::invalid(
             "enable a Responses store to use store=true",
         ));
     }
+    let started = history_time.as_ref().map(|_| Instant::now());
     let history = match &body.previous_response_id {
         Some(id) => store
             .ok_or_else(|| response_store::missing(id))?
             .history(id)?,
         None => Vec::new(),
     };
+    if let Some((elapsed, start)) = history_time
+        .zip(started)
+        .filter(|_| body.previous_response_id.is_some())
+    {
+        *elapsed = start.elapsed();
+    }
     let mut turn = body.into_chat(&history)?;
     turn.response["store"] = json!(persist);
     Ok(turn)
@@ -70,15 +145,33 @@ pub(crate) fn generate(
     store: Option<&ResponseStore>,
     body: ResponsesRequest,
     out: &mut impl Write,
+    timing: bool,
 ) -> Result<(), ApiError> {
+    let mut profile = timing.then(ResponseProfile::new);
     let Turn {
         chat,
         input,
         mut response,
-    } = resolve(body, store)?;
+    } = resolve(body, store, profile.as_mut().map(|p| &mut p.history))?;
+    let preparation = profile.as_mut().map(|p| {
+        let now = Instant::now();
+        p.resolve = now.duration_since(p.start);
+        now
+    });
     let (prompt, request) = prepare(engine, &chat)?;
+    if let Some((p, start)) = profile.as_mut().zip(preparation) {
+        p.prepare = start.elapsed();
+    }
     let store = store.filter(|_| response["store"] == true);
-    let persist = |response: &Value| store.map_or(Ok(()), |store| store.insert(&input, response));
+    let request_start = profile.as_ref().map(|p| p.start);
+    let mut persisted = None;
+    let mut persist = |response: &Value| {
+        let Some(store) = store else { return Ok(()) };
+        let start = request_start.map(|_| Instant::now());
+        let result = store.insert(&input, response);
+        persisted = start.map(|start| start.elapsed());
+        result
+    };
     let message_id = id("msg");
     response["id"] = json!(id("resp"));
     response["object"] = json!("response");
@@ -91,8 +184,12 @@ pub(crate) fn generate(
     response["incomplete_details"] = Value::Null;
     response["background"] = json!(false);
     response["truncation"] = json!("disabled");
-    let complete = |delta: &mut dyn FnMut(&Split, usize) -> bool| {
-        let completion = engine.complete(&prompt, &request, delta)?;
+    let complete = |delta: &mut dyn FnMut(&Split, usize) -> bool,
+                    profile: Option<&mut GenerationProfile>| {
+        let completion = match profile {
+            Some(p) => engine.complete_profiled(&prompt, &request, p, delta),
+            None => engine.complete(&prompt, &request, delta),
+        }?;
         if !chat.parallel_calls() && completion.tool_calls.len() > 1 {
             return Err(RequestError(
                 "the model returned multiple calls with parallel_tool_calls disabled".into(),
@@ -100,16 +197,43 @@ pub(crate) fn generate(
         }
         Ok(completion)
     };
+    let generation = profile.as_mut().map(|p| &mut p.generation);
     if !chat.common.stream() {
-        let completion = complete(&mut |_, _| true).map_err(invalid)?;
+        let completion = complete(&mut |_, _| true, generation).map_err(invalid)?;
         complete_response(&mut response, &message_id, &completion);
         persist(&response)?;
-        return send_json(out, &response);
+        let result = send_json(out, &response);
+        if let Some(p) = profile {
+            let first = result.is_ok().then(|| ("json", p.start.elapsed()));
+            p.report(&response, &completion, first, persisted, result.is_ok());
+        }
+        return result;
     }
 
     let mut stream = ResponseStream::new(out, response, message_id);
-    match complete(&mut |part, _| stream.text(&part.content)) {
-        Ok(completion) => stream.finish(&completion, persist),
+    let mut first = None;
+    let mut emit = |part: &Split, _| {
+        let sent = stream.text(&part.content);
+        if let Some(start) =
+            request_start.filter(|_| sent && first.is_none() && !part.content.trim_end().is_empty())
+        {
+            first = Some(("text", start.elapsed()));
+        }
+        sent
+    };
+    match complete(&mut emit, generation) {
+        Ok(completion) => {
+            let sent = stream.finish(&completion, persist);
+            if let Some(p) = profile {
+                if sent
+                    && stream.response["status"] == "completed"
+                    && !completion.tool_calls.is_empty()
+                {
+                    first.get_or_insert_with(|| ("tool", p.start.elapsed()));
+                }
+                p.report(&stream.response, &completion, first, persisted, sent);
+            }
+        }
         Err(error) if stream.sequence != 0 => stream.fail(error.0),
         Err(error) => return Err(invalid(error)),
     }
@@ -265,23 +389,23 @@ impl<'a, W: Write> ResponseStream<'a, W> {
     }
 
     fn finish(
-        mut self,
+        &mut self,
         completion: &Completion,
         persist: impl FnOnce(&Value) -> Result<(), ApiError>,
-    ) {
+    ) -> bool {
         if !self.start() {
-            return;
+            return false;
         }
         if completion.tool_calls.is_empty() && !self.trailing.is_empty() {
             let trailing = mem::take(&mut self.trailing);
             if !self.emit_text(&trailing) {
-                return;
+                return false;
             }
         }
         complete_response(&mut self.response, &self.message_id, completion);
         if let Err(error) = persist(&self.response) {
             self.fail(error.message);
-            return;
+            return false;
         }
         if let Some(items) = self.response["output"].as_array().cloned() {
             for (index, item) in items.into_iter().enumerate() {
@@ -297,7 +421,7 @@ impl<'a, W: Write> ResponseStream<'a, W> {
         } else {
             "response.completed"
         };
-        self.emit(terminal, json!({"response": self.response}));
+        self.emit(terminal, json!({"response": self.response}))
     }
 
     fn text_done(&mut self, item: Value) {
@@ -344,7 +468,7 @@ impl<'a, W: Write> ResponseStream<'a, W> {
         );
     }
 
-    fn fail(mut self, error: String) {
+    fn fail(&mut self, error: String) {
         self.response["output"] = json!([]);
         if self.text_started {
             let item = message(

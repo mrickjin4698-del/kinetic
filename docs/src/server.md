@@ -281,6 +281,17 @@ With a store configured, Responses defaults to `store: true`. Read back a stored
 
 Completed and incomplete responses are saved before the terminal event or JSON reply. Restart the server with the same database file to retrieve or continue them. Unknown or unstored IDs return 404. `store: false` can read stored history and leaves its own response ephemeral. With no database configured, clients keep their own history. Function execution stays with the client.
 
+### Responses timing
+
+Add `--responses-timing` to `kinetic serve` to log a `kinetic: responses_timing` JSON record on standard error for each generated response with a completion. The record uses the response ID for correlation and omits request and output text.
+
+- `ms.history` measures the stored chain read within `ms.resolve`. `ms.prepare` covers rendering and request preparation, including any grammar compilation. `ms.tokenize` measures encoding the rendered text.
+- `ms.queue` covers acquiring an engine slot. CUDA also reports `ms.device_wait` for acquiring a device seat and `ms.warm_lookup_restore` when it consults the saved prompt cache. The `cache` fields describe the resident and saved prefixes and the reason for a cold prefill.
+- `ms.prefill` and `ms.decode` are backend wall times. They can include synchronization, cache work and time spent sending stream updates. `ms.persist` measures the database write when storage is enabled. Some phases overlap or include other phases.
+- `first_output` measures the time from generation route entry to the first visible text, a completed tool response, or the JSON reply. A tool response is timed after the terminal event, when a client can use the complete call. `terminal_sent` records whether the final write succeeded. `ms.total` covers the route through that write.
+
+Run the [stored tool continuation benchmark](benchmarks.md#stored-tool-continuation) to compare these timings with HTTP latency and token reuse.
+
 ### Responses prefill
 
 Send a text draft to `POST /v1/responses/prefill` with the same `previous_response_id`, instructions and tools as the next request.

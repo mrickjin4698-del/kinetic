@@ -36,7 +36,7 @@ mod tool_grammar;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
-pub use backend::{Backend, Job, PromptImage, Timings};
+pub use backend::{Backend, BackendProfile, Job, PromptImage, Timings};
 pub use cpu::CpuBackend;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaBackend;
@@ -47,7 +47,8 @@ pub use model_info::ModelInfo;
 pub use receipt::{Receipt, Receipts};
 pub use sequence::PREFILL_GRID;
 pub use server::{
-    serve, serve_embeddings, serve_embeddings_with, serve_with, serve_with_response_store, Options,
+    serve, serve_embeddings, serve_embeddings_with, serve_with, serve_with_response_store,
+    serve_with_responses_timing, Options,
 };
 pub use text::Split;
 pub use tool_calls::ToolCall;

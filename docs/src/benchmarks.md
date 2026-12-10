@@ -215,6 +215,23 @@ better. Measured on a laptop with a Ryzen 5 6600H (6 cores, DDR5) and an RTX
 Prompt processing on the GPU (`pp512`) is an area where llama.cpp is ahead
 today; it is on the [roadmap](roadmap.md).
 
+## Stored tool continuation
+
+On Windows with an RTX 5070 Ti Laptop GPU and Qwen3.5-4B Q8_0, one CUDA slot ran 16 alternating pairs after two warm-up pairs. Each trial requested one function call and sent back the same local verification code using the returned call ID and parent response ID. The two requests in a trial shared a tool schema. The test changed the round number in the leading instructions in one arm and kept the instructions fixed in the other. RAD-1 and draft prefill were disabled for this comparison.
+
+| Continuation | Reused tokens of 1,476 | First text P50 / P95 (ms) | Server prefill P50 (ms) | SQLite chain read P50 (ms) |
+|---|---:|---:|---:|---:|
+| Changing instructions | 0 | 406.3 / 440.2 | 386.2 | 0.098 |
+| Stable instructions | 1,440 | 107.0 / 116.6 | 87.0 | 0.097 |
+
+The stable arm reused the resident CUDA state. SQLite writes measured 5.7 / 432.8 ms at P50 / P95 with changing instructions and 4.3 / 75.5 ms with stable instructions. Those short-run samples include the entire synchronous insert. The paired report keeps each write separate from the history lookup and first text.
+
+Use a new output directory for each run. The script keeps the server log, response database and paired report locally.
+
+```sh
+python scripts/bench_responses.py <kinetic-binary> <model.gguf> <new-output-directory> --timing --pairs 16
+```
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

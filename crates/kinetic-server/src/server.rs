@@ -43,7 +43,7 @@ pub fn serve(engine: &Engine, listener: TcpListener) {
 
 /// [`serve`] with `options`.
 pub fn serve_with(engine: &Engine, listener: TcpListener, options: &Options) {
-    serve_text(engine, listener, options, None);
+    serve_text(engine, listener, options, None, false);
 }
 
 /// [`serve_with`] with durable Responses support backed by a SQLite file.
@@ -54,7 +54,22 @@ pub fn serve_with_response_store(
     path: &Path,
 ) -> io::Result<()> {
     let store = ResponseStore::open(path).map_err(io::Error::other)?;
-    serve_text(engine, listener, options, Some(&store));
+    serve_text(engine, listener, options, Some(&store), false);
+    Ok(())
+}
+
+/// Serves the text routes and writes per-Responses phase timings to stderr.
+pub fn serve_with_responses_timing(
+    engine: &Engine,
+    listener: TcpListener,
+    options: &Options,
+    store_path: Option<&Path>,
+) -> io::Result<()> {
+    let store = store_path
+        .map(ResponseStore::open)
+        .transpose()
+        .map_err(io::Error::other)?;
+    serve_text(engine, listener, options, store.as_ref(), true);
     Ok(())
 }
 
@@ -63,12 +78,13 @@ fn serve_text(
     listener: TcpListener,
     options: &Options,
     store: Option<&ResponseStore>,
+    responses_timing: bool,
 ) {
     let serving = AtomicBool::new(true);
     std::thread::scope(|scope| {
         scope.spawn(|| engine.settle_while_idle(|| serving.load(Ordering::Acquire)));
         serve_routes(listener, options, &|head, body, out| {
-            route(engine, store, head, body, out)
+            route(engine, store, head, body, out, responses_timing)
         });
         serving.store(false, Ordering::Release);
         engine.wake();
@@ -206,6 +222,7 @@ fn route(
     head: &Head,
     body: &[u8],
     out: &mut impl Write,
+    responses_timing: bool,
 ) -> Result<(), ApiError> {
     if ollama::handles(&head.path) {
         ollama::route(engine, head, body, out);
@@ -244,7 +261,7 @@ fn route(
         }
         "/responses" => {
             expect(head, "POST")?;
-            responses::generate(engine, store, parse(head, body)?, out)
+            responses::generate(engine, store, parse(head, body)?, out, responses_timing)
         }
         "/responses/input_tokens" => {
             expect(head, "POST")?;

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kinetic_gguf::Gguf;
 use kinetic_grammar::{Grammar, Vocabulary};
@@ -12,7 +12,7 @@ use kinetic_tokenizer::Tokenizer;
 use kinetic_vision::VisionEncoder;
 use serde_json::{Map, Value};
 
-use crate::backend::{Backend, Job, PromptImage, Timings};
+use crate::backend::{Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::logprobs::TextLogprobs;
 use crate::metrics::{Load, Slot, Stats};
 use crate::model_info::ModelInfo;
@@ -135,6 +135,13 @@ pub struct Completion {
     pub prompt_ids: Vec<u32>,
     /// The tokens generated, the one that ended the turn included.
     pub output_ids: Vec<u32>,
+}
+
+#[derive(Default)]
+pub(crate) struct GenerationProfile {
+    pub(crate) tokenize: Duration,
+    pub(crate) queue: Duration,
+    pub(crate) backend: BackendProfile,
 }
 
 /// One loaded model: its tokenizer and chat template, and the backends that
@@ -543,6 +550,19 @@ impl<'a> Engine<'a> {
         self.complete_tokens(ids, prompt, request, logprobs, on_delta)
     }
 
+    pub(crate) fn complete_profiled(
+        &self,
+        prompt: &Prompt,
+        request: &Request,
+        profile: &mut GenerationProfile,
+        on_delta: &mut dyn FnMut(&Split, usize) -> bool,
+    ) -> Result<Completion, RequestError> {
+        let start = Instant::now();
+        let ids = self.encode(&prompt.text);
+        profile.tokenize = start.elapsed();
+        self.complete_tokens_inner(ids, prompt, request, None, false, on_delta, Some(profile))
+    }
+
     /// Chat uses the same visible token prefix for logprobs in both modes.
     pub(crate) fn complete_chat_with_logprobs(
         &self,
@@ -552,7 +572,7 @@ impl<'a> Engine<'a> {
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
         let ids = self.encode(&prompt.text);
-        self.complete_tokens_inner(ids, prompt, request, logprobs, true, on_delta)
+        self.complete_tokens_inner(ids, prompt, request, logprobs, true, on_delta, None)
     }
 
     /// [`Engine::complete_with_logprobs`] after prompt tokens already
@@ -565,9 +585,10 @@ impl<'a> Engine<'a> {
         logprobs: Option<&Logprobs>,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
-        self.complete_tokens_inner(ids, prompt, request, logprobs, false, on_delta)
+        self.complete_tokens_inner(ids, prompt, request, logprobs, false, on_delta, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn complete_tokens_inner(
         &self,
         mut ids: Vec<u32>,
@@ -576,6 +597,7 @@ impl<'a> Engine<'a> {
         logprobs: Option<&Logprobs>,
         visible_logprobs: bool,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
+        profile: Option<&mut GenerationProfile>,
     ) -> Result<Completion, RequestError> {
         if ids.is_empty() {
             return Err(RequestError("the prompt is empty".into()));
@@ -642,10 +664,15 @@ impl<'a> Engine<'a> {
             logprobs,
         };
         let mut count = 0;
+        let queued = profile.as_ref().map(|_| Instant::now());
         let timings = self.on_backend(&ids, |slot, backend| {
+            let mut profile = profile.zip(queued);
+            if let Some((p, start)) = &mut profile {
+                p.queue = start.elapsed();
+            }
             self.stats
                 .start(slot, request, prompt.text.clone(), max_tokens);
-            let timings = backend.generate(&ids, &job, &mut |tokens| {
+            let mut emit = |tokens: &[u32]| {
                 self.stats
                     .update(slot, |s| s.decoded = generated + tokens.len());
                 for &t in tokens {
@@ -670,7 +697,11 @@ impl<'a> Engine<'a> {
                     }
                 }
                 true
-            });
+            };
+            let timings = match profile {
+                Some((p, _)) => backend.generate_profiled(&ids, &job, &mut emit, &mut p.backend),
+                None => backend.generate(&ids, &job, &mut emit),
+            };
             self.stats.finish(slot, &timings);
             timings
         });

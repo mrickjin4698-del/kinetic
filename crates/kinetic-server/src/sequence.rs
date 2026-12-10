@@ -3,7 +3,7 @@
 
 use kinetic_models::speculative::{Decoder, Drafter, Greedy, Policy, Sampler, Target};
 
-use crate::backend::{Job, Timings};
+use crate::backend::{BackendProfile, Job, Timings};
 use crate::constrained::Constrained;
 
 /// Prompt tokens per forward pass on the CPU; bounds the activations of
@@ -39,6 +39,7 @@ pub trait Run<M: Target> {
         job: &Job,
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
+        profile: Option<&mut BackendProfile>,
     ) -> Timings;
 }
 
@@ -49,6 +50,7 @@ pub fn generate<M: Target, B: Run<M>>(
     prompt: &[u32],
     job: &Job,
     emit: &mut dyn FnMut(&[u32]) -> bool,
+    profile: Option<&mut BackendProfile>,
 ) -> Timings {
     assert!(!prompt.is_empty(), "empty prompt");
     let greedy = job.sampling.is_greedy() && job.logprobs.is_none();
@@ -61,12 +63,12 @@ pub fn generate<M: Target, B: Run<M>>(
     };
     if let Some((grammar, vocab)) = job.grammar {
         let mut policy = Constrained::new(grammar, vocab, prompt.len(), (!greedy).then(sampler));
-        return backend.run(prompt, job, &mut policy, emit);
+        return backend.run(prompt, job, &mut policy, emit, profile);
     }
     if greedy {
-        backend.run(prompt, job, &mut Greedy, emit)
+        backend.run(prompt, job, &mut Greedy, emit, profile)
     } else {
-        backend.run(prompt, job, &mut sampler(), emit)
+        backend.run(prompt, job, &mut sampler(), emit, profile)
     }
 }
 

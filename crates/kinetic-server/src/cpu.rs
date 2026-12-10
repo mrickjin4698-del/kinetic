@@ -6,7 +6,7 @@ use kinetic_models::speculative::{Decoder, Ensemble, Policy};
 use kinetic_models::warm::Warm;
 use kinetic_models::{Model, State};
 
-use crate::backend::{image_inputs, Backend, Job, PromptImage, Timings};
+use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::drafter::{self, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK, PREFILL_GRID};
 
@@ -314,6 +314,7 @@ impl<'a> Run<Model<'a>> for CpuBackend<'a> {
         job: &Job,
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
+        _profile: Option<&mut BackendProfile>,
     ) -> Timings {
         let start = Instant::now();
         let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
@@ -356,7 +357,7 @@ impl Backend for CpuBackend<'_> {
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
         let _seat = self.model.seat();
-        sequence::generate(self, prompt, job, emit)
+        sequence::generate(self, prompt, job, emit, None)
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

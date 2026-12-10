@@ -7,10 +7,10 @@ use std::time::Instant;
 use kinetic_cuda::MAX_BATCH;
 use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, PREFILL_GRID};
 use kinetic_models::speculative::{Decoder, Ensemble, Policy};
-use kinetic_models::warm::{Runner, Warm};
+use kinetic_models::warm::{PrefillProfile, Runner, Warm};
 use kinetic_models::{LoadError, Model, State};
 
-use crate::backend::{image_inputs, Backend, Job, PromptImage, Timings};
+use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::cpu::CpuBackend;
 use crate::drafter::{self, Source};
 use crate::sequence::{self, Run, Sequence};
@@ -225,7 +225,16 @@ impl<'a> CudaBackend<'a> {
         &mut self,
         prompt: &[u32],
         policy: &mut impl Policy<CudaModel<'a>>,
+        mut profile: Option<&mut BackendProfile>,
     ) -> (Sequence<CudaState>, usize, Option<Keep>) {
+        if let Some(p) = profile.as_deref_mut() {
+            p.resident_prefix_tokens = Some(
+                self.cached
+                    .as_ref()
+                    .map_or(0, |seq| sequence::common_prefix(&seq.tokens, prompt)),
+            );
+            p.resident_reusable_tokens = Some(self.reuses(prompt));
+        }
         self.settle_for(prompt);
         if let Some(from) = self.unsettled.take() {
             self.cut(prompt, from);
@@ -235,12 +244,26 @@ impl<'a> CudaBackend<'a> {
         // The batches a cold prefill runs before its last one.
         let batch = self.gpu.prefill_batch();
         let head = &prompt[..(prompt.len() - 1) / batch * batch];
+        if let Some(p) = profile.as_deref_mut() {
+            p.cache_source = Some("cold");
+            p.cache_miss = Some(if self.warm.is_none() {
+                "warm_disabled"
+            } else if head.is_empty() {
+                "below_warm_batch"
+            } else {
+                "no_usable_checkpoint"
+            });
+        }
         // The empty sequence made at load time leaves warm starts their go.
         let warm = self.warm.is_some() && !head.is_empty();
         let fresh = |s: &Sequence<CudaState>| s.tokens.is_empty() && warm;
         let old = match self.cached.take() {
             Some(mut seq) if seq.continues(prompt) && !fresh(&seq) => {
                 let reused = seq.tokens.len();
+                if let Some(p) = profile.as_deref_mut().filter(|_| reused > 0) {
+                    p.cache_source = Some("resident");
+                    p.cache_miss = None;
+                }
                 self.extend(&mut seq, prompt, policy);
                 return (seq, reused, None);
             }
@@ -255,7 +278,23 @@ impl<'a> CudaBackend<'a> {
                     model: self.model,
                     spare: Cell::new(old.map(|s| s.state)),
                 };
-                let p = warm.prefill_on(&runner, head);
+                let p = match profile {
+                    Some(profile) => {
+                        let mut warm_profile = PrefillProfile::default();
+                        let prefilled = warm.prefill_on_profiled(&runner, head, &mut warm_profile);
+                        profile.warm_head_tokens = Some(head.len());
+                        profile.warm_prefix_tokens = Some(warm_profile.common_prefix_tokens);
+                        profile.warm_lookup_restore = Some(warm_profile.lookup_restore);
+                        if prefilled.hit > 0 {
+                            profile.cache_source = Some("warm");
+                            profile.cache_miss = None;
+                        } else if warm_profile.common_prefix_tokens == 0 {
+                            profile.cache_miss = Some("no_matching_warm_prefix");
+                        }
+                        prefilled
+                    }
+                    None => warm.prefill_on(&runner, head),
+                };
                 let worth = p.hit < head.len() && warm.worth_keeping(&runner, head.len());
                 let keep = worth.then(|| Keep {
                     tokens: head.to_vec(),
@@ -576,10 +615,11 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         job: &Job,
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
+        profile: Option<&mut BackendProfile>,
     ) -> Timings {
         let start = Instant::now();
         let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
-            self.prefill(prompt, policy)
+            self.prefill(prompt, policy, profile)
         } else {
             (self.prefill_images(prompt, job.images, policy), 0, None)
         };
@@ -611,6 +651,37 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
     }
 }
 
+impl CudaBackend<'_> {
+    fn generate_inner(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+        mut profile: Option<&mut BackendProfile>,
+    ) -> Timings {
+        if let Some(p) = profile.as_deref_mut().filter(|_| !job.images.is_empty()) {
+            p.cache_source = Some("uncached");
+            p.cache_miss = Some("image_prompt");
+        }
+        if !job.images.is_empty() && !self.gpu.takes_images() {
+            return self.cpu.generate(prompt, job, emit);
+        }
+        let gpu = Arc::clone(&self.gpu);
+        let queued = profile.as_ref().map(|_| Instant::now());
+        let seat = gpu.seat();
+        if let Some((p, queued)) = profile.as_deref_mut().zip(queued) {
+            p.device_wait = Some(queued.elapsed());
+        }
+        // drafts shrink so every seat's rows fit one shared GEMV
+        let rows = match gpu.seats() {
+            1 => gpu.verify_rows(),
+            seats => MAX_BATCH / seats,
+        };
+        self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
+        sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)), profile)
+    }
+}
+
 impl Backend for CudaBackend<'_> {
     fn generate(
         &mut self,
@@ -618,18 +689,17 @@ impl Backend for CudaBackend<'_> {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
-        if !job.images.is_empty() && !self.gpu.takes_images() {
-            return self.cpu.generate(prompt, job, emit);
-        }
-        let gpu = Arc::clone(&self.gpu);
-        let seat = gpu.seat();
-        // drafts shrink so every seat's rows fit one shared GEMV
-        let rows = match gpu.seats() {
-            1 => gpu.verify_rows(),
-            seats => MAX_BATCH / seats,
-        };
-        self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
-        sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)))
+        self.generate_inner(prompt, job, emit, None)
+    }
+
+    fn generate_profiled(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+        profile: &mut BackendProfile,
+    ) -> Timings {
+        self.generate_inner(prompt, job, emit, Some(profile))
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {
