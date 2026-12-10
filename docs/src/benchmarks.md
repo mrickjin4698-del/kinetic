@@ -427,6 +427,25 @@ This benchmark isolated one f16 cache on an RTX 5070 Ti Laptop GPU. The window h
 
 The captured rows agree bit for bit with the full-ring capture mapped into host order. CUDA tests cover f16 and q8_0 windows, both wrap boundaries, and restoring the live rows into reused device buffers.
 
+### Vulkan sliding-window snapshot transfers
+
+Vulkan copies contiguous spans of live rows for both packed and planar caches. Each span is widened directly into its final position in the host snapshot.
+
+The benchmark isolated a single f16 cache with a 4,096-position window, 4,608 physical slots, and 1,024 elements per key and value row. Each build had two launches per adapter, with 12 measured pairs per layout and position after one warm-up pair in each launch. At position 9,472 both the device ring and the host window wrap within the live rows.
+
+| GPU | Layout | Position | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|:---|:---|---:|---:|---:|---:|---:|
+| RTX 5070 Ti Laptop GPU | Packed | 128 | 14.10 | 1.04 | 12.64 | 0.70 |
+| RTX 5070 Ti Laptop GPU | Packed | 9,472 | 25.12 | 20.36 | 25.67 | 13.41 |
+| RTX 5070 Ti Laptop GPU | Planar | 128 | 15.41 | 1.26 | 13.34 | 0.94 |
+| RTX 5070 Ti Laptop GPU | Planar | 9,472 | 27.04 | 23.24 | 28.61 | 15.44 |
+| Intel Graphics | Packed | 128 | 13.93 | 1.32 | 12.42 | 0.95 |
+| Intel Graphics | Packed | 9,472 | 24.50 | 21.08 | 23.92 | 14.12 |
+| Intel Graphics | Planar | 128 | 15.38 | 1.31 | 12.24 | 0.79 |
+| Intel Graphics | Planar | 9,472 | 22.39 | 22.24 | 23.73 | 13.73 |
+
+The Vulkan regression checks cover windows before and after wrapping, context shorter than the window, and live rows restored into reused device buffers. The Inkling 2 test also checks the subsequent logits after snapshot restore.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

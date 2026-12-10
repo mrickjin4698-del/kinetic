@@ -263,6 +263,15 @@ impl KvCache {
         self.slots
     }
 
+    /// Key or value elements per slot.
+    pub fn kv_dim(&self) -> usize {
+        let words = self.data.len() / self.slots;
+        match &self.values {
+            Some(_) => 2 * words,
+            None => words,
+        }
+    }
+
     /// The keys and values of slots `slots`, as f16 bits.
     pub fn save(&self, slots: Range<usize>) -> Result<(Vec<u16>, Vec<u16>)> {
         let row = self.data.len() / self.slots;

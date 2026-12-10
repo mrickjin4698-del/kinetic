@@ -112,6 +112,18 @@ fn logits_match_the_cpu_in_any_batches() {
         gpu.rollback(&mut state, 1).unwrap();
         logits.extend(gpu.run(&mut state, &TOKENS[2..], true).unwrap().logits);
         assert_eq!(first.as_ref(), Some(&logits), "after a rollback");
+
+        // Restore the prefix after the two-token host window wraps.
+        let mut prefix = gpu.new_state().unwrap();
+        gpu.run(&mut prefix, &TOKENS[..3], false).unwrap();
+        let host = gpu.host_state(cpu, &prefix).unwrap();
+        gpu.load_state(&mut state, &host).unwrap();
+        let next = gpu.run(&mut state, &TOKENS[3..], false).unwrap().logits;
+        assert_eq!(
+            next.as_slice(),
+            &logits[3 * gpu.n_vocab()..],
+            "after snapshot restore"
+        );
     });
 }
 

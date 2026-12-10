@@ -2,12 +2,13 @@
 //! the warm cache can store and restore them.
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use kinetic_vulkan::{ConvRing, KvCache};
 
 use super::layer::{LayerState, VulkanLayer};
 use super::{VulkanModel, VulkanState};
-use crate::device_state::{narrow, past_to_ring, slots_to_window, widen, window_to_slots};
+use crate::device_state::{narrow, past_to_ring, widen, window_spans};
 use crate::model::Mark;
 use crate::warm::Runner;
 use crate::{Model, State};
@@ -24,27 +25,33 @@ fn load_ring(ring: &mut ConvRing, past: &[f32], pos: usize) -> R<()> {
 }
 
 fn save_cache(c: &KvCache, window: Option<usize>, pos: usize) -> R<Vec<Vec<f32>>> {
-    let Some(w) = window else {
-        let (k, v) = c.save(0..pos)?;
-        return Ok(vec![widen(&k), widen(&v)]);
+    let row = c.kv_dim();
+    let len = window.map_or(pos, |w| pos.min(w)) * row;
+    let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
+    let mut read = |slot: usize, host: Range<usize>| -> R<()> {
+        let (keys, values) = c.save(slot..slot + host.len() / row)?;
+        widen(&keys, &mut k[host.clone()]);
+        widen(&values, &mut v[host]);
+        Ok(())
     };
-    let (k, v) = c.save(0..c.slots())?;
-    let row = k.len() / c.slots();
-    let host = |x: &[u16]| widen(&slots_to_window(x, row, w, pos));
-    Ok(vec![host(&k), host(&v)])
+    if let Some(w) = window {
+        for (slot, host) in window_spans(c.slots(), w, pos, row) {
+            read(slot, host)?;
+        }
+    } else {
+        read(0, 0..len)?;
+    }
+    Ok(vec![k, v])
 }
 
 fn load_cache(c: &mut KvCache, window: Option<usize>, pos: usize, k: &[f32], v: &[f32]) -> R<()> {
     let Some(w) = window else {
         return c.load(0, &narrow(k), &narrow(v));
     };
-    let n = pos.min(w);
-    if n == 0 {
-        return Ok(());
+    for (slot, host) in window_spans(c.slots(), w, pos, c.kv_dim()) {
+        c.load(slot, &narrow(&k[host.clone()]), &narrow(&v[host]))?;
     }
-    let (slots, row) = (c.slots(), k.len() / n);
-    let device = |x: &[f32]| window_to_slots(&narrow(x), row, slots, pos);
-    c.load(0, &device(k), &device(v))
+    Ok(())
 }
 
 impl VulkanLayer {
@@ -202,5 +209,82 @@ impl Runner for VulkanRunner<'_, '_> {
         // perf: staging copies, ~1 GB/s on the RTX 3060 Laptop; the cache
         // times its own restores after the first
         1.0 / 1e9
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use half::f16;
+    use kinetic_vulkan::{AttentionGate, AttentionShape, Device};
+
+    use super::*;
+    use crate::device_state::slots_to_window;
+
+    #[test]
+    #[ignore = "needs a Vulkan device"]
+    fn window_snapshots_preserve_bits_in_packed_and_planar_caches() {
+        let devices = crate::vulkan::devices().unwrap();
+        assert!(!devices.is_empty(), "a Vulkan device is required");
+        let (window, row) = (5, 256);
+        let shape = AttentionShape {
+            n_head: 1,
+            n_head_kv: 1,
+            head_dim: row,
+            rope_dims: 0,
+            rope_adjacent: false,
+            norm_after_rope: false,
+            gate: AttentionGate::None,
+            window: Some(window),
+            scale: 0.0625,
+            eps: 1e-5,
+        };
+        for physical in devices {
+            let device = Device::new(&physical).unwrap();
+            println!("Testing snapshots on {}", device.info().name);
+            for packed in [true, false] {
+                let new = if packed {
+                    KvCache::new
+                } else {
+                    KvCache::new_planar
+                };
+                for (capacity, prefixes) in [(3, &[0usize, 3][..]), (32, &[3, 6, 10, 19, 26][..])] {
+                    let mut source = new(&device, &shape, capacity, 3).unwrap();
+                    let mut restored = new(&device, &shape, capacity, 3).unwrap();
+                    let slots = source.slots();
+                    let data = |seed: usize| -> Vec<u16> {
+                        (0..slots * row)
+                            .map(|i| ((i * 487 + seed) as u16) & 0xfbff)
+                            .collect()
+                    };
+                    let (keys, values) = (data(0), data(0x8000));
+                    source.load(0, &keys, &values).unwrap();
+                    restored.load(0, &data(19), &data(113)).unwrap();
+                    for &pos in prefixes {
+                        let capture = save_cache(&source, Some(window), pos).unwrap();
+                        for (plane, raw) in capture.iter().zip([&keys, &values]) {
+                            let expected = slots_to_window(raw, row, window, pos);
+                            assert!(plane.iter().map(|x| x.to_bits()).eq(expected
+                                .into_iter()
+                                .map(|b| f16::from_bits(b).to_f32().to_bits())));
+                        }
+                        let before = restored.save(0..slots).unwrap();
+                        load_cache(&mut restored, Some(window), pos, &capture[0], &capture[1])
+                            .unwrap();
+                        let after = restored.save(0..slots).unwrap();
+                        for slot in 0..slots {
+                            let live = (pos.saturating_sub(window)..pos).any(|p| p % slots == slot);
+                            let (k, v) = if live {
+                                (&keys, &values)
+                            } else {
+                                (&before.0, &before.1)
+                            };
+                            let range = slot * row..(slot + 1) * row;
+                            assert_eq!(after.0[range.clone()], k[range.clone()]);
+                            assert_eq!(after.1[range.clone()], v[range]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
