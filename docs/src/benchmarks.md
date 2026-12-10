@@ -710,6 +710,36 @@ rate and the enclosing checksum. A fresh server of each build restored all
 8,192 tokens from the other build's file and returned the expected text.
 The 18 stateful Responses checks passed.
 
+### Warm Start shared branches
+
+The in-memory cache budget charges a shared host buffer once across live
+states and checkpoint marks. An insertion checks whether the new state fits
+before removing the in-memory entries it covers. When the cache contains
+an exact match, the lookup compares candidate restores using one prefill
+rate for that prompt. This accounts for cases where a sibling's rate was
+measured on its uncached suffix. A timed prefix restore also bounds the
+initial cost estimate for a complete restore, before the cache has timed
+one directly.
+
+The CUDA Responses comparison against `62b28cb` used Qwen3.5-4B Q8_0 on
+the RTX 5070 Ti Laptop GPU with the default 1 GiB memory budget and disk
+cache disabled. The two cached 4,608-token prefixes shared a 4,096-token
+checkpoint. Each build ran six switches in each of two fresh servers,
+with a short unrelated request between switches to displace the active
+state. The table covers the 12 measured switches per build.
+
+| Metric | Before | After |
+|:---|---:|---:|
+| Cached tokens on each switch | 4,096 | 4,608 |
+| Cache lookup and restore P50 (ms) | 111.2 | 32.2 |
+| Prefill P50 (ms) | 380.7 | 106.8 |
+| First text P50 (ms) | 400.0 | 124.3 |
+| Total request P50 (ms) | 424.2 | 136.9 |
+
+Every request returned the expected text. After inserting a third,
+unrelated 4,608-token prefix, the older branch missed the cache in both
+builds. The 18 stateful Responses checks passed on the candidate.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

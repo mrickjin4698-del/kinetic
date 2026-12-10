@@ -20,6 +20,90 @@ fn meta(len: usize, marks: &[usize], in_place: bool) -> Meta {
     }
 }
 
+fn cache_layer(floats: usize) -> MixerState {
+    let mut layer = MixerState::Attention(crate::blocks::KvCache::default());
+    *layer.buffers_mut()[0] = vec![1.0; floats];
+    layer
+}
+
+#[test]
+fn resident_size_counts_a_shared_mark_once() {
+    let mark = crate::model::Mark {
+        pos: 1,
+        layers: [Some(cache_layer(5))].into(),
+    };
+    let distinct = crate::model::Mark {
+        pos: 1,
+        layers: mark.layers.iter().cloned().collect(),
+    };
+    let entry = |mark| {
+        Entry::new(
+            meta(2, &[1], true),
+            State::from_layers(2, vec![cache_layer(4)], vec![mark]),
+            vec![0.0],
+        )
+    };
+    assert_eq!(
+        resident_bytes(&[entry(mark.clone()), entry(mark.clone())]),
+        76
+    );
+    assert_eq!(resident_bytes(&[entry(mark), entry(distinct)]), 96);
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn an_entry_too_large_to_keep_preserves_a_covered_prefix() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let entry = |len, floats| {
+        Entry::new(
+            meta(len, &[], true),
+            State::from_layers(len, vec![cache_layer(floats)], Vec::new()),
+            vec![0.0],
+        )
+    };
+    let prefix = entry(1, 8);
+    let long = entry(2, 32);
+    assert!(long.meta.covers(&prefix.meta, None));
+    let mut warm = Warm::new(&model, 0, prefix.expanded_bytes);
+    warm.keep(prefix, true);
+    warm.keep(long, true);
+    assert_eq!(warm.entries.len(), 1);
+    assert_eq!(warm.entries[0].meta.tokens, [0]);
+    assert_eq!(warm.memory_bytes(), 40);
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn exact_memory_hit_is_ranked_with_the_same_rate_as_a_sibling() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let mut exact = meta(4, &[], true);
+    exact.rate = 0.001;
+    let prompt = exact.tokens.clone();
+    let mut sibling = exact.clone();
+    sibling.tokens[3] = 9;
+    sibling.rate = 0.008;
+    let entry = |meta| {
+        Entry::new(
+            meta,
+            State::from_layers(4, vec![cache_layer(4)], Vec::new()),
+            vec![0.0],
+        )
+    };
+    let mut warm = Warm::new(&model, 0, 512);
+    warm.keep(entry(exact), true);
+    warm.keep(entry(sibling), true);
+    assert_eq!(warm.entries.len(), 2);
+    assert_eq!(warm.find(&prompt, 0.0).unwrap().1, 4);
+    warm.prefix_restore_rate = Some(1.0e-12);
+    assert_eq!(warm.find(&prompt, 1.0).unwrap().1, 4);
+    for entry in &mut warm.entries {
+        entry.meta.rate = 0.0;
+    }
+    assert_eq!(warm.find(&prompt, 0.0).unwrap().1, 4);
+}
+
 #[test]
 fn reach_stops_at_marks_unless_caches_cut_anywhere() {
     let recurrent = meta(100, &[32, 64], false);
@@ -532,8 +616,8 @@ fn time_to_first_token() {
     );
     println!(
         "memory {:.1} KB/token ({:.1} MB), disk {:.1} KB/token ({:.1} MB)",
-        entry.bytes as f64 / n / 1024.0,
-        entry.bytes as f64 / (1 << 20) as f64,
+        entry.expanded_bytes as f64 / n / 1024.0,
+        entry.expanded_bytes as f64 / (1 << 20) as f64,
         disk_bytes as f64 / n / 1024.0,
         disk_bytes as f64 / (1 << 20) as f64
     );

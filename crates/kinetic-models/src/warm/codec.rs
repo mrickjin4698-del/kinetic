@@ -606,7 +606,7 @@ fn read_buffers<R: Read>(
     }
 }
 
-/// Bytes a state takes in memory, marks included.
+/// Bytes in the expanded snapshot, counting each mark's buffers separately.
 pub fn state_bytes(state: &State) -> usize {
     let layer = |s: &MixerState| s.buffers().iter().map(|b| b.len()).sum::<usize>();
     let marks: usize = state

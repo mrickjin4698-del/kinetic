@@ -23,12 +23,15 @@ mod hash;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
+use std::mem::size_of_val;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::blocks::MixerState;
 use crate::{Model, State};
 use disk::{Disk, Loaded};
 use hash::Hasher;
@@ -176,7 +179,8 @@ struct Entry {
     meta: Meta,
     /// Shared with a disk write still running.
     saved: Arc<Saved>,
-    bytes: usize,
+    /// Size of the expanded snapshot in its disk header, counting every marked buffer.
+    expanded_bytes: usize,
     used: u64,
 }
 
@@ -188,14 +192,37 @@ struct Saved {
 
 impl Entry {
     fn new(meta: Meta, state: State, logits: Vec<f32>) -> Entry {
-        let bytes = codec::state_bytes(&state) + 4 * (logits.len() + meta.tokens.len());
+        let expanded_bytes = codec::state_bytes(&state) + 4 * (logits.len() + meta.tokens.len());
         Entry {
             meta,
             saved: Arc::new(Saved { state, logits }),
-            bytes,
+            expanded_bytes,
             used: 0,
         }
     }
+}
+
+fn resident_bytes(entries: &[Entry]) -> usize {
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    for entry in entries {
+        bytes += size_of_val(&entry.meta.tokens[..]) + size_of_val(&entry.saved.logits[..]);
+        let state = &entry.saved.state;
+        let marked = state.marks.iter().flat_map(|m| m.layers.iter().flatten());
+        for buffer in state
+            .layers
+            .iter()
+            .chain(marked)
+            .flat_map(MixerState::buffers)
+        {
+            // Each slice covers a whole float buffer. The entries keep those
+            // allocations alive for this calculation, including shared marks.
+            if !buffer.is_empty() && seen.insert(buffer.as_ptr().addr()) {
+                bytes += size_of_val(buffer);
+            }
+        }
+    }
+    bytes
 }
 
 /// Seconds per byte of reading a cached state from disk before any read
@@ -273,9 +300,9 @@ impl<'m> Warm<'m> {
         self
     }
 
-    /// Bytes of states held in memory.
+    /// Bytes in the cached state, token and logit buffers. Shared float buffers count once.
     pub fn memory_bytes(&self) -> usize {
-        self.entries.iter().map(|e| e.bytes).sum()
+        resident_bytes(&self.entries)
     }
 
     /// The number of positions between the marks of a recurrent model, or
@@ -477,26 +504,34 @@ impl<'m> Warm<'m> {
             d.save(
                 &entry.meta,
                 &entry.saved,
-                entry.bytes,
+                entry.expanded_bytes,
                 self.grid,
                 self.budget,
             )
         });
 
-        self.entries
-            .retain(|e| !entry.meta.covers(&e.meta, self.grid));
-        self.keep(entry);
+        self.keep(entry, true);
         saved
     }
 
-    fn keep(&mut self, mut entry: Entry) {
-        if entry.bytes > self.budget {
+    fn keep(&mut self, mut entry: Entry, drop_covered: bool) {
+        if self.budget == 0
+            || (entry.expanded_bytes > self.budget
+                && resident_bytes(std::slice::from_ref(&entry)) > self.budget)
+        {
             return;
+        }
+        if drop_covered {
+            self.entries
+                .retain(|e| !entry.meta.covers(&e.meta, self.grid));
         }
         self.clock += 1;
         entry.used = self.clock;
         self.entries.push(entry);
-        while self.memory_bytes() > self.budget {
+        // The expanded sizes give a quick upper bound before checking sharing.
+        while self.entries.iter().map(|e| e.expanded_bytes).sum::<usize>() > self.budget
+            && self.memory_bytes() > self.budget
+        {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].used)
                 .expect("over budget with no entries");
@@ -510,14 +545,25 @@ impl<'m> Warm<'m> {
     fn find(&mut self, prompt: &[u32], initial_rate: f64) -> Option<(Arc<Saved>, usize, f64)> {
         let rate = self.rate;
         let align = self.align;
-        let complete_rate = self.restore_rate.unwrap_or(initial_rate);
         let prefix_rate = self.prefix_restore_rate.unwrap_or(initial_rate);
+        // A measured prefix restore also pays for a host copy. Use it to
+        // refine the starting estimate before timing a complete restore.
+        let complete_rate = self
+            .restore_rate
+            .unwrap_or_else(|| prefix_rate.min(initial_rate));
+        // An exact memory entry supplies a rate for this prompt. A sibling's
+        // rate may have been measured only on its uncached suffix.
+        let exact_rate = self
+            .entries
+            .iter()
+            .find(|e| e.meta.tokens == prompt)
+            .map(|e| if e.meta.rate > 0.0 { e.meta.rate } else { rate });
         let gain = |m: &Meta, load_cost: f64| {
             let hit = m.hit(prompt, align);
             if hit == 0 {
                 return (0, 0.0);
             }
-            let per_token = if m.rate > 0.0 { m.rate } else { rate };
+            let per_token = exact_rate.unwrap_or(if m.rate > 0.0 { m.rate } else { rate });
             // Until a prefill has been timed, any hit is taken.
             let saved = if per_token > 0.0 {
                 hit as f64 * per_token
@@ -536,7 +582,9 @@ impl<'m> Warm<'m> {
             gains
                 .enumerate()
                 .filter(|&(_, (hit, gain))| hit > 0 && gain > 0.0)
-                .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                .max_by(|(_, (a_hit, a_gain)), (_, (b_hit, b_gain))| {
+                    a_gain.total_cmp(b_gain).then_with(|| a_hit.cmp(b_hit))
+                })
                 .map(|(i, (hit, gain))| (i, hit, gain))
         };
         let memory = best(&mut self.entries.iter().map(|e| gain(&e.meta, 0.0)));
@@ -560,7 +608,7 @@ impl<'m> Warm<'m> {
                 let saved = match loaded {
                     Loaded::Complete(entry) => {
                         let saved = Arc::clone(&entry.saved);
-                        self.keep(entry);
+                        self.keep(entry, false);
                         saved
                     }
                     Loaded::Prefix(state) => Arc::new(Saved {

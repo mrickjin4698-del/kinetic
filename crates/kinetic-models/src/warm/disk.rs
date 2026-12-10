@@ -489,7 +489,7 @@ mod tests {
             disk.save(
                 &entry.meta,
                 &entry.saved,
-                entry.bytes,
+                entry.expanded_bytes,
                 None,
                 budget as usize,
             )
@@ -506,7 +506,7 @@ mod tests {
         disk.save(
             &fails.meta,
             &fails.saved,
-            fails.bytes,
+            fails.expanded_bytes,
             None,
             budget as usize,
         )
