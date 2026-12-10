@@ -349,6 +349,20 @@ Four fresh servers per build restored each prefix from the same 1.04 GB file, wh
 
 Control requests restored the complete large snapshot, the shorter branch from a snapshot that fit in memory, and an earlier version 1 snapshot.
 
+### Warm Start background writes
+
+Requests can restore published snapshots while a writer encodes another state. Each writer processes snapshots in order and holds at most one waiting state within the memory cache budget. A larger snapshot waits until the writer can take it. Closing the cache drains the queue.
+
+Three fresh servers per build ran each case on the same model and GPU. In both cases the next request started while a 12,288-token snapshot was still being written. The read case restored a separate 8,192-token snapshot. The write case queued a new 1,536-token snapshot.
+
+| Concurrent request and metric | Before P50 (ms) | After P50 (ms) |
+|:---|---:|---:|
+| Read, cache lookup and restore | 1,577.2 | 769.3 |
+| Read, time to first text | 1,673.8 | 865.9 |
+| Write, time from first text to response completion | 428.1 | 64.0 |
+
+Both snapshots in the write case were published, and a fresh server restored the 12,288-token prefix from that directory.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

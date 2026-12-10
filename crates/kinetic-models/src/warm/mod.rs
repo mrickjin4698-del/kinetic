@@ -330,18 +330,17 @@ impl<'m> Warm<'m> {
     ) -> Prefill<R::State> {
         assert!(!prompt.is_empty(), "empty prompt");
         let start = Instant::now();
-        let disk = self
-            .disk
-            .iter()
-            .flat_map(|d| d.files.iter().map(|f| &f.meta));
-        let common = self
-            .entries
-            .iter()
-            .map(|e| &e.meta)
-            .chain(disk)
-            .map(|m| common_prefix(&m.tokens, prompt))
-            .max()
-            .unwrap_or(0);
+        let common = {
+            let files = self.disk.as_ref().map(Disk::files);
+            let disk = files.iter().flat_map(|files| files.iter().map(|f| &f.meta));
+            self.entries
+                .iter()
+                .map(|e| &e.meta)
+                .chain(disk)
+                .map(|m| common_prefix(&m.tokens, prompt))
+                .max()
+                .unwrap_or(0)
+        };
         let branch = common / self.align * self.align;
         let (mut state, hit, cached, rate) = self.restore(runner, prompt);
         if let Some(profile) = profile {
@@ -440,7 +439,8 @@ impl<'m> Warm<'m> {
     /// [`replaced`] says. Entries it makes redundant are dropped, and the
     /// least recently used ones go once memory is over budget. An entry
     /// that exceeds the memory budget can still be written to disk. Disk
-    /// writes run in the background, and an error means the write could not start.
+    /// writes run in the background, and an error means the writer could not
+    /// accept the snapshot.
     pub fn insert(&mut self, tokens: &[u32], state: &State, logits: &[f32]) -> io::Result<()> {
         assert_eq!(tokens.len(), state.len(), "tokens do not match the state");
         assert_eq!(
@@ -464,7 +464,13 @@ impl<'m> Warm<'m> {
         };
         let entry = Entry::new(meta, state, logits.to_vec());
         let saved = self.disk.as_mut().map_or(Ok(()), |d| {
-            d.save(&entry.meta, &entry.saved, entry.bytes, self.grid)
+            d.save(
+                &entry.meta,
+                &entry.saved,
+                entry.bytes,
+                self.grid,
+                self.budget,
+            )
         });
 
         self.entries
@@ -492,9 +498,6 @@ impl<'m> Warm<'m> {
     /// hit expected to save the most time. Restoring costs the live prefix
     /// bytes. A disk hit also costs reading and checking the whole file.
     fn find(&mut self, prompt: &[u32], initial_rate: f64) -> Option<(Arc<Saved>, usize, f64)> {
-        if let Some(disk) = &mut self.disk {
-            disk.refresh();
-        }
         let rate = self.rate;
         let align = self.align;
         let complete_rate = self.restore_rate.unwrap_or(initial_rate);
@@ -529,18 +532,18 @@ impl<'m> Warm<'m> {
         let memory = best(&mut self.entries.iter().map(|e| gain(&e.meta, 0.0)));
         let load_rate = self.load_rate;
         let on_disk = self.disk.as_ref().and_then(|d| {
-            best(
-                &mut d
-                    .files
+            let files = d.files();
+            let (i, hit, gain) = best(
+                &mut files
                     .iter()
                     .map(|f| gain(&f.meta, f.file_bytes as f64 * load_rate)),
-            )
+            )?;
+            Some((Arc::clone(&files[i]), hit, gain))
         });
-        let disk = self.disk.as_mut().zip(on_disk);
-        if let Some((disk, (i, hit, _))) = disk.filter(|d| memory.is_none_or(|m| d.1 .2 > m.2)) {
+        let disk = self.disk.as_ref().zip(on_disk);
+        if let Some((disk, (file, hit, _))) = disk.filter(|d| memory.is_none_or(|m| d.1 .2 > m.2)) {
             let start = Instant::now();
-            if let Ok(loaded) = disk.load(i, self.model, hit, self.budget) {
-                let file = &disk.files[i];
+            if let Ok(loaded) = disk.load(&file, self.model, hit, self.budget) {
                 let rate = file.meta.rate;
                 let measured = start.elapsed().as_secs_f64() / file.file_bytes.max(1) as f64;
                 self.load_rate = average(Some(self.load_rate), measured);

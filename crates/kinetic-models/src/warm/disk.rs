@@ -7,7 +7,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -25,10 +26,24 @@ pub struct Disk {
     dir: PathBuf,
     budget: u64,
     model_id: u64,
-    /// The usable files for this model.
-    pub files: Vec<Indexed>,
-    /// The file being written in the background, if any.
-    writing: Option<(usize, JoinHandle<Option<usize>>)>,
+    /// The published files for this model.
+    files: Arc<FileIndex>,
+    writer: Option<WriterThread>,
+}
+
+type FileIndex = Mutex<Vec<Arc<Indexed>>>;
+
+struct WriterThread {
+    queue: SyncSender<PendingWrite>,
+    thread: JoinHandle<()>,
+}
+
+struct PendingWrite {
+    meta: Meta,
+    saved: Arc<Saved>,
+    bytes: usize,
+    grid: Option<usize>,
+    started: Option<Sender<()>>,
 }
 
 /// A cache file: where it is, what it holds and its size.
@@ -50,151 +65,220 @@ impl Disk {
         create_private_dir(&dir)?;
         let mut files = Vec::new();
         for (path, len, _) in cache_files(&dir)? {
-            if path.extension().is_some_and(|e| e == EXT) {
-                if let (Ok(file_bytes), Ok(header)) =
-                    (usize::try_from(len), read_header(&path, model_id))
-                {
-                    files.push(Indexed {
-                        path,
-                        meta: header.meta,
-                        file_bytes,
-                    });
-                }
+            if let (Ok(file_bytes), Ok(header)) =
+                (usize::try_from(len), read_header(&path, model_id))
+            {
+                files.push(Arc::new(Indexed {
+                    path,
+                    meta: header.meta,
+                    file_bytes,
+                }));
             }
         }
         Ok(Disk {
             dir,
             budget,
             model_id,
-            files,
-            writing: None,
+            files: Arc::new(Mutex::new(files)),
+            writer: None,
         })
     }
 
-    /// Writes `saved`, which `meta` describes and which takes `bytes` in
-    /// memory, in the background, then drops the files it covers on mark
-    /// grid `grid` and trims the directory to its budget. The index
-    /// takes the file at once; one whose write failed is dropped when a
-    /// read of it fails.
+    pub fn files(&self) -> MutexGuard<'_, Vec<Arc<Indexed>>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues a snapshot for the writer. The queue holds one waiting state
+    /// within the memory budget. A larger state waits for the writer to take it.
     pub fn save(
         &mut self,
         meta: &Meta,
         saved: &Arc<Saved>,
         bytes: usize,
         grid: Option<usize>,
+        memory_budget: usize,
     ) -> io::Result<()> {
-        self.wait();
-        let mut key = Hasher::default();
-        key.word(self.model_id);
-        meta.tokens.iter().for_each(|&t| key.word(t.into()));
-        let path = self.dir.join(format!("{:016x}.{EXT}", key.finish()));
-        static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
-        let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("{}.{write}.{TEMP_EXT}", std::process::id()));
-
-        let covered: Vec<_> = self
-            .files
-            .iter()
-            .filter(|f| f.path != path && meta.covers(&f.meta, grid))
-            .map(|f| f.path.clone())
-            .collect();
-        let (dir, budget, model_id) = (self.dir.clone(), self.budget, self.model_id);
-        let (target, entry_meta, saved) = (path.clone(), meta.clone(), Arc::clone(saved));
-        let writing = thread::Builder::new().spawn(move || {
-            let written =
-                write_entry(&temp, model_id, &entry_meta, &saved, bytes).and_then(|file_bytes| {
-                    fs::rename(&temp, &target)?;
-                    Ok(file_bytes)
-                });
-            let Ok(file_bytes) = written else {
-                let _ = fs::remove_file(&temp);
-                return None;
-            };
-            for f in covered {
-                let _ = fs::remove_file(f);
-            }
-            let _ = trim(&dir, budget);
-            Some(file_bytes)
-        })?;
-        self.files
-            .retain(|f| f.path != path && !meta.covers(&f.meta, grid));
-        let index = self.files.len();
-        self.files.push(Indexed {
-            path,
-            meta: meta.clone(),
-            file_bytes: bytes,
-        });
-        self.writing = Some((index, writing));
+        let (started, next) = if bytes > memory_budget {
+            let (send, recv) = mpsc::channel();
+            (Some(send), Some(recv))
+        } else {
+            (None, None)
+        };
+        self.writer()?
+            .queue
+            .send(PendingWrite {
+                meta: meta.clone(),
+                saved: Arc::clone(saved),
+                bytes,
+                grid,
+                started,
+            })
+            .map_err(|_| io::Error::other("cache writer stopped"))?;
+        if let Some(next) = next {
+            next.recv()
+                .map_err(|_| io::Error::other("cache writer stopped"))?;
+        }
         Ok(())
     }
 
-    /// Checks file `i` in full and restores its state or just the requested
+    fn writer(&mut self) -> io::Result<&WriterThread> {
+        if self.writer.is_none() {
+            let (queue, pending) = mpsc::sync_channel::<PendingWrite>(1);
+            let files = Arc::clone(&self.files);
+            let (dir, budget, model_id) = (self.dir.clone(), self.budget, self.model_id);
+            let thread = thread::Builder::new()
+                .name("kinetic-warm-writer".into())
+                .spawn(move || {
+                    for mut write in pending {
+                        if let Some(started) = write.started.take() {
+                            let _ = started.send(());
+                        }
+                        publish(&dir, budget, model_id, &files, write);
+                    }
+                })?;
+            self.writer = Some(WriterThread { queue, thread });
+        }
+        Ok(self.writer.as_ref().unwrap())
+    }
+
+    /// Checks a published file in full and restores its state or the requested
     /// prefix if the complete entry would exceed the memory cache budget.
     /// A file that fails its checks is deleted.
     pub fn load(
-        &mut self,
-        i: usize,
+        &self,
+        indexed: &Arc<Indexed>,
         model: &Model,
         hit: usize,
         memory_budget: usize,
     ) -> io::Result<Loaded> {
-        self.wait();
-        let f = &self.files[i];
-        let entry = read_entry(&f.path, self.model_id, &f.meta, model, hit, memory_budget);
-        if entry.is_ok() {
-            let _ = File::options()
+        let input = {
+            // Pair opening the file with publication of its index entry.
+            let files = self.files();
+            if !files.iter().any(|file| Arc::ptr_eq(file, indexed)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "snapshot was replaced",
+                ));
+            }
+            File::options()
+                .read(true)
                 .write(true)
-                .open(&f.path)
-                .and_then(|f| f.set_modified(SystemTime::now()));
-        } else {
-            let _ = fs::remove_file(&f.path);
-            self.files.remove(i);
-        }
-        entry
-    }
-
-    /// Updates the file size after a background write has finished.
-    pub fn refresh(&mut self) {
-        if self
-            .writing
-            .as_ref()
-            .is_some_and(|(_, writing)| writing.is_finished())
-        {
-            self.wait();
-        }
-    }
-
-    /// Waits for the background write, if one is running.
-    fn wait(&mut self) {
-        if let Some((index, writing)) = self.writing.take() {
-            if let Ok(Some(bytes)) = writing.join() {
-                self.files[index].file_bytes = bytes;
+                .open(&indexed.path)
+                .or_else(|_| File::open(&indexed.path))
+        };
+        let entry = input.and_then(|file| {
+            let entry = read_entry(
+                &file,
+                self.model_id,
+                &indexed.meta,
+                model,
+                hit,
+                memory_budget,
+            )?;
+            let _ = file.set_modified(SystemTime::now());
+            Ok(entry)
+        });
+        if let Err(error) = &entry {
+            let mut files = self.files();
+            if let Some(i) = files.iter().position(|file| Arc::ptr_eq(file, indexed)) {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) {
+                    let _ = fs::remove_file(&indexed.path);
+                }
+                files.remove(i);
             }
         }
+        entry
     }
 }
 
 impl Drop for Disk {
     fn drop(&mut self) {
-        self.wait();
+        if let Some(WriterThread { queue, thread }) = self.writer.take() {
+            drop(queue);
+            let _ = thread.join();
+        }
+    }
+}
+
+fn snapshot_path(dir: &Path, model_id: u64, tokens: &[u32]) -> PathBuf {
+    let mut key = Hasher::default();
+    key.word(model_id);
+    tokens.iter().for_each(|&t| key.word(t.into()));
+    dir.join(format!("{:016x}.{EXT}", key.finish()))
+}
+
+fn publish(dir: &Path, budget: u64, model_id: u64, index: &FileIndex, write: PendingWrite) {
+    let PendingWrite {
+        meta,
+        saved,
+        bytes,
+        grid,
+        ..
+    } = write;
+    let path = snapshot_path(dir, model_id, &meta.tokens);
+    static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+    let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{write}.{TEMP_EXT}", std::process::id()));
+    let written = write_entry(&temp, model_id, &meta, &saved, bytes).and_then(|file_bytes| {
+        let mut files = index.lock().unwrap_or_else(|e| e.into_inner());
+        fs::rename(&temp, &path)?;
+        let mut covered = Vec::new();
+        files.retain(|file| {
+            if file.path == path {
+                return false;
+            }
+            if meta.covers(&file.meta, grid) {
+                covered.push(file.path.clone());
+                return false;
+            }
+            true
+        });
+        files.push(Arc::new(Indexed {
+            path,
+            meta,
+            file_bytes,
+        }));
+        Ok(covered)
+    });
+    drop(saved);
+    let Ok(covered) = written else {
+        let _ = fs::remove_file(&temp);
+        return;
+    };
+    for old in covered {
+        let _ = fs::remove_file(old);
+    }
+    if let Ok(removed) = trim(dir, budget) {
+        index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|file| !removed.contains(&file.path));
     }
 }
 
 /// Deletes the oldest cache files in `dir`, of any model, until it fits
 /// `budget`.
-fn trim(dir: &Path, budget: u64) -> io::Result<()> {
+fn trim(dir: &Path, budget: u64) -> io::Result<Vec<PathBuf>> {
     let mut files = cache_files(dir)?;
     files.sort_by_key(|f| f.2);
     let mut total: u64 = files.iter().map(|f| f.1).sum();
+    let mut removed = Vec::new();
     for (path, len, _) in files {
         if total <= budget {
             break;
         }
-        if fs::remove_file(&path).is_ok() {
-            total -= len;
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+            _ => {
+                total -= len;
+                removed.push(path);
+            }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -205,15 +289,21 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
-/// Every file this module writes, finished or not, with its size and age.
+/// Published cache files with their size and age.
 fn cache_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let ours = path.extension().is_some_and(|e| e == EXT || e == TEMP_EXT);
-        let meta = entry.metadata()?;
-        if ours && meta.is_file() {
+        if !path.extension().is_some_and(|e| e == EXT) {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if meta.is_file() {
             out.push((path, meta.len(), meta.modified()?));
         }
     }
@@ -302,28 +392,31 @@ fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Header> {
     })
 }
 
-fn reader(path: &Path, capacity: usize) -> io::Result<Reader<BufReader<File>>> {
-    let file = File::open(path)?;
+fn reader(file: &File, capacity: usize) -> io::Result<Reader<BufReader<&File>>> {
     let bytes = file.metadata()?.len();
     Ok(Reader::new(BufReader::with_capacity(capacity, file), bytes))
 }
 
 fn read_header(path: &Path, model_id: u64) -> io::Result<Header> {
-    header(&mut reader(path, 1 << 13)?, model_id)
+    let file = File::open(path)?;
+    header(&mut reader(&file, 1 << 13)?, model_id)
 }
 
 fn read_entry(
-    path: &Path,
+    file: &File,
     model_id: u64,
     meta: &Meta,
     model: &Model,
     hit: usize,
     memory_budget: usize,
 ) -> io::Result<Loaded> {
-    let mut r = reader(path, 1 << 20)?;
+    let mut r = reader(file, 1 << 20)?;
     let header = header(&mut r, model_id)?;
     if header.meta != *meta {
-        return Err(invalid("file changed since it was indexed"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "snapshot changed since it was indexed",
+        ));
     }
     let len = meta.tokens.len();
     let keep = if hit < len && header.expanded_bytes(model) > memory_budget {
@@ -349,5 +442,96 @@ fn read_entry(
         Ok(Loaded::Complete(Entry::new(header.meta, state, logits)))
     } else {
         Ok(Loaded::Prefix(state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kinetic_gguf::GgufFile;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "needs KINETIC_TEST_GGUF"]
+    fn writer_drains_the_queue_and_preserves_a_snapshot_after_write_failure() {
+        let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+        let file = GgufFile::open(&path).unwrap();
+        let model = crate::load(&file).unwrap();
+        let mut state = model.new_state();
+        let prompt = [1u32; 96];
+        let mut snapshot = |len| {
+            let start = state.len();
+            let logits = model.forward_batch(&mut state, &prompt[start..len]);
+            model.mark(&mut state);
+            let meta = Meta {
+                tokens: prompt[..len].to_vec(),
+                marks: state.marks().collect(),
+                in_place: model.layers.iter().all(|l| l.mixer.truncates_in_place(len)),
+                rate: 0.0,
+            };
+            Entry::new(meta, state.clone(), logits)
+        };
+        let (short, long, fails) = (snapshot(32), snapshot(64), snapshot(96));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "kinetic-warm-queue-{}-{}",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        let budget = 1 << 30;
+        let mut disk = Disk::open(dir.clone(), budget, 0).unwrap();
+        let files = Arc::clone(&disk.files);
+        // Block publication so the second save must use the pending slot.
+        let guard = files.lock().unwrap();
+        for entry in [&short, &long] {
+            disk.save(
+                &entry.meta,
+                &entry.saved,
+                entry.bytes,
+                None,
+                budget as usize,
+            )
+            .unwrap();
+        }
+        assert!(guard.is_empty());
+        drop(guard);
+        drop(disk);
+
+        let mut disk = Disk::open(dir.clone(), budget, 0).unwrap();
+        assert_eq!(disk.files().len(), 1);
+        assert_eq!(disk.files()[0].meta.tokens.len(), long.meta.tokens.len());
+        fs::create_dir(snapshot_path(&dir, 0, &fails.meta.tokens)).unwrap();
+        disk.save(
+            &fails.meta,
+            &fails.saved,
+            fails.bytes,
+            None,
+            budget as usize,
+        )
+        .unwrap();
+        drop(disk);
+
+        let disk = Disk::open(dir.clone(), budget, 0).unwrap();
+        assert_eq!(disk.files().len(), 1);
+        let indexed = Arc::clone(&disk.files()[0]);
+        let Loaded::Complete(restored) = disk.load(&indexed, &model, 64, budget as usize).unwrap()
+        else {
+            panic!("the queued snapshot must be restored in full");
+        };
+        assert_eq!(restored.meta.tokens, long.meta.tokens);
+        assert!(restored.saved.logits.iter().map(|x| x.to_bits()).eq(long
+            .saved
+            .logits
+            .iter()
+            .map(|x| x.to_bits())));
+        assert!(fs::read_dir(&dir).unwrap().all(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|e| e != TEMP_EXT)));
+        drop(disk);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
