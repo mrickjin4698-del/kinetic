@@ -9,7 +9,7 @@ use common::{gpu, large_batch_gpu, Gpu, Lcg};
 use half::f16;
 use kinetic_cuda::{
     AttentionIo, AttentionParams, AttentionShape, Batch, ConvState, DeltaIo, DeltaParams,
-    DeltaShape, DeltaState, DeviceBuffer, Flow, GemvInput, KvCache, KvType, MAX_BATCH,
+    DeltaShape, DeltaState, DeviceBuffer, Flow, GemvInput, KvCache, KvTransfer, KvType, MAX_BATCH,
 };
 
 /// Tokens of the prompt; leaves a partial tile and chunk.
@@ -275,6 +275,39 @@ fn f16_cache_roundtrip_matches_scalar_bits() {
             .map(|&x| f16::from_f32(x).to_f32().to_bits());
         assert!(saved.iter().map(|x| x.to_bits()).eq(expected));
     }
+}
+
+#[test]
+fn f16_cache_staging_matches_blocking_copy() {
+    let Some(gpu) = gpu() else { return };
+    let shape = attention_shape(128, None, false);
+    let dim = shape.n_head_kv * shape.head_dim;
+    // This range reuses both staging blocks and leaves a partial last block.
+    let slots = (1 << 22) / dim + 5;
+    let range = 1..slots - 1;
+    let len = range.len() * dim;
+    let keys: Vec<f32> = (0..len)
+        .map(|i| ((i * 17 % 2039) as f32 - 1024.0) / 511.0)
+        .collect();
+    let values: Vec<f32> = (0..len)
+        .map(|i| ((i * 29 % 2017) as f32 - 1012.0) / 879.0)
+        .collect();
+    let mut cache = KvCache::new(&gpu.ctx, &shape, slots).unwrap();
+    let mut transfer = KvTransfer::default();
+    cache
+        .load_staged(range.start, &keys, &values, &mut transfer, &gpu.stream)
+        .unwrap();
+    let expected = cache.save(range.clone()).unwrap();
+    for (saved, source) in [(&expected.0, &keys), (&expected.1, &values)] {
+        let bits = source.iter().map(|&x| f16::from_f32(x).to_f32().to_bits());
+        assert!(saved.iter().map(|x| x.to_bits()).eq(bits));
+    }
+    assert_eq!(
+        cache
+            .save_staged(range, &mut transfer, &gpu.stream)
+            .unwrap(),
+        expected
+    );
 }
 
 #[test]

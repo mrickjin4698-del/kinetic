@@ -43,9 +43,14 @@ impl<T: DeviceCopy> PinnedBuffer<T> {
             // valid `T`.
             unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, bytes) };
             // SAFETY: `raw` was mapped above; flags must be 0.
-            api.check("cuMemHostGetDevicePointer", unsafe {
+            let device_pointer = api.check("cuMemHostGetDevicePointer", unsafe {
                 (api.mem_host_get_device_pointer)(&mut mapped, raw, 0)
-            })?;
+            });
+            if let Err(error) = device_pointer {
+                // SAFETY: the allocation succeeded and is still owned here.
+                unsafe { (api.mem_free_host)(raw) };
+                return Err(error);
+            }
         }
         Ok(PinnedBuffer {
             ptr: raw.cast(),

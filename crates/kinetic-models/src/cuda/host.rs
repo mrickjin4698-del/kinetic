@@ -7,7 +7,7 @@ use std::cell::Cell;
 use kinetic_cuda::{HostState, KvCache, Stream};
 
 use super::layer::{CudaMixer, LayerState};
-use super::{CudaModel, CudaState};
+use super::{CudaModel, CudaState, Gpu};
 use crate::blocks::MixerState;
 use crate::device_state::{past_to_ring, ring_to_past, slots_to_window, window_to_slots};
 use crate::model::Mark;
@@ -17,10 +17,15 @@ use crate::{Model, State};
 impl CudaMixer {
     /// The state after `pos` tokens as the buffers of the CPU mixer state,
     /// in the order of `MixerState::buffers`.
-    fn save(&self, state: &LayerState, pos: usize) -> kinetic_cuda::Result<Vec<Vec<f32>>> {
+    fn save(
+        &self,
+        gpu: &Gpu,
+        state: &LayerState,
+        pos: usize,
+    ) -> kinetic_cuda::Result<Vec<Vec<f32>>> {
         Ok(match (self, state) {
             (CudaMixer::Attention(a), LayerState::Attention(c)) => {
-                let (k, v) = save_cache(c, a.window(), pos)?;
+                let (k, v) = save_cache(gpu, c, a.window(), pos)?;
                 vec![k, v]
             }
             (CudaMixer::DeltaNet(d), LayerState::DeltaNet(s)) => {
@@ -41,12 +46,12 @@ impl CudaMixer {
             (CudaMixer::Parallel(ms), LayerState::Parallel(ss)) => {
                 let mut out = Vec::new();
                 for (m, s) in ms.iter().zip(ss) {
-                    out.extend(m.save(s, pos)?);
+                    out.extend(m.save(gpu, s, pos)?);
                 }
                 out
             }
             (CudaMixer::Relative(r), LayerState::Relative(s)) => {
-                let (k, v) = save_cache(&s.kv, r.weights.window(), pos)?;
+                let (k, v) = save_cache(gpu, &s.kv, r.weights.window(), pos)?;
                 let mut out = vec![k, v];
                 for ((channels, taps), conv) in r.weights.convs().into_iter().zip(&s.convs) {
                     let host = conv.save()?;
@@ -68,6 +73,7 @@ impl CudaMixer {
     /// gives them, and returns the buffers it did not use.
     fn load<'b>(
         &self,
+        gpu: &Gpu,
         state: &mut LayerState,
         pos: usize,
         bufs: &'b [&'b [f32]],
@@ -79,7 +85,7 @@ impl CudaMixer {
         };
         match (self, state) {
             (CudaMixer::Attention(a), LayerState::Attention(c)) => {
-                load_cache(c, a.window(), pos, bufs[0], bufs[1])?;
+                load_cache(gpu, c, a.window(), pos, bufs[0], bufs[1])?;
                 Ok(&bufs[2..])
             }
             (CudaMixer::DeltaNet(d), LayerState::DeltaNet(s)) => {
@@ -105,12 +111,12 @@ impl CudaMixer {
             (CudaMixer::Parallel(ms), LayerState::Parallel(ss)) => {
                 let mut rest = bufs;
                 for (m, s) in ms.iter().zip(ss) {
-                    rest = m.load(s, pos, rest)?;
+                    rest = m.load(gpu, s, pos, rest)?;
                 }
                 Ok(rest)
             }
             (CudaMixer::Relative(r), LayerState::Relative(s)) => {
-                load_cache(&mut s.kv, r.weights.window(), pos, bufs[0], bufs[1])?;
+                load_cache(gpu, &mut s.kv, r.weights.window(), pos, bufs[0], bufs[1])?;
                 let convs = r.weights.convs().into_iter().zip(&mut s.convs);
                 for ((shape, conv), past) in convs.zip(&bufs[2..6]) {
                     conv.load(&ring(conv.ring_rows(), shape, past))?;
@@ -131,15 +137,17 @@ fn recurrent(host: HostState, (channels, taps): (usize, usize), pos: usize) -> V
 /// The CPU layout of a cache after `pos` tokens: every position in order,
 /// or for a window the last `w` of them at index `p % w`.
 fn save_cache(
+    gpu: &Gpu,
     c: &KvCache,
     window: Option<usize>,
     pos: usize,
 ) -> kinetic_cuda::Result<(Vec<f32>, Vec<f32>)> {
+    let mut transfer = gpu.kv_transfer.borrow_mut();
     let Some(w) = window else {
-        return c.save(0..pos);
+        return c.save_staged(0..pos, &mut transfer, &gpu.stream);
     };
     let slots = c.slots();
-    let (k, v) = c.save(0..slots)?;
+    let (k, v) = c.save_staged(0..slots, &mut transfer, &gpu.stream)?;
     let kv_dim = k.len() / slots;
     let host = |x: &[f32]| slots_to_window(x, kv_dim, w, pos);
     Ok((host(&k), host(&v)))
@@ -147,14 +155,16 @@ fn save_cache(
 
 /// Writes a cache in the layout of [`save_cache`] back to the device.
 fn load_cache(
+    gpu: &Gpu,
     c: &mut KvCache,
     window: Option<usize>,
     pos: usize,
     k: &[f32],
     v: &[f32],
 ) -> kinetic_cuda::Result<()> {
+    let mut transfer = gpu.kv_transfer.borrow_mut();
     let Some(w) = window else {
-        return c.load(0, k, v);
+        return c.load_staged(0, k, v, &mut transfer, &gpu.stream);
     };
     let n = pos.min(w);
     if n == 0 {
@@ -162,7 +172,7 @@ fn load_cache(
     }
     let (slots, kv_dim) = (c.slots(), k.len() / n);
     let device = |x: &[f32]| window_to_slots(x, kv_dim, slots, pos);
-    c.load(0, &device(k), &device(v))
+    c.load_staged(0, &device(k), &device(v), &mut transfer, &gpu.stream)
 }
 
 /// Zeroes a recurrent layer's state; caches simply start over.
@@ -186,11 +196,11 @@ impl CudaModel<'_> {
         let mut host = model.new_state();
         host.pos = state.pos;
         host.layers[..self.front].clone_from_slice(&state.work.front);
-        for ((layer, ls), hs) in self
+        for ((gpu, layer, ls), hs) in self
             .layer_states(&state.work)
             .zip(&mut host.layers[self.front..])
         {
-            let bufs = layer.mixer.save(ls, state.pos)?;
+            let bufs = layer.mixer.save(gpu, ls, state.pos)?;
             for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
                 *dst = src;
             }
@@ -216,11 +226,11 @@ impl CudaModel<'_> {
         dev.pos = state.pos;
         dev.checkpoint = None;
         dev.work.front = state.layers[..self.front].to_vec();
-        for ((_, layer, ls), hs) in self
+        for ((gpu, layer, ls), hs) in self
             .device_layers(&mut dev.work)
             .zip(&state.layers[self.front..])
         {
-            layer.mixer.load(ls, state.pos, &hs.buffers())?;
+            layer.mixer.load(gpu, ls, state.pos, &hs.buffers())?;
         }
         dev.marks = state.marks.clone();
         Ok(())
@@ -277,9 +287,9 @@ impl CudaModel<'_> {
         }
         let marks = &state.marks;
         let saved = |i: usize| mark.and_then(|m| marks[m].layers[i].as_ref());
-        for (i, (_, layer, ls)) in self.device_layers(&mut state.work).enumerate() {
+        for (i, (gpu, layer, ls)) in self.device_layers(&mut state.work).enumerate() {
             if let Some(s) = saved(self.front + i) {
-                layer.mixer.load(ls, to, &s.buffers())?;
+                layer.mixer.load(gpu, ls, to, &s.buffers())?;
             }
         }
         state.marks.retain(|m| m.pos <= to);
@@ -298,14 +308,14 @@ impl CudaModel<'_> {
             .zip(&state.work.front)
             .map(|(host, ls)| host.mixer.needs_mark().then(|| ls.clone()))
             .collect();
-        for ((layer, ls), host) in self
+        for ((gpu, layer, ls), host) in self
             .layer_states(&state.work)
             .zip(&model.layers[self.front..])
         {
             layers.push(match host.mixer.needs_mark() {
                 true => {
                     let mut hs = host.mixer.new_state();
-                    let bufs = layer.mixer.save(ls, state.pos)?;
+                    let bufs = layer.mixer.save(gpu, ls, state.pos)?;
                     for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
                         *dst = src;
                     }

@@ -9,6 +9,7 @@ use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::gemv::{Act, GemvInput, MAX_BATCH};
 use crate::kernels::{arg, launch_struct, Kernels};
+use crate::kv_transfer::KvTransfer;
 use crate::memory::DeviceBuffer;
 use crate::module::LaunchConfig;
 use crate::stream::Stream;
@@ -345,10 +346,51 @@ impl KvCache {
         Ok((k, v))
     }
 
+    /// Copies the keys and values after the preceding work on `stream`,
+    /// using reusable pinned blocks for large f16 buffers when available.
+    pub fn save_staged(
+        &self,
+        slots: Range<usize>,
+        transfer: &mut KvTransfer,
+        stream: &Stream,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let (Store::F16(keys), Store::F16(values)) = (&self.k, &self.v) {
+            let len = slots.len() * self.kv_dim;
+            if let Some(staging) = transfer.staging(keys, stream, len) {
+                let start = slots.start * self.kv_dim;
+                let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
+                staging.capture(keys, start, &mut k, stream)?;
+                staging.capture(values, start, &mut v, stream)?;
+                return Ok((k, v));
+            }
+        }
+        self.save(slots)
+    }
+
     /// Writes keys and values from [`KvCache::save`] at slot `at` on.
     pub fn load(&mut self, at: usize, k: &[f32], v: &[f32]) -> Result<()> {
         self.k.load(at * self.kv_dim, k)?;
         self.v.load(at * self.kv_dim, v)
+    }
+
+    /// Writes keys and values on `stream`, using the same staging as
+    /// [`KvCache::save_staged`]. The copies complete before returning.
+    pub fn load_staged(
+        &mut self,
+        at: usize,
+        k: &[f32],
+        v: &[f32],
+        transfer: &mut KvTransfer,
+        stream: &Stream,
+    ) -> Result<()> {
+        if let (Store::F16(keys), Store::F16(values)) = (&mut self.k, &mut self.v) {
+            if let Some(staging) = transfer.staging(keys, stream, k.len().max(v.len())) {
+                let start = at * self.kv_dim;
+                staging.restore(keys, start, k, stream)?;
+                return staging.restore(values, start, v, stream);
+            }
+        }
+        self.load(at, k, v)
     }
 
     /// The device addresses of the keys and values of an f16 cache.

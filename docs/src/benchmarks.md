@@ -387,6 +387,19 @@ CUDA converts the half-precision key and value buffers in batches when capturing
 
 In three fresh Responses servers per build for each prefix, the disk lookup and restore median fell from 432.5 to 409.3 ms for 4,096 tokens and from 876.0 to 829.4 ms for 8,192 tokens. All requests reused the expected prefix and returned the expected text. A pair of 4,096-token snapshots written by the two builds had equal SHA-256 hashes after excluding the prefill rate and the enclosing checksum.
 
+### CUDA pinned snapshot transfers
+
+Large half-precision key and value buffers use two reusable 4 MiB page-locked blocks per device. The host converts one block while CUDA transfers the other. The regular transfer path is available as a fallback.
+
+Each build performed six measured captures and restores per length on the same model and GPU, after one warm-up pair. Each restore reused the device allocation.
+
+| Prefix | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 120.8 | 80.5 | 78.6 | 48.0 |
+| 12,288 | 335.2 | 229.4 | 191.5 | 102.5 |
+
+Across three fresh servers per build, the Responses disk lookup and restore median was 399.9 to 371.2 ms for 4,096 reused tokens and 816.5 to 824.6 ms for 8,192. All requests reused the expected prefix and returned the expected text. The 4,096-token snapshot pair had matching payload digests after excluding the measured prefill rate and the enclosing checksum.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

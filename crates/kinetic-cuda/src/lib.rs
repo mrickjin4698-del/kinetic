@@ -52,6 +52,7 @@ mod gemm;
 mod gemv;
 mod graph;
 mod kernels;
+mod kv_transfer;
 mod layout;
 mod mapped;
 mod memory;
@@ -78,6 +79,7 @@ pub use fold::ValueHeads;
 pub use gemv::{DeviceMatrix, GemvInput, MAX_BATCH};
 pub use graph::Graph;
 pub use kernels::Kernels;
+pub use kv_transfer::KvTransfer;
 pub use memory::{DeviceBuffer, DeviceCopy};
 pub use module::{Function, LaunchConfig, Module};
 pub use moe::{

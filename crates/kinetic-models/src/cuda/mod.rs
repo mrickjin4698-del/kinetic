@@ -47,7 +47,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kinetic_cuda::{
-    Batch, Context, Device, DeviceBuffer, DeviceMatrix, Event, Graph, Kernels, KvType,
+    Batch, Context, Device, DeviceBuffer, DeviceMatrix, Event, Graph, Kernels, KvTransfer, KvType,
     PinnedBuffer, Stream, MAX_BATCH,
 };
 
@@ -118,6 +118,8 @@ struct Gpu {
     copied: Event,
     /// How attention caches store keys and values.
     cache: [KvType; 2],
+    /// Host scratch for snapshots and checkpoint restores on this device.
+    kv_transfer: RefCell<KvTransfer>,
     /// The weights uploaded expanded, for the line said after loading.
     expanded: Expanded,
     /// Device bytes the planner leaves free.
@@ -149,6 +151,7 @@ impl Gpu {
             handoff: Event::new(&ctx)?,
             copied: Event::new(&ctx)?,
             cache: [KvType::F16; 2],
+            kv_transfer: RefCell::default(),
             expanded: Expanded::default(),
             reserve: 0,
             ctx,
@@ -1430,12 +1433,18 @@ impl<'m> CudaModel<'m> {
     fn layer_states<'a>(
         &'a self,
         work: &'a Work,
-    ) -> impl Iterator<Item = (&'a CudaLayer, &'a LayerState)> + use<'a, 'm> {
+    ) -> impl Iterator<Item = (&'a Gpu, &'a CudaLayer, &'a LayerState)> + use<'a, 'm> {
         let shards = self.shards.iter().zip(&work.shards);
         self.layers
             .iter()
             .zip(&work.layers)
-            .chain(shards.flat_map(|(sh, w)| sh.layers.iter().zip(&w.layers)))
+            .map(|(layer, state)| (&self.gpu, layer, state))
+            .chain(shards.flat_map(|(sh, w)| {
+                sh.layers
+                    .iter()
+                    .zip(&w.layers)
+                    .map(|(layer, state)| (&sh.gpu, layer, state))
+            }))
     }
 
     /// Layers on each device in turn, the main one first; one entry when

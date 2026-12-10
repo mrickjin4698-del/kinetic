@@ -71,6 +71,10 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         self.ptr
     }
 
+    pub(crate) fn context(&self) -> &Rc<Context> {
+        &self.ctx
+    }
+
     fn bytes(&self) -> usize {
         self.len * size_of::<T>()
     }
@@ -238,7 +242,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
     }
 
-    fn check_range(&self, start: usize, len: usize) -> Result<()> {
+    pub(crate) fn check_range(&self, start: usize, len: usize) -> Result<()> {
         if start.checked_add(len).is_some_and(|end| end <= self.len) {
             Ok(())
         } else {
