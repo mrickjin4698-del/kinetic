@@ -376,6 +376,17 @@ Three fresh Windows servers per build saved each cold prompt on the same model a
 
 One pair of files for each prefix had identical SHA-256 digests after excluding the measured prefill rate and the checksum that covers it. The previous build restored the candidate's 12,288-token snapshot after restart.
 
+### CUDA Warm Start key-value transfers
+
+CUDA converts the half-precision key and value buffers in batches when capturing or restoring a host snapshot. On the same Qwen3.5-4B Q8_0 model and RTX 5070 Ti Laptop GPU, each build ran six measured captures and restores per length after one warm-up pair. Each restore reused the device buffers.
+
+| Prefix | Capture before P50 (ms) | Capture after P50 (ms) | Restore before P50 (ms) | Restore after P50 (ms) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 162.5 | 131.4 | 114.8 | 80.5 |
+| 12,288 | 442.4 | 350.1 | 283.5 | 192.0 |
+
+In three fresh Responses servers per build for each prefix, the disk lookup and restore median fell from 432.5 to 409.3 ms for 4,096 tokens and from 876.0 to 829.4 ms for 8,192 tokens. All requests reused the expected prefix and returned the expected text. A pair of 4,096-token snapshots written by the two builds had equal SHA-256 hashes after excluding the prefill rate and the enclosing checksum.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

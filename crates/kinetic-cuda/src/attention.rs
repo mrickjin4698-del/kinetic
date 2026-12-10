@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use half::f16;
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 
 use crate::batch::Batch;
 use crate::context::Context;
@@ -237,9 +238,7 @@ impl Store {
             Store::F16(v) => {
                 let mut bits = vec![0; out.len()];
                 v.copy_range_to(start, &mut bits)?;
-                for (o, b) in out.iter_mut().zip(bits) {
-                    *o = f16::from_bits(b).to_f32();
-                }
+                bits.reinterpret_cast::<f16>().convert_to_f32_slice(out);
             }
             Store::Q8_0 { quants, scales } => {
                 let mut q = vec![0; out.len()];
@@ -262,7 +261,8 @@ impl Store {
     fn load(&mut self, start: usize, x: &[f32]) -> Result<()> {
         match self {
             Store::F16(v) => {
-                let bits: Vec<u16> = x.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+                let mut bits = vec![0u16; x.len()];
+                bits.reinterpret_cast_mut::<f16>().convert_from_f32_slice(x);
                 v.copy_range_from(start, &bits)
             }
             Store::Q8_0 { quants, scales } => {

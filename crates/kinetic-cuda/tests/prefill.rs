@@ -6,6 +6,7 @@
 mod common;
 
 use common::{gpu, large_batch_gpu, Gpu, Lcg};
+use half::f16;
 use kinetic_cuda::{
     AttentionIo, AttentionParams, AttentionShape, Batch, ConvState, DeltaIo, DeltaParams,
     DeltaShape, DeltaState, DeviceBuffer, Flow, GemvInput, KvCache, KvType, MAX_BATCH,
@@ -237,6 +238,43 @@ fn q8_0_cache_saves_and_loads_unchanged() {
     assert_close("q8_0 keys", &k1, &k, 1e-2);
     cache.load(0, &k1, &v1).unwrap();
     assert_eq!(cache.save(0..slots).unwrap(), (k1, v1));
+}
+
+#[test]
+fn f16_cache_roundtrip_matches_scalar_bits() {
+    let Some(gpu) = gpu() else { return };
+    let shape = attention_shape(128, None, false);
+    let dim = shape.n_head_kv * shape.head_dim;
+    let slots = 7;
+    let values = [
+        0.0,
+        -0.0,
+        f32::from_bits(0x3380_0000), // smallest positive f16 subnormal
+        f32::from_bits(0x3f80_1000), // ties toward the even lower f16 value
+        f32::from_bits(0x3f80_3000), // ties toward the even upper f16 value
+        f32::MAX,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x7f80_0001),
+        f32::from_bits(0xffc0_0123),
+        -1.375,
+    ];
+    let k: Vec<_> = values.iter().copied().cycle().take(slots * dim).collect();
+    let v: Vec<_> = values
+        .iter()
+        .rev()
+        .copied()
+        .cycle()
+        .take(slots * dim)
+        .collect();
+    let mut cache = KvCache::new(&gpu.ctx, &shape, slots).unwrap();
+    cache.load(0, &k, &v).unwrap();
+    let (keys, values) = cache.save(2..6).unwrap();
+    for (saved, source) in [(keys, k), (values, v)] {
+        let expected = source[2 * dim..6 * dim]
+            .iter()
+            .map(|&x| f16::from_f32(x).to_f32().to_bits());
+        assert!(saved.iter().map(|x| x.to_bits()).eq(expected));
+    }
 }
 
 #[test]
