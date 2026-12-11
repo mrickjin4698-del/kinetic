@@ -311,6 +311,33 @@ The CUDA prompt-cut regression matched the logits bit for bit across
 cold, restored and truncated prefills. Concurrent generation matched the
 greedy and seeded runs in isolation. The 18 stateful Responses checks passed.
 
+### Independent CUDA passes
+
+Each CUDA dispatch completes one independent job or one shared group.
+Completed results become available while other jobs are queued. A job
+at the front that runs on its own can give way to a job with fewer
+input rows once. Convoy combines compatible jobs up to the device row limit.
+
+Two comparisons against `41e8bdf` used the same Qwen3.5-4B Q8_0 model,
+GPU, two-slot setup and 18 ms delay as the preceding prompt scheduling
+test. The 4,488-token request took the cold Warm Start path in both
+comparisons. The short request was either a cold 132-token prompt or a
+362-token continuation from a stored response that reused 352 tokens
+from its resident state. Each comparison measured five bursts in each
+of two fresh servers per build, after a warm-up.
+
+| Workload | Request | Before first text P50 / P95 (ms) | After first text P50 / P95 (ms) |
+|:---|:---|---:|---:|
+| Cold short prompt | Short | 309.9 / 321.4 | 223.8 / 236.3 |
+| Cold short prompt | Long | 1,220.4 / 1,281.8 | 1,217.4 / 1,273.3 |
+| Stored continuation | Short | 175.6 / 186.0 | 83.5 / 98.6 |
+| Stored continuation | Long | 1,181.3 / 1,219.4 | 1,179.5 / 1,205.7 |
+
+Both builds returned the expected text in every burst. The short
+request returned text first in all trials. The CUDA prompt-cut and
+concurrent generation regressions passed, along with 18 stateful
+Responses checks.
+
 ### CUDA Warm Start intermediate batches
 
 Warm Start uses CUDA's state-only path for eligible intermediate prompt batches. It takes cache marks at the same boundaries and produces logits from the final batch to store with the state.

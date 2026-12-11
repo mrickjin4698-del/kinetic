@@ -78,12 +78,13 @@ impl CudaModel<'_> {
         tokens: &[u32],
         output: JobOutput,
     ) -> Ran {
+        let shareable = self.shares(state, tokens);
         let job = Job {
             state,
             tokens: tokens.to_vec(),
             output,
         };
-        self.convoy.run(job, |jobs| {
+        self.convoy.run_rows(job, tokens.len(), shareable, |jobs| {
             let mut runs: Vec<Run> = jobs
                 .iter()
                 .map(|j| {
@@ -124,7 +125,7 @@ impl CudaModel<'_> {
         let mut group: Vec<usize> = Vec::new();
         let mut rows = 0;
         for i in 0..=runs.len() {
-            let next = runs.get(i).filter(|r| self.shares(r));
+            let next = runs.get(i).filter(|r| self.shares(r.state, r.tokens));
             let fits = next.is_some_and(|r| rows + r.tokens.len() <= MAX_BATCH);
             if !fits && !group.is_empty() {
                 let mut members: Vec<(usize, &mut Run)> = runs
@@ -146,7 +147,7 @@ impl CudaModel<'_> {
                 rows = 0;
             }
             match runs.get_mut(i) {
-                Some(r) if self.shares(r) => {
+                Some(r) if self.shares(r.state, r.tokens) => {
                     group.push(i);
                     rows += r.tokens.len();
                 }
@@ -160,17 +161,16 @@ impl CudaModel<'_> {
     /// Whether `run` can share a pass: a valid run of at most [`MAX_BATCH`]
     /// tokens, which runs as one step alone too, on a model whose layers
     /// all split.
-    fn shares(&self, run: &Run) -> bool {
-        let state = &*run.state;
+    fn shares(&self, state: &CudaState, tokens: &[u32]) -> bool {
         let since = state.checkpoint.map_or(0, |start| state.pos - start);
-        self.offload.is_none()
+        tokens.len() <= MAX_BATCH
+            && self.offload.is_none()
             && self.front == 0
             && self.shards.is_empty()
             && self.layers.iter().all(|l| l.mixer.widths().is_some())
-            && self.check_tokens(run.tokens).is_ok()
-            && run.tokens.len() <= MAX_BATCH
-            && state.pos + run.tokens.len() <= self.context
-            && (state.checkpoint.is_none() || since + run.tokens.len() <= MAX_BATCH)
+            && self.check_tokens(tokens).is_ok()
+            && state.pos + tokens.len() <= self.context
+            && (state.checkpoint.is_none() || since + tokens.len() <= MAX_BATCH)
     }
 
     fn alone(&self, run: &mut Run, state_only: bool) -> kinetic_cuda::Result<Ran> {

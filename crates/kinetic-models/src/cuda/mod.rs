@@ -505,7 +505,7 @@ impl<'m> CudaModel<'m> {
             offload: None,
             host: model,
             front,
-            convoy: Convoy::for_device(),
+            convoy: Convoy::for_device(MAX_BATCH),
             spare: None,
             planned: RefCell::new(None),
             shared_step: RefCell::new(None),

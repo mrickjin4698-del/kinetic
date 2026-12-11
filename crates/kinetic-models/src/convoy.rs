@@ -3,8 +3,8 @@
 //! Every sequence that runs at once calls [`Convoy::run`] from its own
 //! thread with the work of its next pass. The calls gather until every
 //! sequence registered for a [`Seat`] has a pass waiting, or until the
-//! first has waited [`GATHER`]. The caller that starts the pass runs all
-//! the jobs while the others wait for their results. A sequence joins
+//! first has waited [`GATHER`]. A caller in the next pass runs its jobs
+//! while the others wait for their results. A sequence joins
 //! when it asks for a seat and leaves by dropping it.
 //!
 //! A convoy can also hold a device that only one thread may drive at a
@@ -12,6 +12,7 @@
 //! for a pass or steps [`Seat::away`], so seated threads take turns on it
 //! and the one that starts a pass drives it for everyone.
 
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
@@ -25,16 +26,25 @@ const GATHER: Duration = Duration::from_millis(5);
 pub(crate) struct Convoy<J, R> {
     queue: Mutex<Queue<J, R>>,
     turn: Condvar,
-    /// Whether seats and passes hold the device.
-    device: bool,
+    /// A device's maximum shared batch width. CPU passes can take all jobs.
+    device_batch: Option<usize>,
+}
+
+struct Queued<J> {
+    id: u64,
+    job: J,
+    rows: usize,
+    shareable: bool,
 }
 
 struct Queue<J, R> {
     seats: usize,
     next: u64,
-    waiting: Vec<(u64, J)>,
-    /// When the oldest call in `waiting` began to wait for a pass.
+    waiting: Vec<Queued<J>>,
+    /// Starts the gather window for the next pass.
     since: Option<Instant>,
+    /// The oldest job gave way to shorter work and gets the next pass.
+    front_next: bool,
     /// Results not yet collected; `None` for jobs of a pass that panicked.
     done: Vec<(u64, Option<R>)>,
     running: bool,
@@ -79,12 +89,13 @@ impl<J, R> Default for Convoy<J, R> {
                 next: 0,
                 waiting: Vec::new(),
                 since: None,
+                front_next: false,
                 done: Vec::new(),
                 running: false,
                 holder: None,
             }),
             turn: Condvar::new(),
-            device: false,
+            device_batch: None,
         }
     }
 }
@@ -116,9 +127,9 @@ impl<J, R> Convoy<J, R> {
 
     /// A convoy whose seats and passes hold a device.
     #[cfg(any(test, feature = "cuda"))]
-    pub fn for_device() -> Self {
+    pub fn for_device(batch: usize) -> Self {
         Convoy {
-            device: true,
+            device_batch: Some(batch),
             ..Convoy::default()
         }
     }
@@ -140,7 +151,7 @@ impl<J, R> Convoy<J, R> {
 
     /// Waits until this thread may drive the device and takes it.
     fn hold<'q>(&self, mut q: MutexGuard<'q, Queue<J, R>>) -> MutexGuard<'q, Queue<J, R>> {
-        if !self.device {
+        if self.device_batch.is_none() {
             return q;
         }
         let me = thread::current().id();
@@ -151,25 +162,79 @@ impl<J, R> Convoy<J, R> {
         q
     }
 
-    fn let_go(q: &mut Queue<J, R>) {
-        if q.holder == Some(thread::current().id()) {
+    fn let_go(q: &mut Queue<J, R>) -> bool {
+        let held = q.holder == Some(thread::current().id());
+        if held {
             q.holder = None;
         }
+        held
+    }
+
+    /// A device pass runs one independent job or a batch of compatible rows.
+    /// An independent job at the front can give way to a job with fewer rows
+    /// once.
+    fn next_pass(&self, q: &Queue<J, R>) -> Range<usize> {
+        let Some(batch) = self.device_batch else {
+            return 0..q.waiting.len();
+        };
+        let head = &q.waiting[0];
+        let start = if q.front_next || head.shareable {
+            0
+        } else {
+            q.waiting
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, job)| job.rows)
+                .map_or(0, |(i, _)| i)
+        };
+        let first = &q.waiting[start];
+        let mut end = start + 1;
+        if first.shareable {
+            let mut rows = first.rows;
+            for next in &q.waiting[end..] {
+                if !next.shareable || rows + next.rows > batch {
+                    break;
+                }
+                rows += next.rows;
+                end += 1;
+            }
+        }
+        start..end
     }
 
     /// Runs `job` in the next pass and returns its result. The caller that
     /// starts a pass runs `pass` on the jobs of everyone in it, in the order
     /// they arrived, and must give one result per job back.
     pub fn run(&self, job: J, pass: impl FnOnce(Vec<J>) -> Vec<R>) -> R {
+        self.run_rows(job, 1, true, pass)
+    }
+
+    /// Runs a job of `rows` inputs, which can share a device pass when
+    /// `shareable` is true.
+    pub fn run_rows(
+        &self,
+        job: J,
+        rows: usize,
+        shareable: bool,
+        pass: impl FnOnce(Vec<J>) -> Vec<R>,
+    ) -> R {
         let me = thread::current().id();
         let mut q = self.lock();
         // seated callers hold the device and get it back with their result
         let seated = q.holder == Some(me);
         let id = q.next;
         q.next += 1;
-        q.waiting.push((id, job));
+        q.waiting.push(Queued {
+            id,
+            job,
+            rows,
+            shareable,
+        });
         q.since.get_or_insert_with(Instant::now);
-        loop {
+        if self.device_batch.is_some() && !seated {
+            self.turn.notify_all();
+        }
+        let selected = loop {
             if let Some(i) = q.done.iter().position(|d| d.0 == id) {
                 let (_, result) = q.done.swap_remove(i);
                 if seated {
@@ -180,11 +245,17 @@ impl<J, R> Convoy<J, R> {
             }
             let waited = q.since.map_or(Duration::ZERO, |t| t.elapsed());
             let free = q.holder.is_none_or(|h| h == me);
-            if !q.running && free && (q.waiting.len() >= q.seats || waited >= GATHER) {
-                break;
+            if !q.running
+                && free
+                && !q.waiting.is_empty()
+                && (q.waiting.len() >= q.seats || waited >= GATHER)
+            {
+                let range = self.next_pass(&q);
+                if q.waiting[range.clone()].iter().any(|job| job.id == id) {
+                    break range;
+                }
             }
-            if self.device {
-                Self::let_go(&mut q);
+            if Self::let_go(&mut q) {
                 self.turn.notify_all();
             }
             // past GATHER only a pass ending or the device coming free lets us on
@@ -198,14 +269,19 @@ impl<J, R> Convoy<J, R> {
                     .unwrap_or_else(PoisonError::into_inner);
                 q
             };
-        }
+        };
 
         q.running = true;
         q.since = None;
-        if self.device {
+        q.front_next = selected.start > 0;
+        if self.device_batch.is_some() {
             q.holder = Some(me);
         }
-        let (ids, jobs): (Vec<u64>, Vec<J>) = std::mem::take(&mut q.waiting).into_iter().unzip();
+        let (ids, jobs): (Vec<u64>, Vec<J>) = q
+            .waiting
+            .drain(selected)
+            .map(|entry| (entry.id, entry.job))
+            .unzip();
         drop(q);
         let results = panic::catch_unwind(AssertUnwindSafe(|| pass(jobs)));
         let mut q = self.lock();
@@ -248,7 +324,7 @@ mod tests {
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
 
-    use super::Convoy;
+    use super::{Convoy, Queued};
 
     #[test]
     fn seated_callers_share_passes_and_get_their_own_results() {
@@ -280,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_waiting_sequence_counts_before_the_device_is_free() {
-        let convoy = Convoy::<usize, usize>::for_device();
+        let convoy = Convoy::<usize, usize>::for_device(16);
         std::thread::scope(|scope| {
             let first = convoy.seat();
             let waiting = scope.spawn(|| {
@@ -301,8 +377,30 @@ mod tests {
     }
 
     #[test]
+    fn an_independent_pass_yields_once_to_shorter_batched_work() {
+        let convoy = Convoy::<(), ()>::for_device(16);
+        let mut q = convoy.lock();
+        for (id, (rows, shareable)) in [(512, false), (128, false), (4, true), (8, true), (8, true)]
+            .into_iter()
+            .enumerate()
+        {
+            q.waiting.push(Queued {
+                id: id as u64,
+                job: (),
+                rows,
+                shareable,
+            });
+        }
+        let shorter = convoy.next_pass(&q);
+        assert_eq!(shorter, 2..4);
+        drop(q.waiting.drain(shorter));
+        q.front_next = true;
+        assert_eq!(convoy.next_pass(&q), 0..1);
+    }
+
+    #[test]
     fn seats_on_a_device_take_turns_and_still_share_passes() {
-        let convoy = Convoy::<usize, usize>::for_device();
+        let convoy = Convoy::<usize, usize>::for_device(16);
         let inside = AtomicUsize::new(0);
         let widest = AtomicUsize::new(0);
         let alone = |inside: &AtomicUsize| {
