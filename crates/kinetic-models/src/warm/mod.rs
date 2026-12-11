@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocks::MixerState;
 use crate::{Model, Seat, State};
-use disk::{Disk, Loaded};
+use disk::Disk;
 use hash::Hasher;
 
 /// Marks are taken at multiples of this many tokens, or of a larger
@@ -156,12 +156,26 @@ impl Meta {
                 .all(|&m| self.reach(m) == m || replaced(&self.marks, m, grid))
     }
 
+    fn matches_disk_prefix(&self, full: &Meta, keep: usize) -> bool {
+        if keep == full.tokens.len() {
+            return self == full;
+        }
+        self.tokens == full.tokens[..keep]
+            && self.rate == full.rate
+            && (self.in_place || !full.in_place)
+            && self.marks.iter().copied().eq(full
+                .marks
+                .iter()
+                .copied()
+                .take_while(|&pos| pos <= keep))
+    }
+
     /// Returns the aligned reusable length and the common prefix length.
     /// Running at least one token is needed for logits, unless the entry
     /// is the whole prompt and has them.
-    fn hit(&self, prompt: &[u32], align: usize) -> (usize, usize) {
+    fn hit(&self, prompt: &[u32], align: usize, has_logits: bool) -> (usize, usize) {
         let common = common_prefix(&self.tokens, prompt);
-        if common == prompt.len() && self.tokens.len() == prompt.len() {
+        if has_logits && common == prompt.len() && self.tokens.len() == prompt.len() {
             return (common, common);
         }
         let mut len = common.min(prompt.len() - 1);
@@ -186,7 +200,7 @@ struct Entry {
 
 struct Saved {
     state: State,
-    /// Logits after the last token.
+    /// Logits after the last token. A prefix decoded from a longer file has none.
     logits: Vec<f32>,
 }
 
@@ -457,6 +471,7 @@ impl<'m> Warm<'m> {
         let Some((saved, hit, rate)) = selected else {
             return (runner.restore(self.model.new_state()), 0, None, 0.0);
         };
+        debug_assert!(hit < prompt.len() || !saved.logits.is_empty());
         let saved = match Arc::try_unwrap(saved) {
             // A disk hit can serve this request even when it did not fit in
             // the memory cache. Its owned state can be cut back in place.
@@ -562,6 +577,15 @@ impl<'m> Warm<'m> {
             return;
         }
         let mut memory = self.memory();
+        if entry.saved.logits.is_empty()
+            && memory.entries.iter().any(|existing| {
+                existing.meta.covers(&entry.meta, None)
+                    || (existing.meta.tokens == entry.meta.tokens
+                        && !existing.saved.logits.is_empty())
+            })
+        {
+            return;
+        }
         memory.entries.retain(|e| {
             !(drop_covered || entry.meta.tokens == e.meta.tokens)
                 || !entry.meta.covers(&e.meta, self.grid)
@@ -612,8 +636,8 @@ impl<'m> Warm<'m> {
             .find(|e| e.meta.tokens == prompt)
             .map(|e| if e.meta.rate > 0.0 { e.meta.rate } else { rate });
         let mut common = 0;
-        let mut gain = |m: &Meta, load_cost: f64| {
-            let (hit, prefix) = m.hit(prompt, align);
+        let mut gain = |m: &Meta, has_logits: bool, load_cost: f64| {
+            let (hit, prefix) = m.hit(prompt, align, has_logits);
             common = common.max(prefix);
             if hit <= resident {
                 return (0, 0.0);
@@ -645,11 +669,16 @@ impl<'m> Warm<'m> {
                 })
                 .map(|(i, (hit, gain))| (i, hit, gain))
         };
-        let in_memory =
-            best(&mut memory.entries.iter().map(|e| gain(&e.meta, 0.0))).map(|(i, hit, gain)| {
-                let entry = &memory.entries[i];
-                (Arc::clone(&entry.saved), hit, entry.meta.rate, gain)
-            });
+        let in_memory = best(
+            &mut memory
+                .entries
+                .iter()
+                .map(|entry| gain(&entry.meta, !entry.saved.logits.is_empty(), 0.0)),
+        )
+        .map(|(i, hit, gain)| {
+            let entry = &memory.entries[i];
+            (Arc::clone(&entry.saved), hit, entry.meta.rate, gain)
+        });
         // A candidate owns its snapshot while another slot updates the cache.
         drop(memory);
         let load_rate = self.load_rate;
@@ -659,7 +688,7 @@ impl<'m> Warm<'m> {
             let (i, hit, gain) = best(
                 &mut files
                     .iter()
-                    .map(|f| gain(&f.header.meta, f.file_bytes as f64 * load_rate)),
+                    .map(|f| gain(&f.header.meta, true, f.file_bytes as f64 * load_rate)),
             )?;
             Some((Arc::clone(&files[i]), hit, gain))
         });
@@ -671,30 +700,26 @@ impl<'m> Warm<'m> {
                 let mut elapsed = None;
                 let saved = file.read_shared(self.model, hit, self.budget, |keep| {
                     // Another slot may have filled memory after our lookup.
+                    let meta = &file.header.meta;
                     let cached = self
                         .memory()
                         .entries
                         .iter()
-                        .find(|entry| entry.meta == file.header.meta)
+                        .find(|entry| {
+                            entry.meta.matches_disk_prefix(meta, keep)
+                                && (keep < meta.tokens.len() || !entry.saved.logits.is_empty())
+                        })
                         .map(|entry| Arc::clone(&entry.saved));
                     if cached.is_some() {
                         return cached;
                     }
 
                     let start = Instant::now();
-                    let loaded = disk.load(&file, self.model, keep).ok()?;
+                    let entry = disk.load(&file, self.model, keep).ok()?;
                     elapsed = Some(start.elapsed());
-                    Some(match loaded {
-                        Loaded::Complete(entry) => {
-                            let saved = Arc::clone(&entry.saved);
-                            self.keep(entry, false);
-                            saved
-                        }
-                        Loaded::Prefix(state) => Arc::new(Saved {
-                            state,
-                            logits: Vec::new(),
-                        }),
-                    })
+                    let saved = Arc::clone(&entry.saved);
+                    self.keep(entry, false);
+                    Some(saved)
                 });
                 (saved, elapsed)
             };

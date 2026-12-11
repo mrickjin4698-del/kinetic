@@ -955,6 +955,33 @@ builds, with zero bytes read during the 12,496-token request. With a damaged
 snapshot, the candidate failed the checksum and completed the request from
 its 800 resident tokens.
 
+### Retaining the decoded prefix of an oversized snapshot
+
+Warm Start can keep a decoded prefix in the shared memory cache after
+verifying the disk snapshot. The prefix is subject to the memory budget.
+An exact request ending at that prefix runs from an earlier point to
+produce its final logits.
+
+The comparison against `6ebd623` used Qwen3.5-4B Q8_0 on one CUDA slot of an
+RTX 5070 Ti Laptop GPU. The snapshot expands to 1.49 GB, above the 1 GiB
+memory budget. Each build ran four fresh servers in alternating order,
+with Zero Wait enabled and RAD-1 disabled. The first draft of the shorter
+branch read the file in both builds. An unrelated request displaced the
+live sequence before each repeat and before an independent generation.
+Each repeat prepared 8,736 tokens. The independent generation reused 8,192
+tokens and returned the expected text in every trial.
+
+| Metric | Before | After |
+|:---|---:|---:|
+| Snapshot bytes read per repeat (MB) | 1,036.0 | 0 |
+| Repeated Zero Wait prefill median (ms, 8 samples) | 844.5 | 227.9 |
+| Independent generation first text median (ms, 4 samples) | 1,051.3 | 416.9 |
+
+A regression removed the disk file after decoding the prefix and checked
+the logits bit for bit on an extension and an exact-prefix request. Tests
+also covered concurrent reads, checksum failure, version 1 files, and 18
+stateful Responses checks.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

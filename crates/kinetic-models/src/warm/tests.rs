@@ -174,23 +174,33 @@ fn reach_stops_at_marks_unless_caches_cut_anywhere() {
 }
 
 #[test]
-fn a_whole_prompt_hit_needs_the_same_length() {
+fn a_whole_prompt_hit_needs_the_same_length_and_logits() {
     let m = meta(10, &[], true);
     let prompt: Vec<u32> = (0..10).collect();
-    assert_eq!(m.hit(&prompt, 1), (10, 10));
-    assert_eq!(m.hit(&prompt[..6], 1), (5, 6));
+    assert_eq!(m.hit(&prompt, 1, true), (10, 10));
+    assert_eq!(m.hit(&prompt, 1, false), (9, 10));
+    assert_eq!(m.hit(&prompt[..6], 1, true), (5, 6));
     let mut other = prompt.clone();
     other[7] = 99;
-    assert_eq!(m.hit(&other, 1), (7, 7));
+    assert_eq!(m.hit(&other, 1, true), (7, 7));
 }
 
 #[test]
 fn aligned_hits_fall_on_multiples() {
     let prompt: Vec<u32> = (0..100).collect();
-    assert_eq!(meta(100, &[], true).hit(&prompt[..90], 32), (64, 90));
-    assert_eq!(meta(100, &[48, 64], false).hit(&prompt[..90], 32), (64, 90));
-    assert_eq!(meta(100, &[48], false).hit(&prompt[..90], 32), (0, 90));
-    assert_eq!(meta(90, &[48], false).hit(&prompt[..90], 32), (90, 90));
+    assert_eq!(meta(100, &[], true).hit(&prompt[..90], 32, true), (64, 90));
+    assert_eq!(
+        meta(100, &[48, 64], false).hit(&prompt[..90], 32, true),
+        (64, 90)
+    );
+    assert_eq!(
+        meta(100, &[48], false).hit(&prompt[..90], 32, true),
+        (0, 90)
+    );
+    assert_eq!(
+        meta(90, &[48], false).hit(&prompt[..90], 32, true),
+        (90, 90)
+    );
 }
 
 #[test]
@@ -376,6 +386,64 @@ fn disk_restore_works_without_a_memory_cache() {
     assert_eq!(bits(&short.logits), bits(&expected_short));
     assert_eq!(reopened.memory_bytes(), 0);
     drop(reopened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn an_oversized_file_leaves_a_reusable_prefix_in_memory() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let prompt = tokens(64, 17, model.n_vocab());
+    let mut state = model.new_state();
+    model.forward_batch(&mut state, &prompt[..16]);
+    model.mark(&mut state);
+    let exact = model.forward_batch(&mut state, &prompt[16..32]);
+    model.mark(&mut state);
+    let budget = codec::state_bytes(&state) + 4 * 32;
+    let extended = model.forward_batch(&mut state.clone(), &prompt[32..33]);
+    let full = model.forward_batch(&mut state, &prompt[32..]);
+
+    let dir = temp_dir("warm-retained-prefix");
+    let open = || {
+        Warm::new(&model, 0, budget)
+            .aligned(16)
+            .with_disk(&dir, 1 << 30)
+            .unwrap()
+    };
+    let mut writer = open();
+    writer.rate = 1.0;
+    writer.insert(&prompt, &state, &full).unwrap();
+    assert_eq!(writer.memory_bytes(), 0);
+    drop(writer);
+
+    let mut warm = open();
+    let first = warm.prefill(&prompt[..33]);
+    assert_eq!(first.hit, 32);
+    assert_eq!(bits(&first.logits), bits(&extended));
+    {
+        let memory = warm.memory();
+        assert_eq!(memory.entries.len(), 1);
+        assert_eq!(memory.entries[0].meta.tokens, prompt[..32]);
+        assert!(memory.entries[0].saved.logits.is_empty());
+    }
+    assert!(warm.memory_bytes() <= budget);
+
+    let snapshot = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(snapshot).unwrap();
+    let repeat = warm.prefill(&prompt[..33]);
+    assert_eq!(repeat.hit, 32);
+    assert_eq!(bits(&repeat.logits), bits(&extended));
+
+    let exact_prompt = warm.prefill(&prompt[..32]);
+    assert_eq!(exact_prompt.hit, 16);
+    assert_eq!(bits(&exact_prompt.logits), bits(&exact));
+    drop(warm);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -571,7 +639,7 @@ fn warm_prefills_match_cold_ones() {
         in_place: warm.grid.is_none(),
         rate: 0.0,
     }
-    .hit(&second, 1)
+    .hit(&second, 1, true)
     .0;
     assert_eq!(b.hit, want_hit);
 

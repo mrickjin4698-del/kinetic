@@ -14,7 +14,7 @@ use std::time::SystemTime;
 
 use super::codec::{self, invalid, Reader, Writer, MAX_TOKENS};
 use super::{hash::Hasher, Entry, Meta, Saved};
-use crate::{Model, State};
+use crate::Model;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"KNWARM\0\0");
 const RAW_VERSION: u64 = 1;
@@ -95,11 +95,6 @@ impl Indexed {
         reads.push((keep, Arc::downgrade(&read)));
         (keep, read)
     }
-}
-
-pub enum Loaded {
-    Complete(Entry),
-    Prefix(State),
 }
 
 impl Disk {
@@ -185,7 +180,7 @@ impl Disk {
 
     /// Checks the entire published file and decodes the requested state.
     /// A file with an invalid payload is deleted.
-    pub fn load(&self, indexed: &Arc<Indexed>, model: &Model, keep: usize) -> io::Result<Loaded> {
+    pub fn load(&self, indexed: &Arc<Indexed>, model: &Model, keep: usize) -> io::Result<Entry> {
         let input = {
             // Pair opening the file with publication of its index entry.
             let files = self.files();
@@ -447,7 +442,7 @@ fn read_entry(
     indexed: &Header,
     model: &Model,
     keep: usize,
-) -> io::Result<Loaded> {
+) -> io::Result<Entry> {
     let mut r = reader(file, 1 << 20)?;
     let header = header(&mut r, model_id)?;
     if header != *indexed {
@@ -472,16 +467,23 @@ fn read_entry(
     {
         return Err(invalid("state size does not match its header"));
     }
-    if keep == len {
-        Ok(Loaded::Complete(Entry::new(header.meta, state, logits)))
-    } else {
-        Ok(Loaded::Prefix(state))
+    let mut meta = header.meta;
+    if keep < len {
+        meta.tokens = meta.tokens[..keep].to_vec();
+        meta.marks = state.marks().collect();
+        meta.in_place = model
+            .layers
+            .iter()
+            .all(|layer| layer.mixer.truncates_in_place(keep));
     }
+    Ok(Entry::new(meta, state, logits))
 }
 
 #[cfg(test)]
 mod tests {
     use kinetic_gguf::GgufFile;
+
+    use crate::State;
 
     use super::*;
 
@@ -604,9 +606,7 @@ mod tests {
         let disk = Disk::open(dir.clone(), budget, 0).unwrap();
         assert_eq!(disk.files().len(), 1);
         let indexed = Arc::clone(&disk.files()[0]);
-        let Loaded::Complete(restored) = disk.load(&indexed, &model, 64).unwrap() else {
-            panic!("the queued snapshot must be restored in full");
-        };
+        let restored = disk.load(&indexed, &model, 64).unwrap();
         assert_eq!(restored.meta.tokens, long.meta.tokens);
         assert!(restored.saved.logits.iter().map(|x| x.to_bits()).eq(long
             .saved
