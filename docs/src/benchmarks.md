@@ -256,6 +256,37 @@ The candidate also read an old store with a concurrent reader holding
 the rollback database open. After the reader closed it, the candidate
 opened the same store in WAL mode and continued the original tool call.
 
+### Stored Responses reads during writes
+
+A WAL store uses a read-only connection for retrieval and history, so
+readers can load committed turns while another response waits to commit.
+Branch expansion sorts decoded turns in memory and reads JSON directly
+from SQLite rows.
+
+The comparison against `b38215b` used the same Qwen3.5-4B Q8_0 model
+and RTX 5070 Ti Laptop GPU. Each build ran two fresh servers in alternating
+order. Each server measured eight continuations of an 80-turn branch with
+36 tool definitions per turn and a second branch with the same messages
+and empty tool lists. The tool branch contained 6.9 MB of stored response
+JSON. Both branches produced the same input token counts and replies as
+the equivalent full-history request.
+
+Each server also ran a stream that waited for an external SQLite write
+transaction. The driver requested a stored response and counted a
+continuation's input tokens while the stream waited to commit.
+
+| Median (ms) | Before | After |
+|:---|---:|---:|
+| History lookup, 80 turns with tool definitions | 21.81 | 5.34 |
+| History lookup, 80 turns with empty tool lists | 0.24 | 0.24 |
+| Retrieve a response during the write wait | 677.1 | 14.6 |
+| Count input tokens during the write wait | 676.8 | 0.95 |
+
+Both reads finished before the external transaction released its lock in
+each candidate run. The stream then committed and its response could be
+retrieved. All four databases passed SQLite's `quick_check` and
+`foreign_key_check`.
+
 ### Blackwell Q8 cold prefill prototype
 
 An experiment on `codex/q8-bulk-prefill` used bulk shared-memory loads for Q8_0 on SM120. It staged the original weight codes and retained the same scales and arithmetic. On the RTX 5070 Ti Laptop GPU, stock and experimental output fingerprints agreed for four model tensor shapes and five input batch sizes in three alternating trials. For 256 input rows, the bulk kernel took 1.70 to 3.38 times the stock kernel time across the four shapes. [Basalt reference revision](https://github.com/jesdga95/basalt/tree/41f19c6da35f9d8924dd6d23d66bae3ecf86bbe0)
