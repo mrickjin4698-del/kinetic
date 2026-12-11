@@ -8,7 +8,7 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -48,9 +48,53 @@ struct PendingWrite {
 
 /// A cache file: where it is, what it holds and its size.
 pub struct Indexed {
-    pub path: PathBuf,
-    pub meta: Meta,
+    path: PathBuf,
+    pub header: Header,
     pub file_bytes: usize,
+    reads: Mutex<Vec<(usize, Weak<SnapshotRead>)>>,
+}
+
+type SnapshotRead = OnceLock<Option<Arc<Saved>>>;
+
+impl Indexed {
+    fn new(path: PathBuf, header: Header, file_bytes: usize) -> Self {
+        Self {
+            path,
+            header,
+            file_bytes,
+            reads: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Shares a decoded snapshot with requests that can resume within it.
+    /// A read can outlive the file's index entry while callers hold it.
+    pub fn read_shared(
+        &self,
+        model: &Model,
+        hit: usize,
+        memory_budget: usize,
+        load: impl FnOnce(usize) -> Option<Arc<Saved>>,
+    ) -> Option<Arc<Saved>> {
+        let keep = self.header.kept_len(model, hit, memory_budget);
+        let (keep, read) = self.pending_read(keep);
+        read.get_or_init(|| load(keep)).clone()
+    }
+
+    fn pending_read(&self, keep: usize) -> (usize, Arc<SnapshotRead>) {
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        reads.retain(|(_, read)| read.strong_count() > 0);
+        if let Some(shared) = reads
+            .iter()
+            .filter(|(len, _)| *len >= keep)
+            .filter_map(|(len, read)| Some((*len, read.upgrade()?)))
+            .min_by_key(|(len, _)| *len)
+        {
+            return shared;
+        }
+        let read = Arc::new(OnceLock::new());
+        reads.push((keep, Arc::downgrade(&read)));
+        (keep, read)
+    }
 }
 
 pub enum Loaded {
@@ -68,11 +112,7 @@ impl Disk {
             if let (Ok(file_bytes), Ok(header)) =
                 (usize::try_from(len), read_header(&path, model_id))
             {
-                files.push(Arc::new(Indexed {
-                    path,
-                    meta: header.meta,
-                    file_bytes,
-                }));
+                files.push(Arc::new(Indexed::new(path, header, file_bytes)));
             }
         }
         Ok(Disk {
@@ -143,16 +183,9 @@ impl Disk {
         Ok(writer.as_ref().unwrap().queue.clone())
     }
 
-    /// Checks a published file in full and restores its state or the requested
-    /// prefix if the complete entry would exceed the memory cache budget.
-    /// A file that fails its checks is deleted.
-    pub fn load(
-        &self,
-        indexed: &Arc<Indexed>,
-        model: &Model,
-        hit: usize,
-        memory_budget: usize,
-    ) -> io::Result<Loaded> {
+    /// Checks the entire published file and decodes the requested state.
+    /// A file with an invalid payload is deleted.
+    pub fn load(&self, indexed: &Arc<Indexed>, model: &Model, keep: usize) -> io::Result<Loaded> {
         let input = {
             // Pair opening the file with publication of its index entry.
             let files = self.files();
@@ -169,14 +202,7 @@ impl Disk {
                 .or_else(|_| File::open(&indexed.path))
         };
         let entry = input.and_then(|file| {
-            let entry = read_entry(
-                &file,
-                self.model_id,
-                &indexed.meta,
-                model,
-                hit,
-                memory_budget,
-            )?;
+            let entry = read_entry(&file, self.model_id, &indexed.header, model, keep)?;
             let _ = file.set_modified(SystemTime::now());
             Ok(entry)
         });
@@ -233,17 +259,17 @@ fn publish(dir: &Path, budget: u64, model_id: u64, index: &FileIndex, write: Pen
             if file.path == path {
                 return false;
             }
-            if meta.covers(&file.meta, grid) {
+            if meta.covers(&file.header.meta, grid) {
                 covered.push(file.path.clone());
                 return false;
             }
             true
         });
-        files.push(Arc::new(Indexed {
-            path,
+        let header = Header {
             meta,
-            file_bytes,
-        }));
+            restore_bytes: Some(bytes),
+        };
+        files.push(Arc::new(Indexed::new(path, header, file_bytes)));
         Ok(covered)
     });
     drop(saved);
@@ -338,12 +364,22 @@ fn write_entry(
     usize::try_from(out.get_ref().metadata()?.len()).map_err(|_| invalid("cache file is too large"))
 }
 
-struct Header {
-    meta: Meta,
+#[derive(PartialEq)]
+pub struct Header {
+    pub meta: Meta,
     restore_bytes: Option<usize>,
 }
 
 impl Header {
+    fn kept_len(&self, model: &Model, hit: usize, memory_budget: usize) -> usize {
+        let len = self.meta.tokens.len();
+        if hit < len && self.expanded_bytes(model) > memory_budget {
+            hit
+        } else {
+            len
+        }
+    }
+
     fn expanded_bytes(&self, model: &Model) -> usize {
         self.restore_bytes.unwrap_or_else(|| {
             let len = self.meta.tokens.len();
@@ -408,25 +444,20 @@ fn read_header(path: &Path, model_id: u64) -> io::Result<Header> {
 fn read_entry(
     file: &File,
     model_id: u64,
-    meta: &Meta,
+    indexed: &Header,
     model: &Model,
-    hit: usize,
-    memory_budget: usize,
+    keep: usize,
 ) -> io::Result<Loaded> {
     let mut r = reader(file, 1 << 20)?;
     let header = header(&mut r, model_id)?;
-    if header.meta != *meta {
+    if header != *indexed {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "snapshot changed since it was indexed",
         ));
     }
+    let meta = &header.meta;
     let len = meta.tokens.len();
-    let keep = if hit < len && header.expanded_bytes(model) > memory_budget {
-        hit
-    } else {
-        len
-    };
     let (state, state_bytes) = codec::read_state(&mut r, model, meta, keep)?;
     let logits = if keep == len {
         r.f32s(model.n_vocab())?
@@ -453,6 +484,57 @@ mod tests {
     use kinetic_gguf::GgufFile;
 
     use super::*;
+
+    fn indexed() -> Indexed {
+        let header = Header {
+            meta: Meta {
+                tokens: vec![1; 64],
+                marks: vec![32, 48],
+                in_place: false,
+                rate: 0.0,
+            },
+            restore_bytes: Some(4096),
+        };
+        Indexed::new(PathBuf::from("snapshot.kwarm"), header, 2048)
+    }
+
+    #[test]
+    fn a_shorter_request_can_share_a_longer_read() {
+        let file = indexed();
+        let (long_keep, long) = file.pending_read(48);
+        let (short_keep, short) = file.pending_read(32);
+        let (full_keep, full) = file.pending_read(64);
+        assert_eq!((long_keep, short_keep, full_keep), (48, 48, 64));
+        assert!(Arc::ptr_eq(&short, &long));
+        assert!(!Arc::ptr_eq(&full, &long));
+
+        let saved = short.get_or_init(|| {
+            Some(Arc::new(Saved {
+                state: State::from_layers(short_keep, Vec::new(), Vec::new()),
+                logits: Vec::new(),
+            }))
+        });
+        let shared = long.get_or_init(|| panic!("the shorter request already decoded the state"));
+        assert!(Arc::ptr_eq(
+            saved.as_ref().unwrap(),
+            shared.as_ref().unwrap()
+        ));
+        assert_eq!(shared.as_ref().unwrap().state.len(), 48);
+    }
+
+    #[test]
+    fn a_failed_read_is_shared_while_its_callers_remain() {
+        let file = indexed();
+        let (_, first) = file.pending_read(64);
+        assert!(first.get_or_init(|| None).is_none());
+        let (_, follower) = file.pending_read(64);
+        assert!(follower.get_or_init(|| panic!("duplicate read")).is_none());
+        drop((first, follower));
+
+        let (_, next) = file.pending_read(64);
+        assert!(next.get().is_none());
+        assert_eq!(file.reads.lock().unwrap().len(), 1);
+    }
 
     #[test]
     #[ignore = "needs KINETIC_TEST_GGUF"]
@@ -504,7 +586,10 @@ mod tests {
 
         let disk = Disk::open(dir.clone(), budget, 0).unwrap();
         assert_eq!(disk.files().len(), 1);
-        assert_eq!(disk.files()[0].meta.tokens.len(), long.meta.tokens.len());
+        assert_eq!(
+            disk.files()[0].header.meta.tokens.len(),
+            long.meta.tokens.len()
+        );
         fs::create_dir(snapshot_path(&dir, 0, &fails.meta.tokens)).unwrap();
         disk.save(
             &fails.meta,
@@ -519,8 +604,7 @@ mod tests {
         let disk = Disk::open(dir.clone(), budget, 0).unwrap();
         assert_eq!(disk.files().len(), 1);
         let indexed = Arc::clone(&disk.files()[0]);
-        let Loaded::Complete(restored) = disk.load(&indexed, &model, 64, budget as usize).unwrap()
-        else {
+        let Loaded::Complete(restored) = disk.load(&indexed, &model, 64).unwrap() else {
             panic!("the queued snapshot must be restored in full");
         };
         assert_eq!(restored.meta.tokens, long.meta.tokens);

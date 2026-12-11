@@ -395,7 +395,9 @@ impl<'m> Warm<'m> {
                 .as_deref()
                 .filter(|_| resident == 0)
                 .map(Disk::files);
-            let disk = files.iter().flat_map(|files| files.iter().map(|f| &f.meta));
+            let disk = files
+                .iter()
+                .flat_map(|files| files.iter().map(|f| &f.header.meta));
             memory
                 .entries
                 .iter()
@@ -672,7 +674,7 @@ impl<'m> Warm<'m> {
             let (i, hit, gain) = best(
                 &mut files
                     .iter()
-                    .map(|f| gain(&f.meta, f.file_bytes as f64 * load_rate)),
+                    .map(|f| gain(&f.header.meta, f.file_bytes as f64 * load_rate)),
             )?;
             Some((Arc::clone(&files[i]), hit, gain))
         });
@@ -681,30 +683,46 @@ impl<'m> Warm<'m> {
             disk.filter(|d| in_memory.as_ref().is_none_or(|m| d.1 .2 > m.3))
         {
             let load = || {
-                let start = Instant::now();
-                let loaded = disk.load(&file, self.model, hit, self.budget);
-                (loaded, start.elapsed())
+                let mut elapsed = None;
+                let saved = file.read_shared(self.model, hit, self.budget, |keep| {
+                    // Another slot may have filled memory after our lookup.
+                    let cached = self
+                        .memory()
+                        .entries
+                        .iter()
+                        .find(|entry| entry.meta == file.header.meta)
+                        .map(|entry| Arc::clone(&entry.saved));
+                    if cached.is_some() {
+                        return cached;
+                    }
+
+                    let start = Instant::now();
+                    let loaded = disk.load(&file, self.model, keep).ok()?;
+                    elapsed = Some(start.elapsed());
+                    Some(match loaded {
+                        Loaded::Complete(entry) => {
+                            let saved = Arc::clone(&entry.saved);
+                            self.keep(entry, false);
+                            saved
+                        }
+                        Loaded::Prefix(state) => Arc::new(Saved {
+                            state,
+                            logits: Vec::new(),
+                        }),
+                    })
+                });
+                (saved, elapsed)
             };
-            let (loaded, elapsed) = match seat {
+            let (saved, elapsed) = match seat {
                 Some(seat) => seat.away(load),
                 None => load(),
             };
-            if let Ok(loaded) = loaded {
-                let rate = file.meta.rate;
+            if let Some(elapsed) = elapsed {
                 let measured = elapsed.as_secs_f64() / file.file_bytes.max(1) as f64;
                 self.load_rate = average(Some(self.load_rate), measured);
-                let saved = match loaded {
-                    Loaded::Complete(entry) => {
-                        let saved = Arc::clone(&entry.saved);
-                        self.keep(entry, false);
-                        saved
-                    }
-                    Loaded::Prefix(state) => Arc::new(Saved {
-                        state,
-                        logits: Vec::new(),
-                    }),
-                };
-                return Some((saved, hit, rate));
+            }
+            if let Some(saved) = saved {
+                return Some((saved, hit, file.header.meta.rate));
             }
         }
         in_memory.map(|(saved, hit, rate, _)| {

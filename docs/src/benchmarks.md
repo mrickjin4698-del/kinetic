@@ -897,6 +897,40 @@ generation reused. A checksum failure fell back to cold prefill while the
 short request completed on the other slot. The 18 stateful Responses checks
 passed on the candidate.
 
+### Concurrent reads of the same Warm Start snapshot
+
+Requests for the same published snapshot can share a read and its decoded
+state. A reader that decodes a longer prefix can also serve a request for
+an earlier checkpoint. Oversized files can be decoded to a requested prefix.
+CUDA releases the device while a request reads or waits for the shared state.
+
+The comparison against `c5a2d23` used two CUDA slots, Qwen3.5-4B Q8_0 and
+the RTX 5070 Ti Laptop GPU, with RAD-1 and Zero Wait disabled. Each build ran
+eight fresh servers, using alternating blocks and reversing the starting
+build for the repeat. In
+each server, a second request started about 35 ms after the first occupied
+a slot. Both restored 4,096 tokens from the same 346 MB snapshot and
+produced the expected text. The read and memory figures are the changes
+in the Windows process counters over those requests.
+[I/O counters](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-io_counters),
+[memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex).
+
+| Metric | Before | After |
+|:---|---:|---:|
+| Process bytes read (MB, every trial) | 692.0 | 346.0 |
+| Peak working set increase, median (MB) | 1,021.2 | 593.6 |
+| First request, first text median (ms) | 497.8 | 460.7 |
+| Second request, first text median / max (ms) | 618.0 / 639.6 | 570.0 / 1,147.7 |
+
+In the slower candidate trial, the first request spent 1,036 ms in prefill,
+including 275 ms for lookup and restore. In the repeat, the candidate's
+second requests reached first text in 553.7 to 581.1 ms.
+
+Two requests reused 10,240 and 9,216 tokens from one read of a snapshot that
+expands to 1.49 GB. In the checksum check, both requests fell back after a
+single read of the damaged file. A version 1 snapshot restored, and the
+candidate passed all 18 stateful Responses checks.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
