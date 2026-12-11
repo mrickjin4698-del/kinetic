@@ -17,9 +17,8 @@ use crate::sequence::{self, DraftProgress, DraftRevision, Run, Sequence, PREFILL
 /// of [`CpuBackend`]: speculative decoding that changes no token, greedy or
 /// seeded, reuse of the last sequence when a prompt extends it and, with a
 /// [`Warm`] cache, warm starts that give exactly the output of a cold run.
-/// With prompt passes on the matrix units, a reply is not reused: a prompt
-/// that goes on from it starts from the warm cache or from scratch, so the
-/// reply runs as prompt, as in a cold run.
+/// With prompt passes on the matrix units, a continuation keeps the saved
+/// prompt and runs the reply as prompt, as in a cold run.
 /// Prompts with images run on the CPU, since the device takes only token
 /// ids.
 pub struct VulkanBackend<'a> {
@@ -30,8 +29,8 @@ pub struct VulkanBackend<'a> {
     ahead: Option<DraftProgress>,
     /// Spacing for host marks that let edited drafts reuse recurrent state.
     draft_grid: Option<usize>,
-    /// Whether `cached` ends with tokens a reply ran as decode steps.
-    replied: bool,
+    /// Where `cached` starts holding matrix-incompatible decode steps.
+    reply_start: Option<usize>,
     warm: Option<Warm<'a>>,
     cpu: CpuBackend<'a>,
     device: String,
@@ -94,7 +93,7 @@ impl<'a> VulkanBackend<'a> {
             }),
             ahead: None,
             draft_grid: Warm::new(model, 0, 0).aligned(PREFILL_CHUNK).grid(),
-            replied: false,
+            reply_start: None,
             warm: None,
             cpu: CpuBackend::new(model),
             // receipts class devices by this name, so it says which path
@@ -191,8 +190,32 @@ impl<'a> VulkanBackend<'a> {
 
     fn exact_prefix(&self, prompt: &[u32]) -> Option<usize> {
         let seq = self.cached.as_ref()?;
-        let exact = !(self.replied && self.gpu.matrix());
-        (exact && prompt.starts_with(&seq.tokens)).then_some(seq.tokens.len())
+        (self.reply_start.is_none() && prompt.starts_with(&seq.tokens)).then_some(seq.tokens.len())
+    }
+
+    /// The prompt kept before a reply, when the next request continues it.
+    fn reply_prefix(&self, prompt: &[u32]) -> Option<usize> {
+        let start = self.reply_start?;
+        let seq = self.cached.as_ref()?;
+        // The template may render the end of the previous prompt
+        // differently once it includes that prompt's reply.
+        let common = sequence::common_prefix(&seq.tokens[..start], prompt);
+        let to = common.min(prompt.len().saturating_sub(1));
+        let reached = self.gpu.reach(self.model, &seq.state, to);
+        (reached > 0).then_some(reached)
+    }
+
+    fn rewind_reply(&mut self, prompt: &[u32]) -> bool {
+        let Some(to) = self.reply_prefix(prompt) else {
+            return false;
+        };
+        let seq = self.cached.as_mut().expect("a sequence with a reply");
+        let reached = device(self.gpu.truncate(self.model, &mut seq.state, to));
+        debug_assert_eq!(reached, to);
+        seq.tokens.truncate(reached);
+        self.reply_start = None;
+        self.decoder.reset(&self.gpu);
+        true
     }
 
     /// Where an edited draft can return to for these tokens.
@@ -268,7 +291,7 @@ impl<'a> VulkanBackend<'a> {
             self.cached = Some(seq);
             self.decoder.reset(&self.gpu);
             self.ahead = None;
-            self.replied = false;
+            self.reply_start = None;
         }
         Ok(true)
     }
@@ -279,7 +302,7 @@ impl<'a> VulkanBackend<'a> {
         revision: DraftRevision,
         cache: DraftCache,
     ) -> Result<usize, DraftRead> {
-        let rewound = self.rewind_draft(prompt);
+        let rewound = self.rewind_draft(prompt) || self.rewind_reply(prompt);
         let check_cache = rewound
             || self.exact_prefix(prompt).is_none()
             || self.ahead.is_none_or(|ahead| ahead.revision != revision)
@@ -322,7 +345,7 @@ impl<'a> VulkanBackend<'a> {
             runner.mark(&mut seq.state);
         }
         self.ahead = Some(DraftProgress { base, revision });
-        self.replied = false;
+        self.reply_start = None;
         Ok(len)
     }
 
@@ -333,27 +356,21 @@ impl<'a> VulkanBackend<'a> {
         &mut self,
         prompt: &[u32],
         policy: &mut impl Policy<VulkanModel<'a>>,
+        mark_reply: bool,
     ) -> (Sequence<VulkanState>, usize, Option<Keep>) {
         self.rewind_draft(prompt);
+        self.rewind_reply(prompt);
         self.ahead = None;
-        let chunk = self.prefill_chunk();
         // the empty sequence made at load time leaves warm starts their go
         let fresh = |s: &Sequence<VulkanState>| s.tokens.is_empty() && self.warm.is_some();
         // prompt passes on the matrix units sum unlike decode steps, so a
         // reply's tokens would get other bits than a cold run gives them
         // as prompt
-        let exact = !(self.replied && self.gpu.matrix());
+        let exact = self.reply_start.take().is_none();
         let old = match self.cached.take() {
             Some(mut seq) if seq.continues(prompt) && exact && !fresh(&seq) => {
                 let reused = seq.tokens.len();
-                sequence::extend(
-                    &self.gpu,
-                    &mut self.decoder,
-                    policy,
-                    &mut seq,
-                    prompt,
-                    chunk,
-                );
+                self.extend_prompt(&mut seq, prompt, policy, mark_reply);
                 return (seq, reused, None);
             }
             old => old,
@@ -368,7 +385,10 @@ impl<'a> VulkanBackend<'a> {
                     model: self.model,
                     spare: Cell::new(old.map(|s| s.state)),
                 };
-                let p = warm.prefill_on(&runner, head);
+                let mut p = warm.prefill_on(&runner, head);
+                if mark_reply {
+                    runner.mark(&mut p.state);
+                }
                 let keep = (p.hit < head.len()).then(|| Keep {
                     tokens: head.to_vec(),
                     state: device(self.gpu.host_state(self.model, &p.state)),
@@ -388,15 +408,35 @@ impl<'a> VulkanBackend<'a> {
                 (seq, 0, None)
             }
         };
-        sequence::extend(
-            &self.gpu,
-            &mut self.decoder,
-            policy,
-            &mut seq,
-            prompt,
-            chunk,
-        );
+        self.extend_prompt(&mut seq, prompt, policy, mark_reply);
         (seq, reused, keep)
+    }
+
+    fn extend_prompt(
+        &mut self,
+        seq: &mut Sequence<VulkanState>,
+        prompt: &[u32],
+        policy: &mut impl Policy<VulkanModel<'a>>,
+        mark_reply: bool,
+    ) {
+        let chunk = self.prefill_chunk();
+        let head = sequence::ahead_end(0, prompt.len(), PREFILL_CHUNK);
+        let start = seq.tokens.len();
+        if mark_reply && head > 0 && start <= head {
+            for batch in prompt[start..head].chunks(chunk) {
+                self.decoder.feed(&self.gpu, &mut seq.state, batch);
+            }
+            seq.tokens.extend_from_slice(&prompt[start..head]);
+            // Leave a checkpoint before the last prompt batch, which can
+            // contain template tokens that change between conversation turns.
+            let runner = VulkanRunner {
+                gpu: &self.gpu,
+                model: self.model,
+                spare: Cell::new(None),
+            };
+            runner.mark_prefix(&mut seq.state);
+        }
+        sequence::extend(&self.gpu, &mut self.decoder, policy, seq, prompt, chunk);
     }
 }
 
@@ -416,7 +456,9 @@ impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
         _profile: Option<&mut BackendProfile>,
     ) -> Timings {
         let start = Instant::now();
-        let (mut seq, cached_tokens, keep) = self.prefill(prompt, policy);
+        let matrix = self.gpu.matrix();
+        let mark_reply = matrix && job.max_tokens > 1 && self.draft_grid.is_some();
+        let (mut seq, cached_tokens, keep) = self.prefill(prompt, policy, mark_reply);
         let prefill = start.elapsed();
 
         let start = Instant::now();
@@ -425,8 +467,8 @@ impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
         if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
             let _ = warm.insert_owned(k.tokens, k.state, k.logits);
         }
-        // the token chosen last is never run
-        self.replied = seq.tokens.len() > prompt.len();
+        // The token chosen last is never run.
+        self.reply_start = (matrix && seq.tokens.len() > prompt.len()).then_some(prompt.len());
         self.cached = Some(seq);
         // where an offloaded model's time went, beside the run's summary
         if let Some(report) = self.gpu.expert_report() {
@@ -470,6 +512,7 @@ impl Backend for VulkanBackend<'_> {
     fn reuses(&self, prompt: &[u32]) -> usize {
         self.exact_prefix(prompt)
             .filter(|&len| len < prompt.len())
+            .or_else(|| self.reply_prefix(prompt))
             .or_else(|| self.draft_cut(prompt))
             .unwrap_or(0)
     }

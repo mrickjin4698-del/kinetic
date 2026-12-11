@@ -1147,6 +1147,38 @@ and prepared 5,632 tokens. An unrelated request arrived during the read,
 entered the slot with less than 1 ms of queue time and returned the
 expected text. The long request then reused those 5,632 tokens.
 
+### Vulkan resident continuations
+
+The matrix path can reuse the resident prompt after a reply. On models
+with recurrent or windowed layers, it saves a checkpoint before the
+final prompt batch. The next request restores the matching prefix and
+prefills the remaining tokens, including any part of the reply that the
+chat template includes in the history.
+
+The comparison against `3330727` used Qwen3.5-4B Q8_0 on one slot of an
+RTX 5070 Ti Laptop GPU with cooperative matrices, with Zero Wait and
+RAD-1 disabled. Each build was measured on four fresh servers with Warm
+Start disabled and two with Warm Start enabled. A 4,059-token Responses
+request generated seven tokens. Its next turn, sent with
+`previous_response_id`, took 4,079 input tokens.
+
+| Warm Start | Measurement | Before | After |
+|:---|:---|---:|---:|
+| Disabled | Parent prefill, median (ms) | 1,222.2 | 1,250.1 |
+| Disabled | Continuation tokens reused | 0 | 3,840 |
+| Disabled | Continuation prefill, median (ms) | 1,211.0 | 85.0 |
+| Disabled | Continuation first text, median (ms) | 1,233.1 | 113.0 |
+| Enabled | Continuation tokens reused | 3,840 | 3,840 |
+| Enabled | Continuation prefill, median (ms) | 102.3 | 81.8 |
+| Enabled | Continuation first text, median (ms) | 127.5 | 104.2 |
+
+The real-model test compares greedy output, seeded output, and the bits
+of sampled token log probabilities against a cold prefill. The Responses
+checks also cover a drafted continuation, a change to the instructions,
+and a repeated prompt. The same Vulkan build passed 18 stored Responses
+checks, including history recovery and tool continuations after a server
+restart.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

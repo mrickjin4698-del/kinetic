@@ -226,6 +226,15 @@ fn device<T>(r: R<T>) -> T {
     r.unwrap_or_else(|e| panic!("Vulkan: {e}"))
 }
 
+impl VulkanRunner<'_, '_> {
+    /// Keeps a mark at the current prompt prefix, dropping earlier marks
+    /// from this device sequence. Snapshots already saved keep their marks.
+    pub fn mark_prefix(&self, state: &mut VulkanState) {
+        self.mark(state);
+        state.marks.retain(|mark| mark.pos == state.pos);
+    }
+}
+
 /// Panics on device failures, as [`Target`](crate::speculative::Target) does.
 impl Runner for VulkanRunner<'_, '_> {
     type State = VulkanState;
