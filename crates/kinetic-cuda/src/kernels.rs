@@ -143,7 +143,7 @@ impl Kernels {
         // them both run in f32, and attention to heads of 64 MAX_BATCH tokens
         // at a time.
         let tensor_cores = info.tensor_cores();
-        let gemm = gemm_functions(&module, tensor_cores)?;
+        let gemm = gemm_functions(&module, &info)?;
         // The binary that runs is for sm_60 or sm_70.
         let half = !tensor_cores
             && gemm

@@ -5,28 +5,35 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kinetic_cuda::MAX_BATCH;
-use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, PREFILL_GRID};
+use kinetic_models::cuda::{
+    CudaModel, CudaPrefixMark, CudaRunner, CudaState, Placement, PREFILL_GRID,
+};
 use kinetic_models::speculative::{Decoder, Ensemble, Policy};
 use kinetic_models::warm::{DraftCache, DraftRead, PrefillProfile, Runner, Warm};
 use kinetic_models::{LoadError, Model, Seat, State};
 
-use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
+use crate::backend::{image_inputs_in, Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::cpu::CpuBackend;
 use crate::drafter::{self, Source};
 use crate::sequence::{self, DraftProgress, DraftRevision, Run, Sequence};
+use crate::visual_prefix::{Plan, VisualPrefix};
+use crate::ImageKey;
 
 /// Runs a model on the first CUDA device with the guarantees of
 /// [`CpuBackend`]: speculative decoding that changes no token, greedy or
 /// seeded, reuse of the last sequence when a prompt extends it and, with a
 /// [`Warm`] cache, warm starts that give exactly the output of a cold run.
-/// Prompts with images run on the CPU, since the device takes only token
-/// ids. Backends made with [`CudaBackend::slot`] share the device and its
+/// Image prompts run on the device when all layers fit there. Backends made
+/// with [`CudaBackend::slot`] share the device and its
 /// weights, run requests at once and share passes over the weights.
 pub struct CudaBackend<'a> {
     gpu: Arc<CudaModel<'a>>,
     model: &'a Model<'a>,
     decoder: Decoder<Ensemble<Source<CudaModel<'a>>>>,
     cached: Option<Sequence<CudaState>>,
+    visual: Option<CudaVisualPrefix>,
+    /// Fixed by model placement before its slots begin sharing the device.
+    takes_images: bool,
     ahead: Option<DraftProgress>,
     /// Where the reply that ends `cached` starts to hold the sums of decode
     /// steps, while it does: a point on the grid that the state is exact
@@ -37,6 +44,11 @@ pub struct CudaBackend<'a> {
     device: String,
     /// Most draft tokens per step when the device runs only this request.
     max_draft: usize,
+}
+
+struct CudaVisualPrefix {
+    prefix: VisualPrefix,
+    marks: Vec<CudaPrefixMark>,
 }
 
 /// A prompt's state to keep in the warm cache once the reply is out.
@@ -60,6 +72,8 @@ unsafe impl Send for CudaBackend<'_> {}
 /// Device memory a slot must leave free; every buffer is made up front, so
 /// this only covers recorded passes and the driver.
 const SLOT_RESERVE: usize = 256 << 20;
+/// Resident image checkpoints per slot, above the model's device reserve.
+const VISUAL_MARK_BYTES: usize = 128 << 20;
 
 fn cuda_error(e: kinetic_cuda::Error) -> LoadError {
     LoadError(format!("CUDA: {e}"))
@@ -126,6 +140,8 @@ impl<'a> CudaBackend<'a> {
                 state,
                 tokens: Vec::new(),
             }),
+            visual: None,
+            takes_images: gpu.takes_images(),
             ahead: None,
             unsettled: None,
             warm: None,
@@ -200,6 +216,8 @@ impl<'a> CudaBackend<'a> {
                 state,
                 tokens: Vec::new(),
             }),
+            visual: None,
+            takes_images: self.takes_images,
             warm: self.warm.clone(),
             cpu: match self.max_draft {
                 0 => CpuBackend::new(self.model).without_drafts(),
@@ -228,6 +246,7 @@ impl<'a> CudaBackend<'a> {
         mut profile: Option<&mut BackendProfile>,
         seat: &Seat<'_>,
     ) -> (Sequence<CudaState>, usize, Option<Keep>) {
+        self.clear_visual();
         if let Some(p) = profile.as_deref_mut() {
             p.resident_prefix_tokens = Some(
                 self.cached
@@ -469,29 +488,90 @@ impl<'a> CudaBackend<'a> {
         self.decoder.reset(&*self.gpu);
     }
 
-    /// A new sequence run up to the end of `prompt` with the token after it
-    /// chosen, with image rows in place of their placeholder tokens.
+    fn clear_visual(&mut self) {
+        if self.visual.take().is_some() {
+            if let Some(seq) = self.cached.as_mut() {
+                device(self.gpu.reset_state(&mut seq.state));
+                seq.tokens.clear();
+            }
+            self.decoder.reset(&*self.gpu);
+        }
+    }
+
+    /// Prefills a text and image sequence from a matched image boundary.
     fn prefill_images(
         &mut self,
         prompt: &[u32],
         images: &[PromptImage],
+        keys: &[ImageKey],
         policy: &mut impl Policy<CudaModel<'a>>,
-    ) -> Sequence<CudaState> {
+        profile: Option<&mut BackendProfile>,
+    ) -> (Sequence<CudaState>, usize) {
         self.decoder.reset(&*self.gpu);
+        self.ahead = None;
         self.unsettled = None;
+        let visual = self.visual.take().filter(|_| !keys.is_empty());
+        let plan = visual
+            .as_ref()
+            .zip(self.cached.as_ref())
+            .map_or_else(Plan::default, |(visual, seq)| {
+                visual.prefix.plan(&seq.tokens, prompt, keys)
+            });
+        let mut marks = visual.map_or_else(Vec::new, |visual| visual.marks);
         let old = self.cached.take().map(|s| s.state);
-        let mut state = self.empty_state(old);
+        let mut state = match old {
+            Some(mut state) if plan.reuse > 0 => {
+                if let Some(mark) = marks.iter().find(|mark| mark.position() == plan.reuse) {
+                    device(self.gpu.restore_prefix_mark(&mut state, mark));
+                } else {
+                    let at = device(self.gpu.truncate(self.model, &mut state, plan.reuse));
+                    assert_eq!(at, plan.reuse);
+                }
+                state
+            }
+            old => {
+                marks.clear();
+                self.empty_state(old)
+            }
+        };
+        state.retain_marks(&plan.checkpoints);
+        marks.retain(|mark| {
+            mark.position() <= plan.reuse && plan.checkpoints.contains(&mark.position())
+        });
+        let mut bytes = marks.iter().map(CudaPrefixMark::size_bytes).sum();
         let last = prompt.len() - 1;
-        device(
-            self.gpu
-                .run_inputs(&mut state, &image_inputs(prompt, images)),
-        );
+        {
+            let runner = self.runner(None);
+            for (range, save) in plan.suffix(last) {
+                device(
+                    self.gpu
+                        .run_inputs(&mut state, &image_inputs_in(prompt, images, range)),
+                );
+                if save {
+                    let limit = VISUAL_MARK_BYTES.saturating_sub(bytes);
+                    if let Some(mark) = device(self.gpu.try_mark_prefix(&state, limit)) {
+                        bytes += mark.size_bytes();
+                        marks.push(mark);
+                    } else {
+                        runner.mark(&mut state);
+                    }
+                }
+            }
+        }
         self.decoder
             .prefill(&*self.gpu, policy, &mut state, prompt, last);
-        Sequence {
-            state,
-            tokens: prompt.to_vec(),
-        }
+        plan.report(profile);
+        self.visual = (!keys.is_empty()).then(|| CudaVisualPrefix {
+            prefix: VisualPrefix::new(keys, plan.checkpoints),
+            marks,
+        });
+        (
+            Sequence {
+                state,
+                tokens: prompt.to_vec(),
+            },
+            plan.reuse,
+        )
     }
 
     /// An empty state, in the buffers of `old` when there is one.
@@ -602,6 +682,7 @@ impl<'a> CudaBackend<'a> {
     ) -> Result<usize, DraftRead> {
         let gpu = Arc::clone(&self.gpu);
         let seat = gpu.seat();
+        self.clear_visual();
         self.settle_for(prompt);
         let rewound = self.rewind(prompt);
         let fresh = self.warm.is_some();
@@ -674,6 +755,7 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         &mut self,
         prompt: &[u32],
         job: &Job,
+        images: &[ImageKey],
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
         mut profile: Option<&mut BackendProfile>,
@@ -692,10 +774,12 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
 
         let start = Instant::now();
-        let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
+        let visual_prompt = !images.is_empty() || !job.images.is_empty();
+        let (mut seq, cached_tokens, keep) = if !visual_prompt {
             self.prefill(prompt, policy, profile, &seat)
         } else {
-            (self.prefill_images(prompt, job.images, policy), 0, None)
+            let (seq, reused) = self.prefill_images(prompt, job.images, images, policy, profile);
+            (seq, reused, None)
         };
         let prefill = start.elapsed();
 
@@ -705,12 +789,11 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
                 seat.away(|| emit(t))
             });
         let decode = start.elapsed();
-        // placeholder tokens do not tell images apart
-        self.cached = job.images.is_empty().then_some(seq);
+        self.cached = (!visual_prompt || self.visual.is_some()).then_some(seq);
         // settled when a request goes on from it, which spares the others,
         // or while the backend is idle
         let mark = (prompt.len() - 1) / PREFILL_GRID * PREFILL_GRID;
-        self.unsettled = self.cached.is_some().then_some(mark);
+        self.unsettled = (!visual_prompt).then_some(mark);
         self.ahead = None;
         // Queuing a host snapshot can wait for the disk writer.
         drop(seat);
@@ -732,17 +815,18 @@ impl CudaBackend<'_> {
         &mut self,
         prompt: &[u32],
         job: &Job,
+        images: &[ImageKey],
         emit: &mut dyn FnMut(&[u32]) -> bool,
-        mut profile: Option<&mut BackendProfile>,
+        profile: Option<&mut BackendProfile>,
     ) -> Timings {
-        if let Some(p) = profile.as_deref_mut().filter(|_| !job.images.is_empty()) {
-            p.cache_source = Some("uncached");
-            p.cache_miss = Some("image_prompt");
-        }
-        if !job.images.is_empty() && !self.gpu.takes_images() {
+        if !job.images.is_empty() && !self.takes_images {
+            if let Some(profile) = profile {
+                profile.cache_source = Some("uncached");
+                profile.cache_miss = Some("image_prompt");
+            }
             return self.cpu.generate(prompt, job, emit);
         }
-        sequence::generate(self, prompt, job, emit, profile)
+        sequence::generate(self, prompt, job, images, emit, profile)
     }
 }
 
@@ -753,7 +837,7 @@ impl Backend for CudaBackend<'_> {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
-        self.generate_inner(prompt, job, emit, None)
+        self.generate_inner(prompt, job, &[], emit, None)
     }
 
     fn generate_profiled(
@@ -763,7 +847,18 @@ impl Backend for CudaBackend<'_> {
         emit: &mut dyn FnMut(&[u32]) -> bool,
         profile: &mut BackendProfile,
     ) -> Timings {
-        self.generate_inner(prompt, job, emit, Some(profile))
+        self.generate_inner(prompt, job, &[], emit, Some(profile))
+    }
+
+    fn generate_prepared(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        images: &[ImageKey],
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+        profile: Option<&mut BackendProfile>,
+    ) -> Timings {
+        self.generate_inner(prompt, job, images, emit, profile)
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {
@@ -776,6 +871,9 @@ impl Backend for CudaBackend<'_> {
     }
 
     fn reuses(&self, prompt: &[u32]) -> usize {
+        if self.visual.is_some() {
+            return 0;
+        }
         let tokens = self.settled_tokens();
         if prompt.len() > tokens.len() && prompt.starts_with(tokens) {
             return tokens.len();
@@ -784,6 +882,18 @@ impl Backend for CudaBackend<'_> {
         self.cached
             .as_ref()
             .map_or(0, |seq| self.cut_point(seq, prompt, most))
+    }
+
+    fn reuses_image_prefix(&self, prompt: &[u32], images: &[ImageKey]) -> usize {
+        if !self.takes_images {
+            return 0;
+        }
+        self.visual
+            .as_ref()
+            .zip(self.cached.as_ref())
+            .map_or(0, |(visual, seq)| {
+                visual.prefix.reuses(&seq.tokens, prompt, images)
+            })
     }
 
     fn run_ahead(&mut self, prompt: &[u32]) -> usize {

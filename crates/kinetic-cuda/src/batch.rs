@@ -70,11 +70,27 @@ impl Batch {
     /// its (time, row, column) rotary position, on `stream`. Needs
     /// [`Batch::use_grid`].
     pub fn set_grid(&mut self, pos: usize, grid: &[[u32; 3]], stream: &Stream) -> Result<()> {
+        self.set_with_grid(pos, &vec![0; grid.len()], grid, stream)
+    }
+
+    /// Queues tokens with explicit rotary positions for a mixed input batch.
+    /// Image embeddings can replace any of these tokens' embedding rows.
+    pub fn set_with_grid(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        grid: &[[u32; 3]],
+        stream: &Stream,
+    ) -> Result<()> {
         if self.grid_shift.is_none() {
             return Err(Error::Shape("grid positions in a plain batch".into()));
         }
-        let ids = vec![0; grid.len()];
-        self.fill(pos, &ids, grid.iter().copied(), stream)
+        if tokens.len() != grid.len() {
+            return Err(Error::Shape(
+                "a batch needs one grid position per token".into(),
+            ));
+        }
+        self.fill(pos, tokens, grid.iter().copied(), stream)
     }
 
     fn fill(

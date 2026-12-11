@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use kinetic_quant::TensorType;
 
+use crate::device::DeviceInfo;
 use crate::error::{Error, Result};
 use crate::gemv::{weight_index, Act, DeviceMatrix, GemvInput, MAX_BATCH, WEIGHT_TYPES};
 use crate::kernels::{arg, Kernels};
@@ -34,6 +35,13 @@ const QUANT_TILES: [Tile; 3] = [
         shared: 90_112,
     },
 ];
+/// Intermediate tile for Q4_K and Q6_K with 65 to 96 inputs on SM120.
+const QUANT_TILE_96: Tile = Tile {
+    rows: 64,
+    inputs: 96,
+    threads: 256,
+    shared: 56_320,
+};
 /// f16 weights on tensor cores; must match GEMMH_* in gemm_float.cuh.
 const HALF_TILES: [Tile; 1] = [Tile {
     rows: 64,
@@ -137,10 +145,8 @@ fn tiles(ty: TensorType, tensor_cores: bool, half: bool) -> &'static [Tile] {
 /// (Turing), so those batches run as GEMVs. With `tensor_cores` they are
 /// gemm.cuh's and gemm_float.cuh's; without, gemm_pascal.cuh's narrow and
 /// wide kernels of the quantized types.
-pub(crate) fn gemm_functions(
-    module: &Rc<Module>,
-    tensor_cores: bool,
-) -> Result<Vec<Vec<Function>>> {
+pub(crate) fn gemm_functions(module: &Rc<Module>, info: &DeviceInfo) -> Result<Vec<Vec<Function>>> {
+    let tensor_cores = info.tensor_cores();
     WEIGHT_TYPES
         .iter()
         .map(|&ty| {
@@ -173,6 +179,13 @@ pub(crate) fn gemm_functions(
                 }
                 fs.push(f);
             }
+            if info.compute_capability == (12, 0) && matches!(ty, TensorType::Q4K | TensorType::Q6K)
+            {
+                let f = module.function(&CString::new(format!("{name}_96")).expect("no NUL"))?;
+                if f.allow_shared(QUANT_TILE_96.shared).is_ok() {
+                    fs.push(f);
+                }
+            }
             Ok(fs)
         })
         .collect()
@@ -204,7 +217,7 @@ impl Kernels {
         y: &mut DeviceBuffer<f32>,
         stream: &Stream,
     ) -> Result<bool> {
-        let Some((kernel, tile)) = self.gemm_kernel(w, inputs.len()) else {
+        let Some((kernel, tile)) = self.gemm_kernel(w, inputs.len(), false) else {
             return Ok(false);
         };
         if self.half
@@ -276,7 +289,7 @@ impl Kernels {
             )));
         }
         out.check_rows(inputs.len())?;
-        let (kernel, tile) = match self.gemm_kernel(gate, inputs.len()) {
+        let (kernel, tile) = match self.gemm_kernel(gate, inputs.len(), true) {
             Some(k)
                 if inputs.len() > MAX_BATCH
                     && up.ty() == gate.ty()
@@ -302,15 +315,31 @@ impl Kernels {
     }
 
     /// The kernel for `n` inputs of `w` and its tile, none while
-    /// [`Kernels::set_exact_rows`] is on: the narrowest that
-    /// takes them all, or the widest; without tensor cores, the wide tile
-    /// where its blocks fill every multiprocessor, one each, unless the
-    /// products run in f16 pairs.
-    fn gemm_kernel(&self, w: &DeviceMatrix, n: usize) -> Option<(&Function, &'static Tile)> {
+    /// [`Kernels::set_exact_rows`] is on. Uses the tuned geometry where
+    /// present, otherwise the narrowest tile that takes all inputs or the
+    /// widest. Without tensor cores, uses the wide tile where its blocks
+    /// fill every multiprocessor, unless the products run in f16 pairs.
+    fn gemm_kernel(
+        &self,
+        w: &DeviceMatrix,
+        n: usize,
+        gated: bool,
+    ) -> Option<(&Function, &'static Tile)> {
         // Formats without a tiled kernel run their prompts through the GEMV.
         let i = weight_index(w.ty())?;
         if !w.cols().is_multiple_of(STAGE) || self.exact_rows.get() {
             return None;
+        }
+        let kernels = self.gemm.get(i)?;
+        if let Some(medium) = kernels
+            .get(QUANT_TILES.len())
+            .filter(|_| !gated && w.cols() >= w.rows())
+        {
+            match n {
+                65..=96 => return Some((medium, &QUANT_TILE_96)),
+                128 | 192 => return Some((&kernels[1], &QUANT_TILES[1])),
+                _ => {}
+            }
         }
         let tiles = tiles(w.ty(), self.tensor_cores, self.half);
         let k = if self.tensor_cores {
@@ -326,7 +355,7 @@ impl Kernels {
             // block per multiprocessor, too few warps to hide the latency
             usize::from(!self.half && blocks >= self.multiprocessors)
         };
-        Some((self.gemm.get(i)?.get(k)?, &tiles[k]))
+        Some((kernels.get(k)?, &tiles[k]))
     }
 
     /// Blocks along the inputs and the rows; a gated product's block covers

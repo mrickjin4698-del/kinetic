@@ -184,7 +184,9 @@ impl CudaModel<'_> {
             let bufs = layer.mixer.save(gpu, ls, state.pos)?;
             snapshot.push(host.mixer.state_from_buffers(bufs));
         }
-        Ok(State::from_layers(state.pos, snapshot, state.marks.clone()))
+        let mut host = State::from_layers(state.pos, snapshot, state.marks.clone());
+        host.image_shifts.clone_from(&state.image_shifts);
+        Ok(host)
     }
 
     /// A new device state holding `state`, the host form of one this model
@@ -205,6 +207,8 @@ impl CudaModel<'_> {
             return self.reset_state(dev);
         }
         dev.pos = state.pos;
+        dev.image_shifts.clone_from(&state.image_shifts);
+        dev.work.batch.set_grid_shift(state.rope_shift());
         dev.checkpoint = None;
         dev.work.front = state.layers[..self.front].to_vec();
         for ((gpu, layer, ls), hs) in self
@@ -225,6 +229,7 @@ impl CudaModel<'_> {
             return Ok(());
         }
         dev.pos = 0;
+        dev.image_shifts.clear();
         dev.checkpoint = None;
         dev.forget_marks();
         dev.work.batch.set_grid_shift(0);
@@ -274,8 +279,7 @@ impl CudaModel<'_> {
                 layer.mixer.load(gpu, ls, to, &s.buffers())?;
             }
         }
-        state.marks.retain(|m| m.pos <= to);
-        state.pos = to;
+        state.cut_metadata(to);
         Ok(to)
     }
 
@@ -308,6 +312,16 @@ impl CudaModel<'_> {
         });
         state.mark_is_live = state.checkpoint.is_none();
         Ok(())
+    }
+}
+
+impl CudaState {
+    pub(super) fn cut_metadata(&mut self, to: usize) {
+        self.marks.retain(|m| m.pos <= to);
+        self.image_shifts.retain(|&(end, _)| end <= to);
+        let shift = self.image_shifts.last().map_or(0, |&(_, shift)| shift);
+        self.work.batch.set_grid_shift(shift);
+        self.pos = to;
     }
 }
 

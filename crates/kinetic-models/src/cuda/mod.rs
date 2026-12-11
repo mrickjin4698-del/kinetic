@@ -34,6 +34,7 @@ mod pass;
 mod per_layer;
 #[cfg(test)]
 mod pieces;
+mod prefix;
 mod relative;
 mod scratch;
 mod short_conv;
@@ -71,6 +72,7 @@ pub use experts::{Plan, PoolPlan, Stats};
 pub use host::CudaRunner;
 pub use lanes::{Ran, Run};
 pub use mtp::CudaMtpState;
+pub use prefix::CudaPrefixMark;
 pub use split::Placement;
 
 /// Most tokens one prefill pass runs on GPUs with tensor cores; a state
@@ -262,6 +264,8 @@ enum Embeddings {
 /// A sequence's caches and buffers on the device.
 pub struct CudaState {
     pos: usize,
+    /// The cumulative rotary shift after each completed image grid.
+    image_shifts: Vec<(usize, usize)>,
     checkpoint: Option<usize>,
     work: Work,
     /// The recorded one-token step, made on first use.
@@ -289,6 +293,12 @@ impl CudaState {
     pub fn forget_marks(&mut self) {
         self.marks.clear();
         self.mark_is_live = false;
+    }
+
+    /// Keeps only the checkpoints at `positions`.
+    pub fn retain_marks(&mut self, positions: &[usize]) {
+        self.marks.retain(|mark| positions.contains(&mark.pos));
+        self.mark_is_live &= self.marks.last().is_some_and(|mark| mark.pos == self.pos);
     }
 }
 
@@ -698,6 +708,7 @@ impl<'m> CudaModel<'m> {
         work.front = self.new_front();
         Ok(CudaState {
             pos: 0,
+            image_shifts: Vec::new(),
             checkpoint: None,
             work,
             step: None,
@@ -944,8 +955,7 @@ impl<'m> CudaModel<'m> {
         state: &mut CudaState,
         tokens: &[u32],
     ) -> kinetic_cuda::Result<bool> {
-        if tokens.len() <= MAX_BATCH
-            || self.front != 0
+        if self.front != 0
             || !self.shards.is_empty()
             || self.offload.is_some()
             || state.checkpoint.is_some()
@@ -953,17 +963,27 @@ impl<'m> CudaModel<'m> {
             return Ok(false);
         }
         self.check_forward(state, tokens)?;
-        state.mark_is_live = false;
         self.with_prefill_work(state, tokens.len(), |state| {
             for chunk in batches(tokens, state.pos, true, self.batch_rows()) {
-                state.work.batch.set(state.pos, chunk, &self.gpu.stream)?;
-                self.embed(&mut state.work, chunk)?;
-                self.queue_main(&mut state.work, Flow::Commit, true)?;
+                self.queue_prompt_tokens(state, chunk)?;
                 self.gpu.stream.synchronize()?;
-                state.pos += chunk.len();
             }
             Ok(true)
         })
+    }
+
+    /// Queues a prepared text chunk on a single GPU, keeping only its state.
+    fn queue_prompt_tokens(
+        &self,
+        state: &mut CudaState,
+        tokens: &[u32],
+    ) -> kinetic_cuda::Result<()> {
+        state.mark_is_live = false;
+        state.work.batch.set(state.pos, tokens, &self.gpu.stream)?;
+        self.embed(&mut state.work, tokens)?;
+        self.queue_main(&mut state.work, Flow::Commit, true)?;
+        state.pos += tokens.len();
+        Ok(())
     }
 
     fn check_forward(

@@ -18,6 +18,7 @@ mod drafter;
 mod embeddings;
 mod engine;
 mod http;
+mod image_cache;
 mod llama;
 mod logprobs;
 mod metrics;
@@ -33,10 +34,12 @@ mod template;
 mod text;
 mod tool_calls;
 mod tool_grammar;
+#[cfg(any(test, feature = "cuda", feature = "vulkan"))]
+mod visual_prefix;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
-pub use backend::{Backend, BackendProfile, Job, PromptImage, Timings};
+pub use backend::{Backend, BackendProfile, ImageKey, Job, PromptImage, Timings};
 pub use cpu::CpuBackend;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaBackend;

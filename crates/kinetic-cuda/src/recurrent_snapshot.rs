@@ -43,12 +43,6 @@ pub(crate) fn load_past(
     // The single-token kernels also read positions before the start from
     // the end of the ring. Overwrite those rows with zeros on reused rings.
     let before = width.saturating_sub(pos);
-    let end = pos % slots.max(1);
-    let first = if end >= width {
-        end - width
-    } else {
-        slots - (width - end)
-    };
     let mut rows = vec![0.0; past.len()];
     for (i, row) in rows
         .chunks_exact_mut(channels.max(1))
@@ -59,10 +53,26 @@ pub(crate) fn load_past(
             *x = past[ch * width + i];
         }
     }
-    for (slot, host) in row_spans(slots, channels, first, width) {
+    for (slot, host) in past_spans(slots, channels, width, pos) {
         ring.copy_range_from(slot, &rows[host])?;
     }
     Ok(())
+}
+
+/// The ring ranges for the convolution window before `pos`, in row order.
+pub(crate) fn past_spans(
+    slots: usize,
+    channels: usize,
+    width: usize,
+    pos: usize,
+) -> impl Iterator<Item = (usize, Range<usize>)> {
+    let end = pos % slots.max(1);
+    let first = if end >= width {
+        end - width
+    } else {
+        slots - (width - end)
+    };
+    row_spans(slots, channels, first, width)
 }
 
 fn row_spans(

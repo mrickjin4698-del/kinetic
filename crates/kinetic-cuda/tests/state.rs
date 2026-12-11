@@ -41,6 +41,41 @@ fn await_flag(what: &str, flag: &AtomicBool) {
 }
 
 #[test]
+fn delta_device_snapshot_restores_wrapped_history() {
+    let Some(gpu) = gpu() else { return };
+    let shape = DeltaShape {
+        n_k_heads: 2,
+        n_v_heads: 4,
+        head_k_dim: 128,
+        head_v_dim: 128,
+        conv_taps: 4,
+        eps: 1e-6,
+    };
+    let mut state = DeltaState::new(&gpu.ctx, &gpu.stream, &shape, MAX_BATCH).unwrap();
+    let mut host = state.save().unwrap();
+    for (i, value) in host.ring.iter_mut().chain(&mut host.state).enumerate() {
+        *value = -(i as f32) * 0.25;
+    }
+    let at = 17;
+    let mut snapshot = DeviceBuffer::new(&gpu.ctx, at + state.device_snapshot_len()).unwrap();
+    for pos in [1, state.ring_rows() - 1, state.ring_rows() + 1] {
+        state.load(&host).unwrap();
+        let expected = state.save_snapshot(pos).unwrap();
+        state
+            .save_device_snapshot(pos, &mut snapshot, at, &gpu.stream)
+            .unwrap();
+        state.clear(&gpu.stream).unwrap();
+        state
+            .load_device_snapshot(pos, &snapshot, at, &gpu.stream)
+            .unwrap();
+        let actual = state.save_snapshot(pos).unwrap();
+        let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(bits(actual.0), bits(expected.0));
+        assert_eq!(bits(actual.1), bits(expected.1));
+    }
+}
+
+#[test]
 fn state_builds_while_another_thread_records() {
     let Some(gpu) = gpu() else { return };
     let shape = DeltaShape {

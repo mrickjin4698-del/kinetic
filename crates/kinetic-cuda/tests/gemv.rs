@@ -190,6 +190,50 @@ fn large_batches_match_reference() {
     check_large_batch(TensorType::PQ2_0, 100, 5 * 256, 20);
 }
 
+#[test]
+fn quantized_prompt_tiles_agree_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.kernels.tensor_cores() {
+        return;
+    }
+    let (rows, cols, n) = (100, 5 * 256, 256);
+    for ty in [TensorType::Q4K, TensorType::Q6K] {
+        let mut rng = Lcg(ty as u64 + 200);
+        let weights = random_matrix(ty, rows, cols, &mut rng);
+        let matrix = Matrix::new(ty, &weights, rows, cols);
+        let w = DeviceMatrix::upload(&gpu.ctx, &matrix).unwrap();
+        let values: Vec<f32> = (0..n * cols).map(|_| rng.f32() * 3.0).collect();
+        let mut input = GemvInput::batch(&gpu.ctx, cols, n).unwrap();
+        input.upload(&gpu.kernels, &values, &gpu.stream).unwrap();
+        let product = |first, count| {
+            let mut out = DeviceBuffer::new(&gpu.ctx, count * rows).unwrap();
+            gpu.kernels
+                .gemv_rows(
+                    &w,
+                    rows,
+                    &input,
+                    first..first + count,
+                    &mut out,
+                    &gpu.stream,
+                )
+                .unwrap();
+            out.to_vec().unwrap()
+        };
+        let wide = product(0, n);
+        for count in [65, 80, 96, 128, 192] {
+            let first = 3;
+            let reference = &wide[first * rows..][..count * rows];
+            assert!(
+                product(first, count)
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{ty} with {count} inputs"
+            );
+        }
+    }
+}
+
 /// Without tensor cores, in f16 pairs, a batch of 256 inputs or more expands
 /// its weights to f16 once and multiplies those, in pieces of the rows where
 /// the buffer is short; its outputs must have the bits of smaller batches,

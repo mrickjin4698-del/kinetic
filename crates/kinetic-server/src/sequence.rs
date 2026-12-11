@@ -5,6 +5,7 @@ use kinetic_models::speculative::{Decoder, Drafter, Greedy, Policy, Sampler, Tar
 
 use crate::backend::{BackendProfile, Job};
 use crate::constrained::Constrained;
+use crate::ImageKey;
 
 /// Prompt tokens per forward pass on the CPU; bounds the activations of
 /// long prompts. Prompts are cut at multiples of a backend's chunk, which is
@@ -53,6 +54,7 @@ pub(crate) trait Run<M: Target> {
         &mut self,
         prompt: &[u32],
         job: &Job,
+        images: &[ImageKey],
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
         profile: Option<&mut BackendProfile>,
@@ -65,6 +67,7 @@ pub(crate) fn generate<M: Target, B: Run<M>>(
     backend: &mut B,
     prompt: &[u32],
     job: &Job,
+    images: &[ImageKey],
     emit: &mut dyn FnMut(&[u32]) -> bool,
     profile: Option<&mut BackendProfile>,
 ) -> B::Output {
@@ -79,12 +82,12 @@ pub(crate) fn generate<M: Target, B: Run<M>>(
     };
     if let Some((grammar, vocab)) = job.grammar {
         let mut policy = Constrained::new(grammar, vocab, prompt.len(), (!greedy).then(sampler));
-        return backend.run(prompt, job, &mut policy, emit, profile);
+        return backend.run(prompt, job, images, &mut policy, emit, profile);
     }
     if greedy {
-        backend.run(prompt, job, &mut Greedy, emit, profile)
+        backend.run(prompt, job, images, &mut Greedy, emit, profile)
     } else {
-        backend.run(prompt, job, &mut sampler(), emit, profile)
+        backend.run(prompt, job, images, &mut sampler(), emit, profile)
     }
 }
 

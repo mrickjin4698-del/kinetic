@@ -11,10 +11,11 @@ use kinetic_models::speculative::dry_breakers;
 use kinetic_models::warm::DraftCache;
 use kinetic_models::Model;
 use kinetic_tokenizer::Tokenizer;
-use kinetic_vision::VisionEncoder;
+use kinetic_vision::{Embeddings, VisionEncoder};
 use serde_json::{Map, Value};
 
 use crate::backend::{Backend, BackendProfile, Job, PromptImage, Timings};
+use crate::image_cache::{ImageCache, ImageGrid};
 use crate::logprobs::TextLogprobs;
 use crate::metrics::{Load, Slot, Stats};
 use crate::model_info::ModelInfo;
@@ -23,7 +24,7 @@ use crate::template::ChatTemplate;
 use crate::text::{opens_thinking, Split, StopStrings, ThinkSplitter};
 use crate::tool_calls::{self, ToolCall, ToolSplitter};
 use crate::tool_grammar;
-use crate::{Logprobs, Sampling};
+use crate::{ImageKey, Logprobs, Sampling};
 
 /// Tokens that end a turn in common chat formats, besides the model's EOS.
 const END_OF_TURN: &[&str] = &[
@@ -44,6 +45,8 @@ const END_OF_TURN: &[&str] = &[
 const SETTLE_AFTER: Duration = Duration::from_millis(250);
 
 const DRAFT_END: &str = "\u{F8FF}";
+
+static NEXT_PROJECTOR: AtomicU64 = AtomicU64::new(0);
 
 /// The token chat templates write where an image goes, and the tokens the
 /// model wants around the image's rows when its template writes none.
@@ -180,10 +183,65 @@ pub struct Engine<'a> {
 
 struct Vision<'a> {
     encoder: VisionEncoder<'a>,
+    cache: ImageCache,
+    identity: u64,
     /// The token the chat template writes where an image goes.
     placeholder: u32,
     /// Tokens written before and after the image's rows.
     around: [Vec<u32>; 2],
+}
+
+struct ImageSource<'p> {
+    bytes: &'p [u8],
+    grid: ImageGrid,
+    encoded: Option<Arc<Embeddings>>,
+}
+
+impl Vision<'_> {
+    fn encode(
+        &self,
+        index: usize,
+        digest: blake3::Hash,
+        bytes: &[u8],
+    ) -> Result<Arc<Embeddings>, RequestError> {
+        self.cache
+            .get_or_encode(digest, || {
+                let picture = kinetic_vision::decode(bytes)?;
+                self.encoder.encode(&self.encoder.prepare(&picture))
+            })
+            .map_err(|e| RequestError(format!("image {}: {e}", index + 1)))
+    }
+
+    fn read_suffix(
+        &self,
+        sources: Vec<ImageSource<'_>>,
+        keys: &[ImageKey],
+        prefix: usize,
+    ) -> Result<Vec<PromptImage>, RequestError> {
+        let covered = keys.partition_point(|key| key.end <= prefix);
+        sources
+            .into_iter()
+            .zip(keys)
+            .enumerate()
+            .skip(covered)
+            .map(|(index, (source, key))| {
+                let image = match source.encoded {
+                    Some(image) => image,
+                    None => self.encode(index, key.digest, source.bytes)?,
+                };
+                if ImageGrid::from(image.as_ref()) != source.grid {
+                    return Err(RequestError(format!(
+                        "image {} changed its grid",
+                        index + 1
+                    )));
+                }
+                Ok(PromptImage {
+                    at: key.at,
+                    image: Arc::unwrap_or_clone(image),
+                })
+            })
+            .collect()
+    }
 }
 
 impl<'a> Engine<'a> {
@@ -317,7 +375,12 @@ impl<'a> Engine<'a> {
     }
 
     /// Runs `f` on a free backend, the one that reuses most of `prompt`.
-    fn on_backend<T>(&self, prompt: &[u32], f: impl FnOnce(usize, &mut dyn Backend) -> T) -> T {
+    fn on_backend<T>(
+        &self,
+        prompt: &[u32],
+        images: &[ImageKey],
+        f: impl FnOnce(usize, &mut dyn Backend) -> T,
+    ) -> T {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let mut free = self.lock_free();
         while free.is_empty() {
@@ -327,7 +390,7 @@ impl<'a> Engine<'a> {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        self.on_free(free, prompt, f)
+        self.on_free(free, prompt, images, f)
     }
 
     /// [`Engine::on_backend`] that gives way to every request: `None` once
@@ -344,7 +407,7 @@ impl<'a> Engine<'a> {
                 return None;
             }
             if !free.is_empty() {
-                return Some(self.on_free(free, prompt, f));
+                return Some(self.on_free(free, prompt, &[], f));
             }
             free = self
                 .freed
@@ -357,10 +420,11 @@ impl<'a> Engine<'a> {
         &self,
         free: MutexGuard<'_, Vec<(usize, Box<dyn Backend + 'a>)>>,
         prompt: &[u32],
+        images: &[ImageKey],
         f: impl FnOnce(usize, &mut dyn Backend) -> T,
     ) -> T {
         let best = (0..free.len())
-            .max_by_key(|&i| free[i].1.reuses(prompt))
+            .max_by_key(|&i| free[i].1.reuses_prepared(prompt, images))
             .expect("a free backend");
         self.on_free_at(free, best, f)
     }
@@ -454,6 +518,8 @@ impl<'a> Engine<'a> {
             .ok_or_else(|| RequestError("the model has no token for images".into()))?;
         self.vision = Some(Vision {
             encoder,
+            cache: ImageCache::default(),
+            identity: NEXT_PROJECTOR.fetch_add(1, Ordering::Relaxed),
             placeholder,
             around,
         });
@@ -616,7 +682,7 @@ impl<'a> Engine<'a> {
         if ids.is_empty() {
             return Err(RequestError("the prompt is empty".into()));
         }
-        let images = self.place_images(&prompt.images, &mut ids)?;
+        let (sources, keys) = self.place_images(&prompt.images, &mut ids)?;
         let room = self.context_length.saturating_sub(ids.len());
         if room == 0 {
             return Err(RequestError(format!(
@@ -669,21 +735,31 @@ impl<'a> Engine<'a> {
             })
         });
         let sampling = self.with_breakers(&request.sampling);
-        let job = Job {
-            sampling: &sampling,
-            max_tokens,
-            stop_tokens: &self.stop_tokens,
-            grammar: request.grammar.as_deref().zip(vocab),
-            images: &images,
-            logprobs,
-        };
         let mut count = 0;
         let queued = profile.as_ref().map(|_| Instant::now());
-        let timings = self.on_backend(&ids, |slot, backend| {
+        let timings = self.on_backend(&ids, &keys, |slot, backend| {
             let mut profile = profile.zip(queued);
             if let Some((p, start)) = &mut profile {
                 p.queue = start.elapsed();
             }
+            let images = if keys.is_empty() {
+                Vec::new()
+            } else {
+                let vision = self
+                    .vision
+                    .as_ref()
+                    .expect("placed images have a projector");
+                let prefix = backend.reuses_image_prefix(&ids, &keys);
+                vision.read_suffix(sources, &keys, prefix)?
+            };
+            let job = Job {
+                sampling: &sampling,
+                max_tokens,
+                stop_tokens: &self.stop_tokens,
+                grammar: request.grammar.as_deref().zip(vocab),
+                images: &images,
+                logprobs,
+            };
             self.stats
                 .start(slot, request, prompt.text.clone(), max_tokens);
             let mut emit = |tokens: &[u32]| {
@@ -712,13 +788,16 @@ impl<'a> Engine<'a> {
                 }
                 true
             };
-            let timings = match profile {
-                Some((p, _)) => backend.generate_profiled(&ids, &job, &mut emit, &mut p.backend),
-                None => backend.generate(&ids, &job, &mut emit),
-            };
+            let timings = backend.generate_prepared(
+                &ids,
+                &job,
+                &keys,
+                &mut emit,
+                profile.map(|(p, _)| &mut p.backend),
+            );
             self.stats.finish(slot, &timings);
-            timings
-        });
+            Ok::<_, RequestError>(timings)
+        })?;
         if let Some(log) = logprobs {
             log.truncate(generated - usize::from(finish == Finish::Stop && !cut));
         }
@@ -813,7 +892,7 @@ impl Engine<'_> {
                 self.context_length
             )));
         }
-        self.on_backend(tokens, |_, backend| backend.logits(tokens, all_rows))
+        self.on_backend(tokens, &[], |_, backend| backend.logits(tokens, all_rows))
             .map_err(RequestError)
     }
 
@@ -909,15 +988,15 @@ impl Engine<'_> {
         Ok(ids.len())
     }
 
-    /// Encodes `images` and widens each placeholder token in `ids` to one
-    /// per image row.
-    fn place_images(
+    /// Widens the image placeholders using the grids of verified inputs.
+    /// An image with an unknown grid is encoded once to learn it.
+    fn place_images<'p>(
         &self,
-        images: &[Vec<u8>],
+        images: &'p [Vec<u8>],
         ids: &mut Vec<u32>,
-    ) -> Result<Vec<PromptImage>, RequestError> {
+    ) -> Result<(Vec<ImageSource<'p>>, Vec<ImageKey>), RequestError> {
         if images.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let vision = self.vision.as_ref().ok_or_else(|| {
             RequestError("the model was started without an image projector (--mmproj)".into())
@@ -933,23 +1012,34 @@ impl Engine<'_> {
             )));
         }
         let mut placed = Vec::with_capacity(images.len());
+        let mut keys = Vec::with_capacity(images.len());
         let mut widened = Vec::with_capacity(ids.len());
         let mut next = 0;
-        for (&place, bytes) in places.iter().zip(images) {
-            let image = kinetic_vision::decode(bytes)
-                .and_then(|picture| vision.encoder.encode(&vision.encoder.prepare(&picture)))
-                .map_err(|e| RequestError(format!("image {}: {e}", placed.len() + 1)))?;
+        for (index, (&place, bytes)) in places.iter().zip(images).enumerate() {
+            let digest = blake3::hash(bytes);
+            let (grid, encoded) = match vision.cache.grid(digest) {
+                Some(grid) => (grid, None),
+                None => {
+                    let image = vision.encode(index, digest, bytes)?;
+                    (image.as_ref().into(), Some(image))
+                }
+            };
             widened.extend_from_slice(&ids[next..place]);
             widened.extend_from_slice(&vision.around[0]);
             let at = widened.len();
-            widened.extend(std::iter::repeat_n(vision.placeholder, image.len()));
+            widened.extend(std::iter::repeat_n(vision.placeholder, grid.len()));
+            keys.push(ImageKey::new(at, widened.len(), vision.identity, digest));
             widened.extend_from_slice(&vision.around[1]);
-            placed.push(PromptImage { at, image });
+            placed.push(ImageSource {
+                bytes,
+                grid,
+                encoded,
+            });
             next = place + 1;
         }
         widened.extend_from_slice(&ids[next..]);
         *ids = widened;
-        Ok(placed)
+        Ok((placed, keys))
     }
 }
 

@@ -11,12 +11,152 @@ use kinetic_gguf::GgufFile;
 use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, Run};
 use kinetic_models::speculative::Target;
 use kinetic_models::warm::{Runner, Warm};
+use kinetic_models::Input;
 
 const PROMPT: [u32; 12] = [1, 400, 1000, 23, 5000, 77, 901, 12, 3333, 600, 45, 2024];
 const NEXT: [u32; 6] = [300, 3000, 30, 7, 777, 90];
 
 fn bits(x: &[f32]) -> Vec<u32> {
     x.iter().map(|v| v.to_bits()).collect()
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF with a CUDA image-compatible model"]
+fn interleaved_prefill_preserves_separate_batch_logits() {
+    let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+    let file = GgufFile::open(path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let gpu = CudaModel::load(&model, 640).unwrap();
+    let image = |width: usize, height: usize, seed: usize| -> Vec<f32> {
+        (0..width * height * gpu.n_embd())
+            .map(|i| ((i * 71 + seed) % 131) as f32 / 131.0 - 0.5)
+            .collect()
+    };
+    let small = image(4, 4, 1);
+    let narrow = image(2, 3, 2);
+    let wide = image(9, 7, 3);
+    let tokens: Vec<u32> = (0..49).map(|i| (i * 17 + 1) as u32).collect();
+    let inputs = [
+        Input::Tokens(&tokens[..5]),
+        Input::Image {
+            rows: &small,
+            width: 4,
+            height: 4,
+        },
+        Input::Tokens(&tokens[5..9]),
+        Input::Image {
+            rows: &narrow,
+            width: 2,
+            height: 3,
+        },
+        Input::Image {
+            rows: &wide,
+            width: 9,
+            height: 7,
+        },
+        Input::Tokens(&tokens),
+        Input::Image {
+            rows: &narrow,
+            width: 2,
+            height: 3,
+        },
+        Input::Tokens(&tokens[..7]),
+    ];
+    let mut packed = gpu.new_state().unwrap();
+    gpu.run_inputs(&mut packed, &inputs).unwrap();
+
+    let mut separate = gpu.new_state().unwrap();
+    for input in &inputs {
+        gpu.run_inputs(&mut separate, std::slice::from_ref(input))
+            .unwrap();
+    }
+    assert_eq!(packed.len(), separate.len());
+    let expected = gpu.run(&mut separate, &NEXT, true).unwrap();
+    let actual = gpu.run(&mut packed, &NEXT, true).unwrap();
+    assert!(bits(&actual.logits) == bits(&expected.logits));
+    assert!(bits(&actual.hidden) == bits(&expected.hidden));
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF with a CUDA image-compatible model"]
+fn restore_and_truncate_preserve_image_rotary_positions() {
+    let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+    let file = GgufFile::open(path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let gpu = CudaModel::load(&model, 256).unwrap();
+    assert!(gpu.takes_images());
+    let image = |width: usize, height: usize, phase: usize| -> Vec<f32> {
+        (0..width * height * gpu.n_embd())
+            .map(|i| ((i * 67 + phase) % 127) as f32 / 127.0 - 0.5)
+            .collect()
+    };
+    let retained = image(13, 5, 1);
+    let discarded = image(9, 7, 2);
+    let replacement = image(4, 3, 3);
+    let prefix = [
+        Input::Tokens(&PROMPT[..4]),
+        Input::Image {
+            rows: &retained,
+            width: 13,
+            height: 5,
+        },
+        Input::Tokens(&PROMPT[4..]),
+    ];
+    let after = |state: &mut CudaState| {
+        gpu.run_inputs(
+            state,
+            &[Input::Image {
+                rows: &replacement,
+                width: 4,
+                height: 3,
+            }],
+        )
+        .unwrap();
+        bits(&gpu.run(state, &NEXT, false).unwrap().logits)
+    };
+    let runner = CudaRunner {
+        gpu: &gpu,
+        model: &model,
+        spare: Cell::new(None),
+    };
+    let mut state = gpu.new_state().unwrap();
+    gpu.run_inputs(&mut state, &prefix).unwrap();
+    runner.mark(&mut state);
+    let mark = state.len();
+    assert!(gpu.try_mark_prefix(&state, 0).unwrap().is_none());
+    let resident = gpu.try_mark_prefix(&state, 128 << 20).unwrap();
+    let host = gpu.host_state(&model, &state).unwrap();
+
+    gpu.run_inputs(
+        &mut state,
+        &[Input::Image {
+            rows: &discarded,
+            width: 9,
+            height: 7,
+        }],
+    )
+    .unwrap();
+    gpu.run(&mut state, &NEXT, false).unwrap();
+    assert_eq!(gpu.truncate(&model, &mut state, mark).unwrap(), mark);
+    let truncated = after(&mut state);
+    if let Some(resident) = resident {
+        eprintln!(
+            "checked a {}-byte resident image mark",
+            resident.size_bytes()
+        );
+        assert_eq!(resident.position(), mark);
+        gpu.restore_prefix_mark(&mut state, &resident).unwrap();
+        assert_eq!(state.len(), mark);
+        assert_eq!(after(&mut state), truncated);
+    }
+
+    gpu.reset_state(&mut state).unwrap();
+    gpu.run_inputs(&mut state, &prefix).unwrap();
+    let fresh = after(&mut state);
+    assert_eq!(truncated, fresh);
+
+    gpu.load_state(&mut state, &host).unwrap();
+    assert_eq!(after(&mut state), fresh);
 }
 
 /// One test, so one model on the device: capturing the decode graph on one

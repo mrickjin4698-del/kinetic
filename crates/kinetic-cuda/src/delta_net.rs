@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::batch::Batch;
@@ -7,7 +8,7 @@ use crate::gemv::{Act, GemvInput, MAX_BATCH};
 use crate::kernels::{launch_struct, Kernels};
 use crate::memory::DeviceBuffer;
 use crate::module::LaunchConfig;
-use crate::recurrent_snapshot::{load_past, save_past};
+use crate::recurrent_snapshot::{load_past, past_spans, save_past};
 use crate::stream::Stream;
 
 /// State rows per `delta_rule` block; must match the kernel.
@@ -210,6 +211,56 @@ impl DeltaState {
         let width = self.ring_len - self.max_tokens;
         load_past(&mut self.ring, self.ring_len, width, pos, past)?;
         self.state.copy_from(matrices)
+    }
+
+    /// Number of f32 values in a device snapshot.
+    pub fn device_snapshot_len(&self) -> usize {
+        self.state.len()
+            + (self.ring_len - self.max_tokens) * (self.ring.len() / self.ring_len.max(1))
+    }
+
+    /// Queues saving the recurrent matrices and convolution window at `pos`
+    /// into the device snapshot starting at `start`.
+    pub fn save_device_snapshot(
+        &self,
+        pos: usize,
+        snapshot: &mut DeviceBuffer<f32>,
+        start: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        snapshot.check_range(start, self.device_snapshot_len())?;
+        let matrices = self.state.len();
+        snapshot.copy_from_device(start, &self.state, 0..matrices, stream)?;
+        for (slot, rows) in self.device_past_spans(pos) {
+            let from = slot..slot + rows.len();
+            snapshot.copy_from_device(start + matrices + rows.start, &self.ring, from, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Queues restoring a device snapshot to the same position `pos`.
+    pub fn load_device_snapshot(
+        &mut self,
+        pos: usize,
+        snapshot: &DeviceBuffer<f32>,
+        start: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        snapshot.check_range(start, self.device_snapshot_len())?;
+        let past = start + self.state.len();
+        self.state
+            .copy_from_device(0, snapshot, start..past, stream)?;
+        for (slot, rows) in self.device_past_spans(pos) {
+            let from = past + rows.start..past + rows.end;
+            self.ring.copy_from_device(slot, snapshot, from, stream)?;
+        }
+        Ok(())
+    }
+
+    fn device_past_spans(&self, pos: usize) -> impl Iterator<Item = (usize, Range<usize>)> + use<> {
+        let width = self.ring_len - self.max_tokens;
+        let channels = self.ring.len() / self.ring_len.max(1);
+        past_spans(self.ring_len, channels, width, pos)
     }
 }
 

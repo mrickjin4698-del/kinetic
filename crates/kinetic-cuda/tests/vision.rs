@@ -11,30 +11,31 @@ use kinetic_quant::{Matrix, TensorType};
 fn matmul_matches_the_host() {
     let Some(gpu) = gpu() else { return };
     let vision = VisionKernels::load(&gpu.ctx).unwrap();
-    // neither the inputs nor the rows fill whole blocks
-    let (n, rows, k) = (150, 134, 96);
-    let mut rng = Lcg(5);
-    let w: Vec<f16> = (0..rows * k).map(|_| f16::from_f32(rng.f32())).collect();
-    let x: Vec<f32> = (0..n * k).map(|_| rng.f32() * 50.0).collect();
-    let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let dw =
-        DeviceMatrix::upload(&gpu.ctx, &Matrix::new(TensorType::F16, &bytes, rows, k)).unwrap();
-    let mut dx = GemvInput::batch(&gpu.ctx, k, n).unwrap();
-    dx.upload(&gpu.kernels, &x, &gpu.stream).unwrap();
-    let mut y = DeviceBuffer::new(&gpu.ctx, n * rows).unwrap();
-    vision
-        .matmul(&gpu.kernels, &dw, &dx, n, &mut y, &gpu.stream)
-        .unwrap();
-    gpu.stream.synchronize().unwrap();
-    let got = y.to_vec().unwrap();
-    for t in 0..n {
-        for r in 0..rows {
-            let terms = (0..k).map(|i| x[t * k + i] as f64 * w[r * k + i].to_f64());
-            let (want, size) = terms.fold((0.0, 0.0), |(s, a), v| (s + v, a + v.abs()));
-            let g = got[t * rows + r] as f64;
-            // the inputs' two f16 parts keep ~22 bits, the sums are f32
-            let bound = size * 4e-6;
-            assert!((g - want).abs() < bound, "input {t} row {r}: {g} vs {want}");
+    // Neither shape fills whole blocks, and they use different tile sizes.
+    for (n, rows, k) in [(150, 134, 96), (2561, 18, 64)] {
+        let mut rng = Lcg(5);
+        let w: Vec<f16> = (0..rows * k).map(|_| f16::from_f32(rng.f32())).collect();
+        let x: Vec<f32> = (0..n * k).map(|_| rng.f32() * 50.0).collect();
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dw =
+            DeviceMatrix::upload(&gpu.ctx, &Matrix::new(TensorType::F16, &bytes, rows, k)).unwrap();
+        let mut dx = GemvInput::batch(&gpu.ctx, k, n).unwrap();
+        dx.upload(&gpu.kernels, &x, &gpu.stream).unwrap();
+        let mut y = DeviceBuffer::new(&gpu.ctx, n * rows).unwrap();
+        vision
+            .matmul(&gpu.kernels, &dw, &dx, n, &mut y, &gpu.stream)
+            .unwrap();
+        gpu.stream.synchronize().unwrap();
+        let got = y.to_vec().unwrap();
+        for t in 0..n {
+            for r in 0..rows {
+                let terms = (0..k).map(|i| x[t * k + i] as f64 * w[r * k + i].to_f64());
+                let (want, size) = terms.fold((0.0, 0.0), |(s, a), v| (s + v, a + v.abs()));
+                let g = got[t * rows + r] as f64;
+                // the inputs' two f16 parts keep ~22 bits, the sums are f32
+                let bound = size * 4e-6;
+                assert!((g - want).abs() < bound, "input {t} row {r}: {g} vs {want}");
+            }
         }
     }
 }

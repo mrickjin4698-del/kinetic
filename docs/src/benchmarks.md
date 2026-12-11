@@ -1179,6 +1179,359 @@ and a repeated prompt. The same Vulkan build passed 18 stored Responses
 checks, including history recovery and tool continuations after a server
 restart.
 
+### Repeated image history
+
+The server keeps a bounded cache of image embeddings per loaded projector,
+following the cross-request reuse idea in [Basalt](https://github.com/jesdga95/basalt/pull/1921).
+An image matches by its encoded bytes. A rolling history reuses the old
+images and encodes the new ones.
+
+Measured on Windows with an RTX 5070 Ti, Qwen3.5-4B Q8_0, the F32 projector,
+and eight CPU threads. The server used the Vulkan backend, whose image
+requests run on the CPU. Four fresh servers alternated in before/after/
+after/before order against `e099a39`, with six measured samples per case
+per server. Each request used three distinct 224×168 PNG frames. The
+rolling case replaced one frame per request and retained the other two.
+Warm Start, Zero Wait and RAD-1 were disabled for both builds.
+
+| Request latency, median over 12 samples per build | Before (ms) | After (ms) |
+|---|---:|---:|
+| Count input tokens, three repeated frames | 1,505.1 | 15.8 |
+| Count input tokens, two retained frames and one new frame | 1,523.9 | 569.1 |
+| Stream first text, three repeated frames | 3,167.1 | 1,930.2 |
+
+The two builds returned the same token counts, greedy replies and candidate
+log probabilities. For an all-new history, the four-server run measured
+1,550.0 and 1,683.1 ms. A separate check alternated 16 matched cold requests
+between two resident CPU servers. It measured 1,399.8 and 1,422.9 ms, with a
+median paired change of +1.64%.
+
+Use `POST /v1/responses/input_tokens` with three inline images for the token
+count measurements and streamed `POST /v1/responses` with greedy generation
+for first text. Prime the repeated and rolling cases once before measuring.
+
+### Multimodal prompt prefill on the GPU
+
+Vulkan runs image embedding rows and text tokens through its prompt passes.
+Grid rotary positions continue across image and text entries, while the
+physical token positions still index the attention caches. Image embedding
+reuse applies in each build below.
+
+On the same RTX 5070 Ti, the benchmark used Qwen3.5-4B Q8_0 with the F32
+projector, eight CPU threads and three cases using 224×168 PNGs. Each
+median combines two fresh servers, five measured requests per case per
+server. Warm Start, Zero Wait and RAD-1 were disabled. CUDA used NVIDIA's
+13.3 compiler targeting `sm_120` and ran the vision projector on the GPU.
+
+| Streamed first text, median (ms) | Vulkan before | Vulkan mixed prompts | CUDA |
+|---|---:|---:|---:|
+| Three repeated frames | 1,390.0 | 166.7 | 116.7 |
+| Two retained frames and one new frame | 1,865.4 | 637.3 | 125.8 |
+| One new frame | 1,221.1 | 555.8 | 82.3 |
+
+All builds returned the same greedy text in these requests. A real-model
+Vulkan test checks that the positions following two differently shaped
+images survive decoding, state restore and rollback. The HTTP samples
+measure inference from request submission to first visible text.
+
+### CUDA encoding of new frames at a fixed cadence
+
+The Qwen3-VL projector reuses its GPU work area for successive frames of the
+same prepared size. It records the encoder kernels in a CUDA graph on the
+first reuse and launches the graph after each subsequent pixel upload.
+
+On the same RTX 5070 Ti, `/v1/responses/input_tokens` measured one new PNG
+per request at 200 ms intervals. Four fresh CUDA servers ran in
+before/after/after/before order with twenty samples per size after three
+warm-up requests. The test generated all PNGs before starting the servers.
+Each measured frame had unique bytes, so every sample encoded its image.
+
+| Source size | Before CUDA work reuse (ms) | With CUDA work and graph reuse (ms) |
+|---|---:|---:|
+| 224×168 | 31.36 | 29.39 |
+| 448×224 | 46.57 | 44.06 |
+
+Both builds returned the same input token counts. The CUDA projector test
+compares the embedding bits before and after reuse, with different pixels
+at the same size and with a change in prepared size.
+
+### Reusing a resident multimodal prefix
+
+CUDA and Vulkan can keep up to two checkpoints at image boundaries in the
+resident prompt. Each cache hit checks the text tokens, image positions,
+image bytes and the projector identity. The device restores the sequence
+to the matching boundary and processes the remaining prompt. The design
+follows Basalt's visual-prefix reuse. [Basalt PR #1912](https://github.com/jesdga95/basalt/pull/1912)
+
+The benchmark used the same RTX 5070 Ti, Qwen3.5-4B Q8_0 and F32 projector.
+Each request used eleven 224×168 PNGs. The replacement case kept ten
+images and sent a fresh final image. The follow-up case kept all eleven
+images and edited the question after them. Both cases used streaming
+`POST /v1/responses` with greedy sampling. The two builds already reused
+image embeddings. Warm Start, Zero Wait and RAD-1 were disabled.
+
+| Backend | Request | Reused tokens | First text before (ms) | First text after (ms) |
+|---|---|---:|---:|---:|
+| CUDA | New final image | 374 of 433 | 305.4 | 71.8 |
+| CUDA | Follow-up question | 409 of 435 | 299.7 | 53.9 |
+| Vulkan | New final image | 374 of 433 | 1,044.2 | 622.1 |
+| Vulkan | Follow-up question | 409 of 435 | 485.0 | 70.6 |
+
+Each median pools sixteen measured requests per build from four fresh
+processes in before/after/after/before order. Changing the size of the
+final image retained the earlier checkpoint. Replacing the first image
+or dropping it from the history produced a cold prefill. Seeded sampling
+returned the same text and log probabilities with and without a hit.
+
+Separate CUDA replays kept eight pairs of 224×168 and 112×112 PNGs and
+replaced both final images at each request. The baseline reused state
+from a checkpoint immediately before the final image. Changing the
+preceding image invalidated it. Each request decoded twenty tokens.
+Each model and build served 48 measured requests across two fresh
+processes. The 4B model used the F32 projector on CUDA. The 9B model
+used the BF16 projector on the CPU in both builds.
+
+| Model | Reused tokens | Complete response median before → after (ms) | Complete response p95 before → after (ms) |
+|---|---:|---:|---:|
+| Qwen3.5-4B Q8_0 | 444 of 537 | 580.2 → 246.5 | 602.7 → 256.7 |
+| Qwen3.5-9B Q4_K_M | 444 of 537 | 1,191.6 → 773.1 | 1,232.2 → 791.9 |
+
+The replies and input counts agreed across all runs. These measurements
+use synthetic images and include the local HTTP response, image encoding,
+prefill and decoding.
+
+### CUDA vision projection for Qwen3.5-9B
+
+The Qwen3.5-9B BF16 projector has 4,304 feed-forward channels. Adding
+sixteen zero channels at upload allows CUDA to run that layer with its
+32-element alignment. The same two-image replay used 444 cached tokens
+and twenty output tokens per request in both builds.
+
+| Device for vision encoding | Complete response median (ms) | Complete response p95 (ms) |
+|---|---:|---:|
+| CPU | 772.0 | 788.1 |
+| CUDA | 284.9 | 301.1 |
+
+Each build served 48 measured requests across two fresh processes. Input
+token counts and output token counts agreed. One of the 24 distinct
+requests changed the comma spacing of a generated list on CUDA, giving
+a shorter list at the twenty-token cap. Each device reproduced its own
+output on the repeated run. Server time outside prefill and decoding
+fell from a median of 522.9 ms to 38.4 ms.
+
+### CUDA batches for mixed image and text prompts
+
+Single-GPU CUDA prefill keeps only the model state of earlier prompt
+batches. For models with grid rotary positions it packs adjacent text
+and image rows that already used the short-batch kernels. Each row keeps
+its rotary coordinates, and each wide pass keeps its original boundaries.
+The split between short and wide batches follows the arithmetic invariance
+principle in [Basalt's batching design](https://github.com/jesdga95/basalt/blob/main/docs/architecture/continuous.md#row-classes).
+
+The two-image replay used the same RTX 5070 Ti, projectors and image sizes
+as above. Both builds reused 444 of 537 tokens and generated twenty tokens
+per request. Each result pools 48 requests per build from four fresh
+processes in before/after/after/before order. Warm Start, Zero Wait and
+RAD-1 were disabled in both builds.
+
+| Model | Prefill median before → after (ms) | Decode median before → after (ms) | Complete response p95 before → after (ms) |
+|---|---:|---:|---:|
+| Qwen3.5-4B Q8_0 | 102.1 → 84.4 | 183.5 → 182.3 | 344.0 → 329.6 |
+| Qwen3.5-9B Q4_K_M | 128.4 → 107.7 | 203.2 → 203.9 | 417.8 → 397.8 |
+
+Rebuilding the 18-image prompt with warm image embeddings reduced the
+median time to first visible text from 562.7 to 429.7 ms on 4B and from
+743.8 to 602.4 ms on 9B. Each build and model served sixteen measured
+requests across two fresh processes. The prompt used a 448×224 frame
+and a 112×112 crop for the final pair. Seeded tests matched the sampled
+tokens and candidate log probabilities after replacing, resizing or
+trimming images. The CUDA integration test compares the hidden states
+and logits bitwise between packed and separate inputs.
+
+### Visual prefix reuse after embedding eviction
+
+The server can match a prompt using the content hashes and grids of
+previously encoded images. After selecting the slot, it loads embedding
+rows only for complete images outside the reusable prefix. Embeddings
+still share the 64 MiB cache per projector. This applies the lazy loading
+idea discussed for Basalt's media cache. [Basalt issue #1919](https://github.com/jesdga95/basalt/issues/1919)
+
+The CUDA replay used Qwen3.5-9B Q4_K_M with the BF16 projector on the same
+RTX 5070 Ti. Eight observations kept a 1024×640 frame and a 320×256 crop
+each. The ninth pair changed on every measured request. The eighteen image
+embeddings together accounted for about 101 MiB of FP32 rows. Both builds
+reused 5,796 of 6,558 prompt tokens and generated twenty tokens in the
+replacement test. Warm Start, Zero Wait and RAD-1 were disabled.
+
+| Local HTTP latency, median | Before (ms) | After (ms) |
+|---|---:|---:|
+| Replace the final pair, first text | 3,077.5 | 635.9 |
+| Replace the final pair, complete response | 3,301.3 | 855.3 |
+| Same images with a new question, first text | 2,860.0 | 72.1 |
+| Count the known prompt's tokens | 2,798.7 | 14.5 |
+
+Four fresh processes ran in before/after/after/before order. Each build
+served twelve replacements and two each of the follow-up and count
+requests. In the replacement traces the median time outside model
+prefill and decoding fell from 2,761.9 to 315.7 ms. Both builds returned
+the same generated text, token counts and reused prefix lengths.
+Seeded comparisons also matched the sampled tokens and candidate log
+probabilities after resizing a tail image, changing an earlier image,
+and trimming the history. The malformed PNG check returned HTTP 400 in
+both builds.
+
+### CUDA vision workspaces for alternating image sizes
+
+The Qwen projector keeps up to two workspaces and their CUDA graphs for
+recurring image grids, with a 384 MiB cap on retained device buffers. A
+workspace over the cap is temporary. If an allocation runs out of device
+memory, the projector releases its retained workspaces and retries once.
+Basalt similarly makes room before retrying a vision workspace allocation.
+[Basalt PR #515](https://github.com/jesdga95/basalt/pull/515)
+
+The 9B projector uses a specialized FP32 attention kernel for its
+72-element heads. It reads each tile's softmax weights once across the
+three value stripes and preserves the key order of every accumulation.
+At 2,560 patches, the CUDA event time for one attention layer on an RTX
+5070 Ti decreased from 3.64 to 3.00 ms. Tests compare the generic and
+specialized results bitwise for both partial and full tiles.
+
+The same GPU served `/v1/responses/input_tokens` with fresh pixels on each
+request. Each model and size pair used 48 measured requests per build,
+across four fresh processes in before/after/after/before order. The table
+uses input image sizes before preprocessing and includes image decode
+and local HTTP overhead.
+
+| Model | Frame and crop | Median before → after (ms) | p95 before → after (ms) |
+|---|---|---:|---:|
+| Qwen3.5-9B Q4_K_M | 1024×640 and 320×256 | 234.3 → 203.9 | 243.2 → 214.2 |
+| Qwen3.5-9B Q4_K_M | 224×168 and 112×112 | 49.1 → 46.7 | 62.8 → 48.9 |
+| Qwen3.5-4B Q8_0 | 1024×640 and 320×256 | 190.5 → 177.0 | 202.0 → 193.1 |
+| Qwen3.5-4B Q8_0 | 224×168 and 112×112 | 31.25 → 31.27 | 43.8 → 33.6 |
+
+In the 18-image prefix replay above, the 9B builds each served sixteen
+requests that replaced the final frame and crop. Both reused 5,796 of
+6,558 input tokens and generated twenty tokens. Median time to first
+visible text went from 445.1 to 418.4 ms. The complete response median
+went from 595.6 to 571.3 ms. The generated text and token counts matched.
+Seeded runs also matched sampled tokens and candidate log probabilities
+after replacing the final images, resizing, editing earlier observations
+and trimming the history.
+
+### CUDA tiles for FP16 vision projections
+
+FP16 projections use 32×64 CUDA tiles for up to 2,560 inputs and 128×128
+tiles for larger products. Both load fragments with `ldmatrix` and keep
+the same two FP16 parts per input value and FP32 accumulation order.
+Basalt reported the same numerical output after shrinking a Qwen4
+prefill tile. [Basalt 0.7.2 release notes](https://github.com/jesdga95/basalt/releases/tag/v0.7.2)
+
+Direct CUDA tests compared the previous and new products bitwise across
+48 matrix shapes, including partial tiles. On the RTX 5070 Ti, the 9B
+vision feed-forward down product (1,152 rows of 4,320 values) took 0.259
+→ 0.048 ms for 64 inputs and 0.834 → 0.637 ms for 2,560 inputs.
+
+The same GPU ran the Qwen3.5-9B Q4_K_M token-count benchmark above with
+the BF16 projector and both workspace reuse and specialized attention
+enabled in each build. Each size pair used 48 fresh image pairs per
+build, across four processes in before/after/after/before order.
+
+| Frame and crop | Median before → after (ms) | p95 before → after (ms) |
+|---|---:|---:|
+| 1024×640 and 320×256 | 206.0 → 178.4 | 218.9 → 192.3 |
+| 224×168 and 112×112 | 47.2 → 31.3 | 58.8 → 33.7 |
+
+Both 18-image replays replaced the last frame and crop and generated
+twenty tokens. The large replay used 16 measured requests per build
+and reused 5,796 of 6,558 input tokens. The small replay used 24 per
+build and reused 444 of 537 input tokens.
+
+| Replay | First visible text median before → after (ms) | Complete response median before → after (ms) |
+|---|---:|---:|
+| Large frame and crop | 420.9 → 402.2 | 575.6 → 555.2 |
+| Small frame and crop | 134.5 → 111.2 | 282.1 → 263.1 |
+
+The builds returned the same text and token counts. The large replay
+also matched sampled tokens and candidate log probabilities through
+resizing an image, replacing an earlier image and trimming the history.
+
+### CUDA tiles for Q4_K and Q6_K prefill
+
+On SM120, standalone Q4_K and Q6_K products with a reduction axis at least
+as long as the output axis use 64×96 tiles for 65 to 96 inputs. Products
+of 128 or 192 inputs use the 64×64 tile. Basalt also chooses narrower
+prefill tiles that preserve output bits. [Basalt 0.7.2 release notes](https://github.com/jesdga95/basalt/releases/tag/v0.7.2)
+
+CUDA event probes on the 18-image 9B replay attributed about 70 ms to
+feed-forward layers and their input normalization over three prefill
+batches of 512, 128 and 80 rows. On the same RTX 5070 Ti, direct tests
+with Qwen3.5-9B Q4_K_M weights compared the tile outputs bitwise.
+
+| Down projection, 4,096 output rows of 12,288 values | Inputs | Before (ms) | After (ms) |
+|---|---:|---:|---:|
+| Q4_K | 80 | 0.165 | 0.109 |
+| Q6_K | 80 | 0.261 | 0.133 |
+| Q4_K | 128 | 0.179 | 0.121 |
+| Q6_K | 128 | 0.310 | 0.167 |
+
+The large frame and crop replay used 32 measured requests per build,
+across four processes in before/after/after/before order. Both builds
+reused 5,796 of 6,558 input tokens and generated twenty tokens. The
+prefill stage is measured on the server. First text and complete responses
+are measured by the loopback HTTP client.
+
+| Latency | Median before → after (ms) | p95 before → after (ms) |
+|---|---:|---:|
+| Model prefill | 192.8 → 185.0 | 194.7 → 187.3 |
+| First visible text | 363.2 → 362.1 | 371.6 → 365.9 |
+| Complete response | 503.5 → 501.6 | 511.8 → 507.2 |
+
+The builds matched generated text, token counts and prefix lengths.
+Seeded output and candidate log probabilities also matched after
+resizing, replacing and trimming images.
+
+### Device-resident CUDA image prefix checkpoints
+
+The CUDA server can retain a single-device model's delta-rule matrices
+and active convolution windows at recurring image boundaries. Full
+attention keeps its existing prefix rows. The device snapshots have a
+128 MiB budget per slot and leave the model's device reserve free.
+Other layouts and memory pressure use host checkpoints. Basalt also
+copies a resident slot's cache and running state directly on the device.
+[Basalt session hooks](https://github.com/jesdga95/basalt/blob/main/docs/architecture/continuous.md#the-hooks-a-model-provides)
+
+One Qwen3.5-9B checkpoint held 50.25 MiB. The same CUDA process alternated
+host and device checkpoints on an RTX 5070 Ti, with 16 measured operations
+per path and a stream synchronization before and after each operation.
+
+| Operation | Host median (ms) | Device median (ms) |
+|---|---:|---:|
+| Save checkpoint | 14.46 | 1.66 |
+| Restore checkpoint | 4.81 | 0.56 |
+
+In the same-process prefill test, the model restored 5,796 cached text
+tokens and consumed 640 frame rows, 80 crop rows and the trailing text.
+The median over sixteen runs per path was 207.7 ms with host checkpoints
+and 200.3 ms with device checkpoints. The logits matched bitwise.
+
+The 18-image HTTP replays used four fresh processes in
+before/after/after/before order. The 9B 1024×640 frame and 320×256 crop
+replay reused 5,796 of 6,558 tokens and served 32 requests per build.
+The 4B Q8_0 224×168 frame and 112×112 crop replay reused 444 of 537 tokens
+and served 24 requests per build. Its server prefill statistics use 22
+records per build because process shutdown cut the last timing record
+of each trial short.
+
+| Replay | Server prefill median before → after (ms) | First visible text median before → after (ms) |
+|---|---:|---:|
+| Qwen3.5-9B, large images | 194.8 → 191.6 | 378.4 → 377.0 |
+| Qwen3.5-4B, small images | 61.4 → 56.3 | 91.6 → 90.1 |
+
+Server prefill p95 was 207.7 → 209.1 ms on 9B and 62.8 → 58.2 ms on 4B.
+Both builds returned the same generated text and prefix lengths.
+Seeded 9B comparisons also matched the sampled tokens and candidate log
+probabilities after resizing, replacing and trimming images.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

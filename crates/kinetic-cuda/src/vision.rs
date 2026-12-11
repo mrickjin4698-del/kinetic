@@ -21,10 +21,11 @@ const MAX_HEAD: usize = 128;
 /// Shared bytes any block may take without opting in.
 const DEFAULT_SHARED: u32 = 48 * 1024;
 
-/// Inputs and weight rows of one block of [`VisionKernels::matmul`], and
-/// the columns it takes a step.
-const MM_TILE: u32 = 128;
+/// Columns per step of [`VisionKernels::matmul`].
 const MM_STEP: usize = 32;
+/// Above this input count, wide tiles give large products more reuse of
+/// the inputs and weights they fetch.
+const MM_NARROW_MAX_ROWS: usize = 2560;
 
 /// Head size, keys a tile and queries a block of the tensor-core attention.
 const MMA_HEAD: usize = 64;
@@ -41,8 +42,10 @@ pub struct VisionKernels {
     clamp: Function,
     geglu: Function,
     attention: Function,
+    attention_72: Function,
     attention_mma: Function,
     matmul: Function,
+    matmul_narrow: Function,
     /// See [`DeviceInfo::tensor_cores`](crate::DeviceInfo::tensor_cores):
     /// without, attention and products take the kernels that do without.
     tensor_cores: bool,
@@ -87,8 +90,10 @@ impl VisionKernels {
             clamp: module.function(c"vit_clamp")?,
             geglu: module.function(c"vit_geglu")?,
             attention,
+            attention_72: module.function(c"vit_attention_72")?,
             attention_mma: module.function(c"vit_attention_mma")?,
             matmul: module.function(c"vit_matmul")?,
+            matmul_narrow: module.function(c"vit_matmul_narrow")?,
             tensor_cores: ctx.device().info()?.tensor_cores(),
             max_head,
         })
@@ -447,44 +452,17 @@ impl VisionKernels {
             }?;
             return out.quantize(kernels, rows, stream);
         }
-        let config = LaunchConfig {
-            grid: [(rows as u32).div_ceil(WARPS * QUERIES), n_head as u32, 1],
-            block: [THREADS, 1, 1],
-            shared_bytes: attention_shared(head_dim),
+        let kernel = match head_dim {
+            72 => &self.attention_72,
+            _ => &self.attention,
         };
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let (qp, op, n, heads, hd) = (
-            qkv.device_ptr(),
-            out.act().x,
-            rows as u32,
-            n_head as u32,
-            head_dim as u32,
-        );
-        // SAFETY: matches `vit_attention(const float*, float*, unsigned,
-        // unsigned, unsigned, float)`; it reads `rows` rows of q, k and v and
-        // writes `rows * width` outputs, all checked, with the shared memory
-        // its tiles take for this head size.
-        unsafe {
-            self.attention.launch(
-                config,
-                stream,
-                &mut [
-                    arg(&qp),
-                    arg(&op),
-                    arg(&n),
-                    arg(&heads),
-                    arg(&hd),
-                    arg(&scale),
-                ],
-            )
-        }?;
+        attention_float(kernel, qkv, (rows, n_head, head_dim), out, stream)?;
         out.quantize(kernels, rows, stream)
     }
 
     /// Queues `y = x w^T` for the first `rows` inputs of `x`: on the tensor
-    /// cores with the inputs rounded to f16 for f16 weights, through
-    /// [`Kernels::gemv_rows`] for other types and on devices without tensor
-    /// cores.
+    /// cores with two f16 parts per input value for f16 weights, through
+    /// [`Kernels::gemv_rows`] for other types and on devices without tensor cores.
     pub fn matmul(
         &self,
         kernels: &Kernels,
@@ -506,13 +484,18 @@ impl VisionKernels {
             format!("{rows} inputs of {} times a {n}x{k} matrix", x.width())
         })?;
         x.check_rows(rows)?;
+        let (kernel, inputs, weights, threads) = if rows <= MM_NARROW_MAX_ROWS {
+            (&self.matmul_narrow, 32, 64, 128)
+        } else {
+            (&self.matmul, 128, 128, THREADS)
+        };
         let config = LaunchConfig {
             grid: [
-                (rows as u32).div_ceil(MM_TILE),
-                (n as u32).div_ceil(MM_TILE),
+                (rows as u32).div_ceil(inputs),
+                (n as u32).div_ceil(weights),
                 1,
             ],
-            block: [THREADS, 1, 1],
+            block: [threads, 1, 1],
             shared_bytes: 0,
         };
         let (xp, wp, yp) = (
@@ -521,16 +504,53 @@ impl VisionKernels {
             y.device_ptr(),
         );
         let (rows, n, k) = (rows as u32, n as u32, k as u32);
-        // SAFETY: matches `vit_matmul(const float*, const __half*, float*,
-        // unsigned, unsigned, unsigned)`; `rows` inputs of `k` values, the
-        // f16 matrix and `rows * n` outputs exist, as checked.
+        // SAFETY: both matmul kernels take these arguments. There are `rows`
+        // inputs of `k` values, the f16 matrix and `rows * n` outputs, as checked.
         unsafe {
-            self.matmul.launch(
+            kernel.launch(
                 config,
                 stream,
                 &mut [arg(&xp), arg(&wp), arg(&yp), arg(&rows), arg(&n), arg(&k)],
             )
         }
+    }
+}
+
+fn attention_float(
+    kernel: &Function,
+    qkv: &DeviceBuffer<f32>,
+    (rows, n_head, head_dim): (usize, usize, usize),
+    out: &mut GemvInput,
+    stream: &Stream,
+) -> Result<()> {
+    let config = LaunchConfig {
+        grid: [(rows as u32).div_ceil(WARPS * QUERIES), n_head as u32, 1],
+        block: [THREADS, 1, 1],
+        shared_bytes: attention_shared(head_dim),
+    };
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let (qp, op, n, heads, hd) = (
+        qkv.device_ptr(),
+        out.act().x,
+        rows as u32,
+        n_head as u32,
+        head_dim as u32,
+    );
+    // SAFETY: both kernels take these arguments. The caller checked the
+    // lengths of the input and output and holds them for the launch.
+    unsafe {
+        kernel.launch(
+            config,
+            stream,
+            &mut [
+                arg(&qp),
+                arg(&op),
+                arg(&n),
+                arg(&heads),
+                arg(&hd),
+                arg(&scale),
+            ],
+        )
     }
 }
 
@@ -550,4 +570,61 @@ fn fill(out: &GemvInput, n: usize) -> Result<usize> {
     })?;
     out.check_rows(n / out.width())?;
     Ok(n / out.width())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Device;
+
+    #[test]
+    fn attention_72_preserves_scalar_results() {
+        if !matches!(Device::count(), Ok(1..)) {
+            eprintln!("skipped: no CUDA device");
+            return;
+        }
+        let ctx = Context::new(Device::get(0).unwrap()).unwrap();
+        let vision = match VisionKernels::load(&ctx) {
+            Ok(vision) => vision,
+            Err(Error::KernelsNotBuilt) => {
+                eprintln!("skipped: CUDA kernels were not built");
+                return;
+            }
+            Err(err) => panic!("{err}"),
+        };
+        let stream = Stream::new(&ctx).unwrap();
+        let (heads, width) = (16, 16 * 72);
+        for rows in [97, 2560] {
+            let data: Vec<f32> = (0..rows * 3 * width)
+                .map(|i| ((i * 173) % 997) as f32 / 150.0 - 3.0)
+                .collect();
+            let qkv = DeviceBuffer::from_slice(&ctx, &data).unwrap();
+            let mut out = GemvInput::batch(&ctx, width, rows).unwrap();
+            attention_float(
+                &vision.attention,
+                &qkv,
+                (rows, heads, 72),
+                &mut out,
+                &stream,
+            )
+            .unwrap();
+            let reference = out.values().to_vec().unwrap();
+            attention_float(
+                &vision.attention_72,
+                &qkv,
+                (rows, heads, 72),
+                &mut out,
+                &stream,
+            )
+            .unwrap();
+            let specialized = out.values().to_vec().unwrap();
+            assert!(
+                reference
+                    .iter()
+                    .zip(specialized)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{rows} attention rows differed"
+            );
+        }
+    }
 }

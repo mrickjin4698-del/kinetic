@@ -1,6 +1,6 @@
 //! The seam between text handling and whatever runs the model.
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::warm::{DraftCache, DraftRead};
@@ -18,7 +18,8 @@ pub struct Job<'j> {
     pub stop_tokens: &'j [u32],
     /// Output must match this grammar over this vocabulary.
     pub grammar: Option<(&'j Grammar, &'j Vocabulary)>,
-    /// Images in the prompt, in order.
+    /// Images the backend must read, in order. Prepared requests can omit
+    /// images in a prefix the backend has agreed to reuse.
     pub images: &'j [PromptImage],
     /// Records the log-probability of every chosen token.
     pub logprobs: Option<&'j Logprobs>,
@@ -31,12 +32,46 @@ pub struct PromptImage {
     pub image: Embeddings,
 }
 
+/// Position and identity of an image in a prepared prompt. The projector
+/// identity prevents reuse across different encoders of the same bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ImageKey {
+    pub(crate) at: usize,
+    pub(crate) end: usize,
+    pub(crate) projector: u64,
+    pub(crate) digest: blake3::Hash,
+}
+
+impl ImageKey {
+    pub(crate) fn new(at: usize, end: usize, projector: u64, digest: blake3::Hash) -> Self {
+        Self {
+            at,
+            end,
+            projector,
+            digest,
+        }
+    }
+}
+
 /// The entries of `prompt` up to its last token, which must be text, with
 /// image rows in place of their placeholder tokens.
 pub fn image_inputs<'p>(prompt: &'p [u32], images: &'p [PromptImage]) -> Vec<Input<'p>> {
+    image_inputs_in(prompt, images, 0..prompt.len() - 1)
+}
+
+/// Inputs between boundaries that do not cut through an image.
+pub(crate) fn image_inputs_in<'p>(
+    prompt: &'p [u32],
+    images: &'p [PromptImage],
+    range: Range<usize>,
+) -> Vec<Input<'p>> {
+    debug_assert!(images.iter().all(|image| {
+        let interior = image.at + 1..image.at + image.image.len();
+        !interior.contains(&range.start) && !interior.contains(&range.end)
+    }));
     let mut inputs = Vec::with_capacity(2 * images.len() + 1);
-    let mut at = 0;
-    for p in images {
+    let mut at = range.start;
+    for p in images.iter().filter(|p| range.contains(&p.at)) {
         inputs.push(Input::Tokens(&prompt[at..p.at]));
         inputs.push(Input::Image {
             rows: &p.image.rows,
@@ -45,7 +80,7 @@ pub fn image_inputs<'p>(prompt: &'p [u32], images: &'p [PromptImage]) -> Vec<Inp
         });
         at = p.at + p.image.len();
     }
-    inputs.push(Input::Tokens(&prompt[at..prompt.len() - 1]));
+    inputs.push(Input::Tokens(&prompt[at..range.end]));
     inputs
 }
 
@@ -97,10 +132,43 @@ pub trait Backend: Send {
         self.generate(prompt, job, emit)
     }
 
+    /// Generates with verified identities of every image in the prompt.
+    /// `job.images` can omit complete images covered by
+    /// [`Backend::reuses_image_prefix`] on this backend.
+    fn generate_prepared(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        _images: &[ImageKey],
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+        profile: Option<&mut BackendProfile>,
+    ) -> Timings {
+        match profile {
+            Some(profile) => self.generate_profiled(prompt, job, emit, profile),
+            None => self.generate(prompt, job, emit),
+        }
+    }
+
     /// How many leading tokens of `prompt` this backend has run already and
     /// would not run again. Of several free backends, a request goes to
     /// the one that reuses the most.
     fn reuses(&self, _prompt: &[u32]) -> usize {
+        0
+    }
+
+    /// Like [`Backend::reuses`] for a prepared prompt that may contain images.
+    fn reuses_prepared(&self, prompt: &[u32], images: &[ImageKey]) -> usize {
+        if images.is_empty() {
+            self.reuses(prompt)
+        } else {
+            self.reuses_image_prefix(prompt, images)
+        }
+    }
+
+    /// Image rows through this prefix may be omitted from the next prepared
+    /// job on the same backend. Backends that need the full image payload
+    /// leave this at zero.
+    fn reuses_image_prefix(&self, _prompt: &[u32], _images: &[ImageKey]) -> usize {
         0
     }
 

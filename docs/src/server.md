@@ -243,6 +243,22 @@ Started with `--mmproj`, a vision model reads images given as parts of a
 message, in PNG or JPEG. Images must be inline base64 data URLs; the server
 fetches nothing.
 
+The server retains recently encoded images for requests that resend visual
+history. Identical image bytes reuse the same embeddings within the loaded
+projector. The cache keeps up to 32 images and 64 MiB of embedding rows,
+evicting the least recently used images first. It also remembers the grids
+of up to 1,024 successfully encoded images.
+
+CUDA and Vulkan can also reuse prefill for a repeated prompt prefix. When
+consecutive requests share at least 256 leading tokens, an inference slot
+can save a checkpoint before a group of changing images. An additional
+checkpoint after the last image can serve follow-up questions. Editing
+text, moving images or replacing them invalidates checkpoints beyond the
+first change. The server uses the remembered grids to match the prefix
+before loading the embeddings. Only images outside the reused prefix
+need embeddings for prefill. Reused tokens are included in the response
+usage.
+
 ```json
 {"role": "user", "content": [
   {"type": "text", "text": "What is in this picture?"},

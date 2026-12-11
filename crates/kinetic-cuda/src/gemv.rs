@@ -253,6 +253,11 @@ impl GemvInput {
         self.x.len() / self.width
     }
 
+    /// Bytes allocated for the inputs and their quantized copies.
+    pub fn size_bytes(&self) -> usize {
+        (self.x.len() + self.ds.len()) * size_of::<f32>() + self.qs.len() * size_of::<i8>()
+    }
+
     /// Copies `x`, one or more whole inputs, to the first rows and queues
     /// their quantization on `stream`.
     pub fn upload(&mut self, kernels: &Kernels, x: &[f32], stream: &Stream) -> Result<()> {

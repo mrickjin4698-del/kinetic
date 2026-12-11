@@ -174,7 +174,10 @@ impl CudaModel<'_> {
     }
 
     fn alone(&self, run: &mut Run, state_only: bool) -> kinetic_cuda::Result<Ran> {
-        let out = if state_only && self.advance_prompt_state(run.state, run.tokens)? {
+        let out = if state_only
+            && run.tokens.len() > MAX_BATCH
+            && self.advance_prompt_state(run.state, run.tokens)?
+        {
             Output {
                 greedy: Vec::new(),
                 hidden: Vec::new(),

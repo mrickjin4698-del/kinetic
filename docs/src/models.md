@@ -90,9 +90,14 @@ images. The projector file names its vision tower in `clip.projector_type`
 | `qwen3vl_merger` | Qwen3.5, Ternary Bonsai 2       |
 | `gemma4v`        | Gemma 4                         |
 
-When the model runs on a CUDA GPU, images are encoded there too. A prompt with images runs
-on the GPU when every layer of the model is there, and on the CPU
-otherwise. More projectors are [coming](roadmap.md).
+On CUDA, supported projectors encode images on the GPU. CUDA prefills mixed
+text and image prompts on the device when every model layer is there. On
+Vulkan, the CPU encodes the images and the GPU prefills the resulting mixed
+prompt. More projectors are [coming](roadmap.md).
+
+The CUDA Qwen3-VL projector retains one work area for successive frames of
+the same prepared size, up to 2,048 patches. Where graph capture succeeds,
+it replays the encoder kernels after each frame's pixels are uploaded.
 
 Adding a projector type takes one file in `crates/kinetic-vision/src/`:
 

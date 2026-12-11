@@ -353,6 +353,7 @@ impl<'a> Run<Model<'a>> for CpuBackend<'a> {
         &mut self,
         prompt: &[u32],
         job: &Job,
+        _images: &[crate::ImageKey],
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
         _profile: Option<&mut BackendProfile>,
@@ -396,7 +397,7 @@ impl Backend for CpuBackend<'_> {
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
         let _seat = self.model.seat();
-        sequence::generate(self, prompt, job, emit, None)
+        sequence::generate(self, prompt, job, &[], emit, None)
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

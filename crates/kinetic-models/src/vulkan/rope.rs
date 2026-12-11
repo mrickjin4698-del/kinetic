@@ -75,6 +75,25 @@ impl RopeTables {
     /// the cosine and sine of pair `i` at words `2i` and `2i + 1` of row
     /// `t` of each table.
     pub fn fill(&self, batch: &mut Batch, pos: usize, n: usize) {
+        self.fill_at(batch, n, |t| [pos + t; 3]);
+    }
+
+    /// Fills positions for a run of rows within a row-major image grid.
+    pub fn fill_image(
+        &self,
+        batch: &mut Batch,
+        start: usize,
+        width: usize,
+        offset: usize,
+        n: usize,
+    ) {
+        self.fill_at(batch, n, |t| {
+            let patch = offset + t;
+            [start, start + patch / width, start + patch % width]
+        });
+    }
+
+    fn fill_at(&self, batch: &mut Batch, n: usize, position: impl Fn(usize) -> [usize; 3]) {
         let words = batch.tables_mut();
         for table in &self.ropes {
             let width = table.rope.dims;
@@ -82,8 +101,9 @@ impl RopeTables {
                 .chunks_exact_mut(width)
                 .enumerate()
             {
+                let pos = position(t);
                 for (i, pair) in row.chunks_exact_mut(2).enumerate() {
-                    let (sin, cos) = table.rope.pair_angle(i, pos + t, table.frequencies[i]);
+                    let (sin, cos) = table.rope.pair_angle(i, pos[i % 3], table.frequencies[i]);
                     pair.copy_from_slice(&[cos.to_bits(), sin.to_bits()]);
                 }
             }

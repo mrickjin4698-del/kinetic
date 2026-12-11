@@ -46,7 +46,7 @@ use rayon::prelude::*;
 
 use crate::blocks::Mixer;
 use crate::model::{embed_into, Mark};
-use crate::{Forward, LoadError, Model};
+use crate::{Forward, Input, LoadError, Model};
 use forms::{expanded, on_vulkan, Form, HostWeights};
 use layer::{LayerState, VulkanLayer};
 use mtp::VulkanMtp;
@@ -142,6 +142,7 @@ pub struct VulkanModel<'m> {
     context: usize,
     n_embd: usize,
     eps: f32,
+    grid_rope: bool,
     embd: Matrix<'m>,
     embd_scale: Option<f32>,
     /// Soft-caps the logits; see `Model::cap`.
@@ -175,6 +176,8 @@ pub struct VulkanModel<'m> {
 /// A sequence's caches and buffers on the device.
 pub struct VulkanState {
     pos: usize,
+    /// The cumulative rotary shift after each image on grid rotary models.
+    image_shifts: Vec<(usize, usize)>,
     checkpoint: Option<usize>,
     /// Whether the tokens being run are a prompt's; see
     /// [`VulkanModel::set_prompt`].
@@ -207,10 +210,20 @@ impl VulkanState {
         self.pos == 0
     }
 
+    fn rope_shift(&self) -> usize {
+        self.image_shifts.last().map_or(0, |&(_, shift)| shift)
+    }
+
     /// Drops every mark, as [`crate::State::forget_marks`] does.
     pub fn forget_marks(&mut self) {
         self.marks.clear();
         self.mark_is_live = false;
+    }
+
+    /// Keeps only the checkpoints at `positions`.
+    pub fn retain_marks(&mut self, positions: &[usize]) {
+        self.marks.retain(|mark| positions.contains(&mark.pos));
+        self.mark_is_live &= self.marks.last().is_some_and(|mark| mark.pos == self.pos);
     }
 }
 
@@ -464,6 +477,7 @@ impl<'m> VulkanModel<'m> {
             context,
             n_embd: model.n_embd,
             eps: model.eps,
+            grid_rope: model.grid_rope,
             embd: model.embd,
             embd_scale: model.embd_scale,
             logit_cap: model.logit_cap,
@@ -614,6 +628,7 @@ impl<'m> VulkanModel<'m> {
         };
         Ok(VulkanState {
             pos: 0,
+            image_shifts: Vec::new(),
             checkpoint: None,
             prompt: false,
             decode,
@@ -637,6 +652,7 @@ impl<'m> VulkanModel<'m> {
         });
         DeltaState::clear_all(&self.gpu.device, recurrent)?;
         state.pos = 0;
+        state.image_shifts.clear();
         state.checkpoint = None;
         state.prompt = false;
         state.marks.clear();
@@ -994,6 +1010,57 @@ impl<'m> VulkanModel<'m> {
         })
     }
 
+    /// Prefills text tokens and image embeddings without scoring them. The
+    /// text that follows an image uses the positions after its grid.
+    pub fn run_inputs(
+        &self,
+        state: &mut VulkanState,
+        inputs: &[Input<'_>],
+    ) -> kinetic_vulkan::Result<()> {
+        if state.checkpoint.is_some() {
+            return Err(kinetic_vulkan::Error::Shape(
+                "mixed prompt inputs cannot run inside a checkpoint".into(),
+            ));
+        }
+        let mut count = 0usize;
+        for input in inputs {
+            let len = match *input {
+                Input::Tokens(tokens) => {
+                    self.check_tokens(tokens)?;
+                    tokens.len()
+                }
+                Input::Image {
+                    rows,
+                    width,
+                    height,
+                } => width
+                    .checked_mul(height)
+                    .filter(|&n| n > 0 && n.checked_mul(self.n_embd) == Some(rows.len()))
+                    .ok_or_else(|| {
+                        kinetic_vulkan::Error::Shape(format!(
+                            "image grid {width}x{height} does not match {} embedding values",
+                            rows.len()
+                        ))
+                    })?,
+            };
+            count = count.saturating_add(len);
+        }
+        self.check_length(state, count)?;
+
+        let was_prompt = state.prompt;
+        state.prompt = true;
+        let result = inputs
+            .iter()
+            .copied()
+            .filter(|i| !i.is_empty())
+            .try_for_each(|input| {
+                self.forward_input(state, input, false, Head::None, false)
+                    .map(drop)
+            });
+        state.prompt = was_prompt;
+        result
+    }
+
     /// Runs `tokens` like [`VulkanModel::run`] but returns only the greedy
     /// token after every row (with `all_rows`) or after the last, and the
     /// normalized final hidden states; logits never leave the device.
@@ -1100,19 +1167,32 @@ impl<'m> VulkanModel<'m> {
     }
 
     fn check(&self, state: &VulkanState, tokens: &[u32]) -> kinetic_vulkan::Result<()> {
+        if tokens.is_empty() {
+            return Err(kinetic_vulkan::Error::Shape("empty batch".into()));
+        }
+        self.check_tokens(tokens)?;
+        self.check_length(state, tokens.len())
+    }
+
+    fn check_tokens(&self, tokens: &[u32]) -> kinetic_vulkan::Result<()> {
         let vocab = self.n_vocab();
+        if let Some(t) = tokens.iter().find(|&&t| t as usize >= vocab) {
+            return Err(kinetic_vulkan::Error::Shape(format!(
+                "token {t} is not below {vocab}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_length(&self, state: &VulkanState, count: usize) -> kinetic_vulkan::Result<()> {
         let since = state.checkpoint.map(|start| state.pos - start);
-        let msg = if tokens.is_empty() {
-            "empty batch".to_string()
-        } else if let Some(t) = tokens.iter().find(|&&t| t as usize >= vocab) {
-            format!("token {t} is not below {vocab}")
-        } else if state.pos + tokens.len() > self.context {
+        let msg = if state.pos.saturating_add(count) > self.context {
             format!(
                 "{} tokens past a context of {}",
-                state.pos + tokens.len(),
+                state.pos.saturating_add(count),
                 self.context
             )
-        } else if since.is_some_and(|s| s + tokens.len() > MAX_BATCH) {
+        } else if since.is_some_and(|s| s + count > MAX_BATCH) {
             format!("more than {MAX_BATCH} tokens between a checkpoint and its rollback")
         } else {
             return Ok(());
@@ -1129,16 +1209,31 @@ impl<'m> VulkanModel<'m> {
         read_hidden: bool,
     ) -> kinetic_vulkan::Result<Output> {
         self.check(state, tokens)?;
+        self.forward_input(state, Input::Tokens(tokens), all_rows, output, read_hidden)
+    }
+
+    fn forward_input(
+        &self,
+        state: &mut VulkanState,
+        input: Input<'_>,
+        all_rows: bool,
+        output: Head,
+        read_hidden: bool,
+    ) -> kinetic_vulkan::Result<Output> {
         state.mark_is_live = false;
+        let count = input.len();
         let (d, vocab) = (self.n_embd, self.n_vocab());
         let mut out = Output {
             greedy: Vec::new(),
             top: Vec::new(),
-            hidden: Vec::with_capacity(if read_hidden { tokens.len() * d } else { 0 }),
+            hidden: Vec::with_capacity(if read_hidden { count * d } else { 0 }),
             logits: Vec::new(),
         };
-        let mut rest = tokens;
-        while !rest.is_empty() {
+        let shift = state.rope_shift();
+        let rope_start = state.pos - shift;
+        let mut offset = 0;
+        while offset < count {
+            let remaining = count - offset;
             // Tokens whose rows are not each wanted, and that no draft may
             // be rolled back over, are prompt processing, which takes them
             // in passes as large as it can. Prompt passes on the matrix
@@ -1150,9 +1245,9 @@ impl<'m> VulkanModel<'m> {
                 && state.checkpoint.is_none()
                 && match self.matrix {
                     true => state.prompt,
-                    false => !all_rows && rest.len() >= PROMPT_MIN,
+                    false => !all_rows && remaining >= PROMPT_MIN,
                 };
-            let mut n = rest.len().min(match (prompt, all_rows) {
+            let mut n = remaining.min(match (prompt, all_rows) {
                 (true, true) => 1,
                 (true, false) => state
                     .prompt_passes
@@ -1184,9 +1279,8 @@ impl<'m> VulkanModel<'m> {
                     }
                 }
             }
-            let chunk;
-            (chunk, rest) = rest.split_at(n);
-            let head: Range<usize> = match (output, all_rows, rest.is_empty()) {
+            let end = offset + n;
+            let head: Range<usize> = match (output, all_rows, end == count) {
                 (Head::None, _, _) | (_, false, false) => n..n,
                 (_, true, _) => 0..n,
                 (_, false, true) => n - 1..n,
@@ -1216,17 +1310,27 @@ impl<'m> VulkanModel<'m> {
                 regular
             };
             w.batch.set(n, state.pos, head.clone(), state.checkpoint)?;
-            self.ropes.fill(&mut w.batch, state.pos, n);
+            match input {
+                Input::Image { width, .. } if self.grid_rope => {
+                    self.ropes
+                        .fill_image(&mut w.batch, rope_start, width, offset, n);
+                }
+                _ => self.ropes.fill(&mut w.batch, rope_start + offset, n),
+            }
             let x = &mut w.embedded.as_mut_slice()[..n * d];
-            if prompt && n > PROMPT_SHORT {
-                const TOKENS_PER_JOB: usize = 16;
-                let (embedding, scale) = (&self.embd, self.embd_scale);
-                chunk
-                    .par_chunks(TOKENS_PER_JOB)
-                    .zip(x.par_chunks_mut(TOKENS_PER_JOB * d))
-                    .for_each(|(tokens, values)| embed_into(embedding, scale, tokens, values));
-            } else {
-                embed_into(&self.embd, self.embd_scale, chunk, x);
+            match input {
+                Input::Tokens(tokens) if prompt && n > PROMPT_SHORT => {
+                    const TOKENS_PER_JOB: usize = 16;
+                    let (embedding, scale) = (&self.embd, self.embd_scale);
+                    tokens[offset..end]
+                        .par_chunks(TOKENS_PER_JOB)
+                        .zip(x.par_chunks_mut(TOKENS_PER_JOB * d))
+                        .for_each(|(tokens, values)| embed_into(embedding, scale, tokens, values));
+                }
+                Input::Tokens(tokens) => {
+                    embed_into(&self.embd, self.embd_scale, &tokens[offset..end], x);
+                }
+                Input::Image { rows, .. } => x.copy_from_slice(&rows[offset * d..end * d]),
             }
             if let (Some(o), Some(s)) = (&self.offload, &mut graphs.segments) {
                 o.run(&self.gpu, &self.layers, s, w, n)?;
@@ -1240,7 +1344,7 @@ impl<'m> VulkanModel<'m> {
                 if let Some(batch) = head_batch.filter(|_| graphs.last_uses_decode) {
                     let pos = state.pos + head.start;
                     batch.set(1, pos, 0..1, None)?;
-                    self.ropes.fill(batch, pos, 1);
+                    self.ropes.fill(batch, pos - shift, 1);
                 }
                 graphs.state.launch_then(graph)?;
             } else {
@@ -1268,6 +1372,14 @@ impl<'m> VulkanModel<'m> {
                 out.logits.extend_from_slice(rows);
             }
             state.pos += n;
+            offset = end;
+        }
+        if let Input::Image { width, height, .. } = input {
+            if self.grid_rope {
+                state
+                    .image_shifts
+                    .push((state.pos, shift + count - width.max(height)));
+            }
         }
         Ok(out)
     }

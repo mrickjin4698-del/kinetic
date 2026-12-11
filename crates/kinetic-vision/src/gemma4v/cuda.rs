@@ -123,7 +123,7 @@ pub fn upload(host: Gemma4V<'_>) -> Result<Box<dyn CudaProjector + '_>, Error> {
 }
 
 impl CudaProjector for CudaGemma4V<'_> {
-    fn encode(&self, pixels: &Pixels) -> Result<Embeddings, Error> {
+    fn encode(&mut self, pixels: &Pixels) -> Result<Embeddings, Error> {
         let (cols, grid) = self.host.grid(pixels)?;
         let x = self.run(pixels, &grid).map_err(cuda_error)?;
         Ok(self.host.pool(&x, cols, grid.len() / cols))

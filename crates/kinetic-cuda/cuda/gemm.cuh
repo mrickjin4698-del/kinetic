@@ -535,10 +535,12 @@ __device__ __forceinline__ void gemm(const uint8_t* w, const uint8_t* up, Q8Inpu
 
 using GemmTile32 = GemmTile<64, 32, 1, 2>;
 using GemmTile64 = GemmTile<64, 64, 2, 2>;
+using GemmTile96 = GemmTile<64, 96, 1, 1>;
 using GemmTile128 = GemmTile<128, 128, 2, 1>;
-// The sizes QUANT_TILES in gemm.rs gives.
+// Shared-memory sizes in gemm.rs.
 static_assert(2 * sizeof(GemmStage<GemmTile32>) == 33792, "shared bytes of the 32-wide tile");
 static_assert(2 * sizeof(GemmStage<GemmTile64>) == 45056, "shared bytes of the 64-wide tile");
+static_assert(2 * sizeof(GemmStage<GemmTile96>) == 56320, "shared bytes of the 96-wide tile");
 static_assert(2 * sizeof(GemmStage<GemmTile128>) == 90112, "shared bytes of the 128-wide tile");
 
 // Kernel names as gemm.rs builds them: the width follows the format's name.
@@ -550,6 +552,8 @@ static_assert(2 * sizeof(GemmStage<GemmTile128>) == 90112, "shared bytes of the 
 GEMM_KERNELS(gemm_q4_k, GemmK4<false>)
 GEMM_KERNELS(gemm_q5_k, GemmK4<true>)
 GEMM_KERNELS(gemm_q6_k, GemmQ6K)
+GEMM_KERNEL(gemm_q4_k_96, GemmK4<false>, GemmTile96)
+GEMM_KERNEL(gemm_q6_k_96, GemmQ6K, GemmTile96)
 GEMM_KERNELS(gemm_q8_0, GemmQ8_0)
 GEMM_KERNELS(gemm_q4_0, GemmQ4_0)
 GEMM_KERNELS(gemm_pq2_0, GemmPQ2_0)

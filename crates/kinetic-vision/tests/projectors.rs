@@ -67,3 +67,72 @@ fn gemma4v_matches_llama_cpp() {
     let sum: f64 = e.rows.iter().map(|&v| v as f64).sum();
     assert!((sum - -4539.47).abs() < 10.0, "sum {sum}");
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs KINETIC_TEST_QWEN_MMPROJ and a CUDA device"]
+fn qwen_cuda_scratch_reuses_geometry_without_reusing_pixels() {
+    use image::{Rgb, RgbImage};
+
+    let path = std::env::var("KINETIC_TEST_QWEN_MMPROJ").expect("set KINETIC_TEST_QWEN_MMPROJ");
+    let file = GgufFile::open(path).unwrap();
+    let mut encoder = VisionEncoder::load(&file).unwrap();
+    let prepare = |w: u32, h: u32, seed: u32| {
+        encoder.prepare(&RgbImage::from_fn(w, h, |x, y| {
+            Rgb([
+                (x * 3 + seed) as u8,
+                (y * 5 + seed * 2) as u8,
+                (x + y) as u8,
+            ])
+        }))
+    };
+    let first = prepare(224, 168, 1);
+    let second = prepare(224, 168, 63);
+    let resized = prepare(352, 192, 17);
+    let resized_other = prepare(352, 192, 43);
+    let reference = encoder.encode(&first).unwrap();
+    encoder.use_cuda().unwrap();
+    let before = encoder.encode(&first).unwrap();
+    let warmed = encoder.encode(&second).unwrap();
+    let replayed = encoder.encode(&first).unwrap();
+    let larger = encoder.encode(&resized).unwrap();
+    let warmed_again = encoder.encode(&second).unwrap();
+    let larger_other = encoder.encode(&resized_other).unwrap();
+    let reused = encoder.encode(&first).unwrap();
+    let larger_replayed = encoder.encode(&resized).unwrap();
+
+    assert_eq!(
+        (reference.width, reference.height),
+        (before.width, before.height)
+    );
+    assert_eq!(reference.rows.len(), before.rows.len());
+    let mut error = 0.0;
+    let mut magnitude = 0.0;
+    for (&cpu, &gpu) in reference.rows.iter().zip(&before.rows) {
+        error += f64::from(cpu - gpu).powi(2);
+        magnitude += f64::from(cpu).powi(2);
+    }
+    let relative_error = (error / magnitude).sqrt();
+    assert!(
+        relative_error < 0.02,
+        "CUDA embedding error {relative_error:.4}"
+    );
+
+    assert_ne!(before.rows, warmed.rows);
+    assert_ne!(larger.rows, larger_other.rows);
+    assert_ne!((before.width, before.height), (larger.width, larger.height));
+    for (a, b) in [
+        (&before, &replayed),
+        (&before, &reused),
+        (&warmed, &warmed_again),
+        (&larger, &larger_replayed),
+    ] {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert_eq!(a.rows.len(), b.rows.len());
+        assert!(a
+            .rows
+            .iter()
+            .zip(&b.rows)
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+}

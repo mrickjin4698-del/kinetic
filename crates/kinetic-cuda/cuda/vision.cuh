@@ -120,9 +120,11 @@ extern "C" __global__ void vit_geglu(float* g, const float* u, unsigned n) {
 // warp, VIT_WARPS warps of one head per block sharing tiles of VIT_TILE
 // keys, one key per lane. Each key read from shared memory serves all of a
 // warp's queries. Writes n_head * head_dim values per row to `out`.
-extern "C" __global__ void __launch_bounds__(VIT_THREADS)
-    vit_attention(const float* qkv, float* out, unsigned n, unsigned n_head, unsigned head_dim, float scale) {
+template <unsigned FIXED_HEAD>
+__device__ __forceinline__ void vit_attention_rows(const float* qkv, float* out, unsigned n,
+                                                  unsigned n_head, unsigned dim, float scale) {
     extern __shared__ float sm[];
+    const unsigned head_dim = FIXED_HEAD ? FIXED_HEAD : dim;
     const unsigned stride = head_dim + 1;  // padded so lanes reading their own key hit distinct banks
     float* ks = sm;
     float* vs = ks + VIT_TILE * stride;
@@ -181,26 +183,55 @@ extern "C" __global__ void __launch_bounds__(VIT_THREADS)
         for (unsigned g = 0; g < VIT_QUADS; ++g)
             p[lane * VIT_QUADS + g] = make_float4(e[4 * g], e[4 * g + 1], e[4 * g + 2], e[4 * g + 3]);
         __syncwarp();
+        if constexpr (FIXED_HEAD == 72) {
+            // Consume each probability vector once for all three value
+            // stripes. Each output still accumulates keys in their order.
+            constexpr unsigned stripes = (FIXED_HEAD + 31) / 32;
 #pragma unroll
-        for (unsigned r = 0; r < VIT_MAX_HEAD / 32; ++r) {
-            const unsigned d = lane + 32 * r;
-            if (d >= head_dim) break;
-            float acc[VIT_QUERIES];
+            for (unsigned j = 0; j < VIT_QUERIES; ++j)
 #pragma unroll
-            for (unsigned j = 0; j < VIT_QUERIES; ++j) acc[j] = o[j][r] * c[j];
+                for (unsigned r = 0; r < stripes; ++r) o[j][r] *= c[j];
+#pragma unroll 4
             for (unsigned key = 0; key < VIT_TILE; ++key) {
-                const float v = vs[key * head_dim + d];
+                float4 weights[VIT_QUADS];
 #pragma unroll
-                for (unsigned g = 0; g < VIT_QUADS; ++g) {
-                    const float4 pk = p[key * VIT_QUADS + g];
-                    acc[4 * g] += pk.x * v;
-                    acc[4 * g + 1] += pk.y * v;
-                    acc[4 * g + 2] += pk.z * v;
-                    acc[4 * g + 3] += pk.w * v;
+                for (unsigned g = 0; g < VIT_QUADS; ++g) weights[g] = p[key * VIT_QUADS + g];
+#pragma unroll
+                for (unsigned r = 0; r < stripes; ++r) {
+                    const unsigned d = lane + 32 * r;
+                    const float v = d < head_dim ? vs[key * head_dim + d] : 0.0f;
+#pragma unroll
+                    for (unsigned g = 0; g < VIT_QUADS; ++g) {
+                        const float4 pk = weights[g];
+                        o[4 * g][r] += pk.x * v;
+                        o[4 * g + 1][r] += pk.y * v;
+                        o[4 * g + 2][r] += pk.z * v;
+                        o[4 * g + 3][r] += pk.w * v;
+                    }
                 }
             }
+        } else {
 #pragma unroll
-            for (unsigned j = 0; j < VIT_QUERIES; ++j) o[j][r] = acc[j];
+            for (unsigned r = 0; r < VIT_MAX_HEAD / 32; ++r) {
+                const unsigned d = lane + 32 * r;
+                if (d >= head_dim) break;
+                float acc[VIT_QUERIES];
+#pragma unroll
+                for (unsigned j = 0; j < VIT_QUERIES; ++j) acc[j] = o[j][r] * c[j];
+                for (unsigned key = 0; key < VIT_TILE; ++key) {
+                    const float v = vs[key * head_dim + d];
+#pragma unroll
+                    for (unsigned g = 0; g < VIT_QUADS; ++g) {
+                        const float4 pk = p[key * VIT_QUADS + g];
+                        acc[4 * g] += pk.x * v;
+                        acc[4 * g + 1] += pk.y * v;
+                        acc[4 * g + 2] += pk.z * v;
+                        acc[4 * g + 3] += pk.w * v;
+                    }
+                }
+#pragma unroll
+                for (unsigned j = 0; j < VIT_QUERIES; ++j) o[j][r] = acc[j];
+            }
         }
         __syncwarp();
     }
@@ -216,23 +247,32 @@ extern "C" __global__ void __launch_bounds__(VIT_THREADS)
     }
 }
 
-#define VIT_MM_INPUTS 128
-#define VIT_MM_ROWS 128
+extern "C" __global__ void __launch_bounds__(VIT_THREADS)
+    vit_attention(const float* qkv, float* out, unsigned n, unsigned n_head, unsigned head_dim, float scale) {
+    vit_attention_rows<0>(qkv, out, n, n_head, head_dim, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(VIT_THREADS)
+    vit_attention_72(const float* qkv, float* out, unsigned n, unsigned n_head, unsigned head_dim, float scale) {
+    vit_attention_rows<72>(qkv, out, n, n_head, head_dim, scale);
+}
+
 #define VIT_MM_STEP 32
 #define VIT_MM_PAD 40  // halves a shared row: fragment reads of a warp hit distinct banks
 
+template <unsigned THREADS, unsigned X_LOADS, unsigned W_LOADS>
 __device__ __forceinline__ void vit_mm_fetch(const float* x, const __half* w, unsigned n, unsigned rows, unsigned k,
-                                             unsigned m0, unsigned n0, unsigned k0, float4 (&xr)[4],
-                                             uint4 (&wr)[2]) {
+                                             unsigned m0, unsigned n0, unsigned k0, float4 (&xr)[X_LOADS],
+                                             uint4 (&wr)[W_LOADS]) {
 #pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-        const unsigned at = threadIdx.x + VIT_THREADS * i, r = at / 8, c = at % 8 * 4;
+    for (unsigned i = 0; i < X_LOADS; ++i) {
+        const unsigned at = threadIdx.x + THREADS * i, r = at / 8, c = at % 8 * 4;
         xr[i] = m0 + r < n ? *reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + r) * k + k0 + c)
                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 #pragma unroll
-    for (unsigned i = 0; i < 2; ++i) {
-        const unsigned at = threadIdx.x + VIT_THREADS * i, r = at / 4, c = at % 4 * 8;
+    for (unsigned i = 0; i < W_LOADS; ++i) {
+        const unsigned at = threadIdx.x + THREADS * i, r = at / 4, c = at % 4 * 8;
         wr[i] = n0 + r < rows ? __ldg(reinterpret_cast<const uint4*>(w + static_cast<size_t>(n0 + r) * k + k0 + c))
                               : make_uint4(0, 0, 0, 0);
     }
@@ -241,25 +281,31 @@ __device__ __forceinline__ void vit_mm_fetch(const float* x, const __half* w, un
 // y = x w^T on the tensor cores, f16 products summed in f32: x holds n
 // inputs of k f32 values, each split into an f16 and the f16 of what is
 // left, which keeps the inputs to ~22 bits; w `rows` f16 rows of k, k a
-// multiple of VIT_MM_STEP and rows even. Eight warps share a block of 128
-// inputs times 128 rows, each warp 32 inputs times 64 rows; the next step
-// of k is fetched into registers while the current one multiplies.
-extern "C" __global__ void __launch_bounds__(VIT_THREADS)
-    vit_matmul(const float* x, const __half* w, float* y, unsigned n, unsigned rows, unsigned k) {
-    __shared__ __align__(16) __half xs[VIT_MM_INPUTS * VIT_MM_PAD];
-    __shared__ __align__(16) __half xl[VIT_MM_INPUTS * VIT_MM_PAD];
-    __shared__ __align__(16) __half ws[VIT_MM_ROWS * VIT_MM_PAD];
+// multiple of VIT_MM_STEP and rows even. The next step of k is fetched
+// into registers while the current one multiplies.
+template <unsigned INPUTS, unsigned ROWS, unsigned INPUT_WARPS, unsigned THREADS>
+__device__ __forceinline__ void vit_matmul_tile(const float* x, const __half* w, float* y,
+                                               unsigned n, unsigned rows, unsigned k) {
+    constexpr unsigned input_fragments = INPUTS / INPUT_WARPS / 16;
+    constexpr unsigned weight_fragments = ROWS / (THREADS / 32 / INPUT_WARPS) / 8;
+    constexpr unsigned x_loads = INPUTS * VIT_MM_STEP / (4 * THREADS);
+    constexpr unsigned w_loads = ROWS * VIT_MM_STEP / (8 * THREADS);
+    static_assert(weight_fragments % 2 == 0);
+    __shared__ __align__(16) __half xs[INPUTS * VIT_MM_PAD];
+    __shared__ __align__(16) __half xl[INPUTS * VIT_MM_PAD];
+    __shared__ __align__(16) __half ws[ROWS * VIT_MM_PAD];
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-    const unsigned m0 = blockIdx.x * VIT_MM_INPUTS, n0 = blockIdx.y * VIT_MM_ROWS;
-    const unsigned wm = warp % 4 * 32, wn = warp / 4 * 64;
-    float4 xr[4];
-    uint4 wr[2];
-    float acc[2][8][4] = {};
-    vit_mm_fetch(x, w, n, rows, k, m0, n0, 0, xr, wr);
+    const unsigned m0 = blockIdx.x * INPUTS, n0 = blockIdx.y * ROWS;
+    const unsigned wm = warp % INPUT_WARPS * 16 * input_fragments;
+    const unsigned wn = warp / INPUT_WARPS * 8 * weight_fragments;
+    float4 xr[x_loads];
+    uint4 wr[w_loads];
+    float acc[input_fragments][weight_fragments][4] = {};
+    vit_mm_fetch<THREADS>(x, w, n, rows, k, m0, n0, 0, xr, wr);
     for (unsigned k0 = 0; k0 < k; k0 += VIT_MM_STEP) {
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            const unsigned at = threadIdx.x + VIT_THREADS * i, r = at / 8, c = at % 8 * 4;
+        for (unsigned i = 0; i < x_loads; ++i) {
+            const unsigned at = threadIdx.x + THREADS * i, r = at / 8, c = at % 8 * 4;
             uint2 hi, lo;
             split_pair(xr[i].x, xr[i].y, hi.x, lo.x);
             split_pair(xr[i].z, xr[i].w, hi.y, lo.y);
@@ -267,37 +313,41 @@ extern "C" __global__ void __launch_bounds__(VIT_THREADS)
             *reinterpret_cast<uint2*>(xl + r * VIT_MM_PAD + c) = lo;
         }
 #pragma unroll
-        for (unsigned i = 0; i < 2; ++i) {
-            const unsigned at = threadIdx.x + VIT_THREADS * i, r = at / 4, c = at % 4 * 8;
+        for (unsigned i = 0; i < w_loads; ++i) {
+            const unsigned at = threadIdx.x + THREADS * i, r = at / 4, c = at % 4 * 8;
             *reinterpret_cast<uint4*>(ws + r * VIT_MM_PAD + c) = wr[i];
         }
         __syncthreads();
-        if (k0 + VIT_MM_STEP < k) vit_mm_fetch(x, w, n, rows, k, m0, n0, k0 + VIT_MM_STEP, xr, wr);
+        if (k0 + VIT_MM_STEP < k)
+            vit_mm_fetch<THREADS>(x, w, n, rows, k, m0, n0, k0 + VIT_MM_STEP, xr, wr);
 #pragma unroll
         for (unsigned kk = 0; kk < VIT_MM_STEP; kk += 16) {
-            unsigned a[2][2][4], b[8][2];
+            unsigned a[2][input_fragments][4], b[weight_fragments][2];
+            // Each warp loads its input fragments and pairs of weight
+            // fragments directly into the MMA register layout.
 #pragma unroll
             for (unsigned part = 0; part < 2; ++part)
 #pragma unroll
-                for (unsigned mi = 0; mi < 2; ++mi) {
-                    const __half* p = (part ? xl : xs) + (wm + 16 * mi + g) * VIT_MM_PAD + kk + 2 * t;
-                    a[part][mi][0] = *reinterpret_cast<const unsigned*>(p);
-                    a[part][mi][1] = *reinterpret_cast<const unsigned*>(p + 8 * VIT_MM_PAD);
-                    a[part][mi][2] = *reinterpret_cast<const unsigned*>(p + 8);
-                    a[part][mi][3] = *reinterpret_cast<const unsigned*>(p + 8 * VIT_MM_PAD + 8);
+                for (unsigned mi = 0; mi < input_fragments; ++mi) {
+                    const __half* p = (part ? xl : xs) + (wm + 16 * mi + lane % 16) * VIT_MM_PAD;
+                    ldsm_x4(a[part][mi], p + kk + 8 * (lane / 16));
                 }
 #pragma unroll
-            for (unsigned ni = 0; ni < 8; ++ni) {
-                const __half* p = ws + (wn + 8 * ni + g) * VIT_MM_PAD + kk + 2 * t;
-                b[ni][0] = *reinterpret_cast<const unsigned*>(p);
-                b[ni][1] = *reinterpret_cast<const unsigned*>(p + 8);
+            for (unsigned ni = 0; ni < weight_fragments; ni += 2) {
+                const __half* p = ws + (wn + 8 * ni + lane % 8 + 8 * (lane / 16)) * VIT_MM_PAD;
+                unsigned r[4];
+                ldsm_x4(r, p + kk + 8 * ((lane / 8) % 2));
+                b[ni][0] = r[0];
+                b[ni][1] = r[1];
+                b[ni + 1][0] = r[2];
+                b[ni + 1][1] = r[3];
             }
 #pragma unroll
             for (unsigned part = 0; part < 2; ++part)
 #pragma unroll
-                for (unsigned mi = 0; mi < 2; ++mi)
+                for (unsigned mi = 0; mi < input_fragments; ++mi)
 #pragma unroll
-                    for (unsigned ni = 0; ni < 8; ++ni) {
+                    for (unsigned ni = 0; ni < weight_fragments; ++ni) {
                         const unsigned(&am)[4] = a[part][mi];
                         mma_f16(acc[mi][ni], am[0], am[1], am[2], am[3], b[ni][0], b[ni][1]);
                     }
@@ -305,9 +355,9 @@ extern "C" __global__ void __launch_bounds__(VIT_THREADS)
         __syncthreads();
     }
 #pragma unroll
-    for (unsigned mi = 0; mi < 2; ++mi)
+    for (unsigned mi = 0; mi < input_fragments; ++mi)
 #pragma unroll
-        for (unsigned ni = 0; ni < 8; ++ni) {
+        for (unsigned ni = 0; ni < weight_fragments; ++ni) {
             const unsigned m = m0 + wm + 16 * mi + g, col = n0 + wn + 8 * ni + 2 * t;
             if (col >= rows) continue;
             if (m < n)
@@ -317,6 +367,16 @@ extern "C" __global__ void __launch_bounds__(VIT_THREADS)
                 *reinterpret_cast<float2*>(y + static_cast<size_t>(m + 8) * rows + col) =
                     make_float2(acc[mi][ni][2], acc[mi][ni][3]);
         }
+}
+
+extern "C" __global__ void __launch_bounds__(VIT_THREADS)
+    vit_matmul(const float* x, const __half* w, float* y, unsigned n, unsigned rows, unsigned k) {
+    vit_matmul_tile<128, 128, 4, VIT_THREADS>(x, w, y, n, rows, k);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    vit_matmul_narrow(const float* x, const __half* w, float* y, unsigned n, unsigned rows, unsigned k) {
+    vit_matmul_tile<32, 64, 2, 128>(x, w, y, n, rows, k);
 }
 
 #define VIT_FA_WARPS 4

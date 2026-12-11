@@ -32,6 +32,7 @@ use loader::Loader;
 
 /// An encoded image: one row of the language model's embedding width per
 /// image token, in row-major order over a `width x height` grid.
+#[derive(Clone)]
 pub struct Embeddings {
     pub rows: Vec<f32>,
     pub width: usize,
@@ -81,7 +82,7 @@ trait Projector<'a>: Send + Sync {
 /// A projector on a CUDA device.
 #[cfg(feature = "cuda")]
 trait CudaProjector {
-    fn encode(&self, pixels: &Pixels) -> Result<Embeddings, Error>;
+    fn encode(&mut self, pixels: &Pixels) -> Result<Embeddings, Error>;
 }
 
 /// A projector on the device, used by one thread at a time.
@@ -156,7 +157,7 @@ impl<'a> VisionEncoder<'a> {
     pub fn encode(&self, pixels: &Pixels) -> Result<Embeddings, Error> {
         #[cfg(feature = "cuda")]
         if let Some(device) = &self.device {
-            let device = device.lock().unwrap_or_else(|e| e.into_inner());
+            let mut device = device.lock().unwrap_or_else(|e| e.into_inner());
             return device.0.encode(pixels);
         }
         self.projector.encode(pixels)

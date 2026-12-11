@@ -13,6 +13,7 @@ use kinetic_gguf::GgufFile;
 use kinetic_models::speculative::Target;
 use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
 use kinetic_models::warm::{Runner, Warm};
+use kinetic_models::Input;
 
 /// Longer than a prompt pass of 512 tokens, to cut across one.
 const LEN: usize = 600;
@@ -43,6 +44,86 @@ fn run_cut(gpu: &VulkanModel, state: &mut VulkanState, tokens: &[u32], cut: usiz
         last = gpu.run(state, piece, false).unwrap().logits;
     }
     bits(&last)
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF and a Vulkan device"]
+fn image_grids_keep_their_shifts_through_decode_and_state_restore() {
+    let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+    let file = GgufFile::open(path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let gpu = VulkanModel::load(&model, 256, true).unwrap();
+    let image = |width: usize, height: usize, phase: usize| -> Vec<f32> {
+        (0..width * height * gpu.n_embd())
+            .map(|i| ((i * 67 + phase) % 127) as f32 / 127.0 - 0.5)
+            .collect()
+    };
+    let wide = image(13, 5, 1);
+    let tall = image(3, 7, 2);
+    let ids = prompt(gpu.n_vocab());
+    let media = [
+        Input::Tokens(&ids[..3]),
+        Input::Image {
+            rows: &wide,
+            width: 13,
+            height: 5,
+        },
+        Input::Tokens(&ids[3..5]),
+        Input::Image {
+            rows: &tall,
+            width: 3,
+            height: 7,
+        },
+    ];
+    let suffix = &ids[5..12];
+    let mut state = gpu.new_state().unwrap();
+
+    let invalid = [
+        media[0],
+        Input::Image {
+            rows: &wide,
+            width: 1,
+            height: 1,
+        },
+    ];
+    assert!(gpu.run_inputs(&mut state, &invalid).is_err());
+    assert!(state.is_empty());
+    gpu.run_inputs(&mut state, &media).unwrap();
+    assert_eq!(state.len(), 91);
+    let host = gpu.host_state(&model, &state).unwrap();
+
+    gpu.checkpoint(&mut state).unwrap();
+    let _ = gpu.run(&mut state, &ids[12..15], false).unwrap();
+    gpu.rollback(&mut state, 0).unwrap();
+    let expected = gpu.run(&mut state, suffix, false).unwrap().logits;
+
+    gpu.load_state(&mut state, &host).unwrap();
+    let restored = gpu.run(&mut state, suffix, false).unwrap().logits;
+    assert_eq!(bits(&restored), bits(&expected));
+
+    let mut cpu = model.new_state();
+    model.run_inputs(&mut cpu, &media, false);
+    let host_logits = model.run(&mut cpu, suffix, false).logits;
+    let (squared_error, squared_reference) =
+        expected
+            .iter()
+            .zip(host_logits)
+            .fold((0.0, 0.0), |(error, reference), (&device, host)| {
+                (error + (device - host).powi(2), reference + host.powi(2))
+            });
+    let relative_error = (squared_error / squared_reference).sqrt();
+    assert!(
+        relative_error < 0.025,
+        "relative logit error {relative_error}"
+    );
+
+    gpu.reset(&mut state).unwrap();
+    let after_reset = gpu.run(&mut state, suffix, false).unwrap().logits;
+    let fresh = gpu
+        .run(&mut gpu.new_state().unwrap(), suffix, false)
+        .unwrap()
+        .logits;
+    assert_eq!(bits(&after_reset), bits(&fresh));
 }
 
 #[test]

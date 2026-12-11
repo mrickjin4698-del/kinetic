@@ -8,31 +8,31 @@ use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
 use kinetic_models::warm::{DraftCache, DraftRead, Runner, Warm};
 use kinetic_models::{LoadError, Model, State};
 
-use crate::backend::{Backend, BackendProfile, Job, Timings};
-use crate::cpu::CpuBackend;
+use crate::backend::{image_inputs_in, Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::drafter::{self, Source};
 use crate::sequence::{self, DraftProgress, DraftRevision, Run, Sequence, PREFILL_CHUNK};
+use crate::visual_prefix::{Plan, VisualPrefix};
+use crate::ImageKey;
 
 /// Runs a model on a Vulkan GPU (AMD, Intel or NVIDIA) with the guarantees
-/// of [`CpuBackend`]: speculative decoding that changes no token, greedy or
+/// of [`crate::CpuBackend`]: speculative decoding that changes no token, greedy or
 /// seeded, reuse of the last sequence when a prompt extends it and, with a
 /// [`Warm`] cache, warm starts that give exactly the output of a cold run.
 /// With prompt passes on the matrix units, a continuation keeps the saved
 /// prompt and runs the reply as prompt, as in a cold run.
-/// Prompts with images run on the CPU, since the device takes only token
-/// ids.
+/// Image embeddings enter the same device prompt path as text embeddings.
 pub struct VulkanBackend<'a> {
     gpu: VulkanModel<'a>,
     model: &'a Model<'a>,
     decoder: Decoder<Ensemble<Source<VulkanModel<'a>>>>,
     cached: Option<Sequence<VulkanState>>,
+    visual: Option<VisualPrefix>,
     ahead: Option<DraftProgress>,
     /// Spacing for host marks that let edited drafts reuse recurrent state.
     draft_grid: Option<usize>,
     /// Where `cached` starts holding matrix-incompatible decode steps.
     reply_start: Option<usize>,
     warm: Option<Warm<'a>>,
-    cpu: CpuBackend<'a>,
     device: String,
     /// Whether the matrix path was asked for but left off for memory.
     matrix_dropped: bool,
@@ -91,11 +91,11 @@ impl<'a> VulkanBackend<'a> {
                 state,
                 tokens: Vec::new(),
             }),
+            visual: None,
             ahead: None,
             draft_grid: Warm::new(model, 0, 0).aligned(PREFILL_CHUNK).grid(),
             reply_start: None,
             warm: None,
-            cpu: CpuBackend::new(model),
             // receipts class devices by this name, so it says which path
             // gives the prompt's bits
             device: match gpu.matrix() {
@@ -151,10 +151,7 @@ impl<'a> VulkanBackend<'a> {
     pub fn without_drafts(mut self) -> Self {
         self.decoder.max_draft = 0;
         self.decoder.drafter = Ensemble::new(Vec::new());
-        VulkanBackend {
-            cpu: self.cpu.without_drafts(),
-            ..self
-        }
+        self
     }
 
     /// Starts every new sequence from the longest prefix `warm` holds, and
@@ -302,6 +299,7 @@ impl<'a> VulkanBackend<'a> {
         revision: DraftRevision,
         cache: DraftCache,
     ) -> Result<usize, DraftRead> {
+        self.clear_visual();
         let rewound = self.rewind_draft(prompt) || self.rewind_reply(prompt);
         let check_cache = rewound
             || self.exact_prefix(prompt).is_none()
@@ -358,6 +356,7 @@ impl<'a> VulkanBackend<'a> {
         policy: &mut impl Policy<VulkanModel<'a>>,
         mark_reply: bool,
     ) -> (Sequence<VulkanState>, usize, Option<Keep>) {
+        self.clear_visual();
         self.rewind_draft(prompt);
         self.rewind_reply(prompt);
         self.ahead = None;
@@ -438,6 +437,72 @@ impl<'a> VulkanBackend<'a> {
         }
         sequence::extend(&self.gpu, &mut self.decoder, policy, seq, prompt, chunk);
     }
+
+    fn clear_visual(&mut self) {
+        if self.visual.take().is_some() {
+            if let Some(seq) = self.cached.as_mut() {
+                device(self.gpu.reset(&mut seq.state));
+                seq.tokens.clear();
+            }
+            self.decoder.reset(&self.gpu);
+        }
+    }
+
+    fn prefill_images(
+        &mut self,
+        prompt: &[u32],
+        images: &[PromptImage],
+        keys: &[ImageKey],
+        policy: &mut impl Policy<VulkanModel<'a>>,
+        profile: Option<&mut BackendProfile>,
+    ) -> (Sequence<VulkanState>, usize) {
+        self.ahead = None;
+        self.reply_start = None;
+        self.decoder.reset(&self.gpu);
+        let plan = self
+            .visual
+            .take()
+            .filter(|_| !keys.is_empty())
+            .zip(self.cached.as_ref())
+            .map_or_else(Plan::default, |(visual, seq)| {
+                visual.plan(&seq.tokens, prompt, keys)
+            });
+        let old = self.cached.take().map(|sequence| sequence.state);
+        let mut state = match old {
+            Some(mut state) if plan.reuse > 0 => {
+                let at = device(self.gpu.truncate(self.model, &mut state, plan.reuse));
+                assert_eq!(at, plan.reuse);
+                state
+            }
+            old => self.empty_state(old),
+        };
+        state.retain_marks(&plan.checkpoints);
+        let runner = VulkanRunner {
+            gpu: &self.gpu,
+            model: self.model,
+            spare: Cell::new(None),
+        };
+        for (range, save) in plan.suffix(prompt.len() - 1) {
+            device(
+                self.gpu
+                    .run_inputs(&mut state, &image_inputs_in(prompt, images, range)),
+            );
+            if save {
+                runner.mark(&mut state);
+            }
+        }
+        self.decoder
+            .prefill(&self.gpu, policy, &mut state, prompt, prompt.len() - 1);
+        plan.report(profile);
+        self.visual = (!keys.is_empty()).then(|| VisualPrefix::new(keys, plan.checkpoints));
+        (
+            Sequence {
+                state,
+                tokens: prompt.to_vec(),
+            },
+            plan.reuse,
+        )
+    }
 }
 
 fn device<T>(r: kinetic_vulkan::Result<T>) -> T {
@@ -451,14 +516,21 @@ impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
         &mut self,
         prompt: &[u32],
         job: &Job,
+        images: &[ImageKey],
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
-        _profile: Option<&mut BackendProfile>,
+        profile: Option<&mut BackendProfile>,
     ) -> Timings {
         let start = Instant::now();
         let matrix = self.gpu.matrix();
         let mark_reply = matrix && job.max_tokens > 1 && self.draft_grid.is_some();
-        let (mut seq, cached_tokens, keep) = self.prefill(prompt, policy, mark_reply);
+        let visual_prompt = !images.is_empty() || !job.images.is_empty();
+        let (mut seq, cached_tokens, keep) = if !visual_prompt {
+            self.prefill(prompt, policy, mark_reply)
+        } else {
+            let (seq, reused) = self.prefill_images(prompt, job.images, images, policy, profile);
+            (seq, reused, None)
+        };
         let prefill = start.elapsed();
 
         let start = Instant::now();
@@ -467,8 +539,15 @@ impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
         if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
             let _ = warm.insert_owned(k.tokens, k.state, k.logits);
         }
-        // The token chosen last is never run.
-        self.reply_start = (matrix && seq.tokens.len() > prompt.len()).then_some(prompt.len());
+        if !visual_prompt {
+            // The token chosen last is never run.
+            self.reply_start = (matrix && seq.tokens.len() > prompt.len()).then_some(prompt.len());
+        } else if self.visual.is_none() {
+            // Direct backend callers can submit images without identities.
+            self.decoder.reset(&self.gpu);
+            device(self.gpu.reset(&mut seq.state));
+            seq.tokens.clear();
+        }
         self.cached = Some(seq);
         // where an offloaded model's time went, beside the run's summary
         if let Some(report) = self.gpu.expert_report() {
@@ -492,11 +571,18 @@ impl Backend for VulkanBackend<'_> {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings {
-        if job.images.is_empty() {
-            sequence::generate(self, prompt, job, emit, None)
-        } else {
-            self.cpu.generate(prompt, job, emit)
-        }
+        sequence::generate(self, prompt, job, &[], emit, None)
+    }
+
+    fn generate_prepared(
+        &mut self,
+        prompt: &[u32],
+        job: &Job,
+        images: &[ImageKey],
+        emit: &mut dyn FnMut(&[u32]) -> bool,
+        profile: Option<&mut BackendProfile>,
+    ) -> Timings {
+        sequence::generate(self, prompt, job, images, emit, profile)
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {
@@ -510,11 +596,23 @@ impl Backend for VulkanBackend<'_> {
     }
 
     fn reuses(&self, prompt: &[u32]) -> usize {
+        if self.visual.is_some() {
+            return 0;
+        }
         self.exact_prefix(prompt)
             .filter(|&len| len < prompt.len())
             .or_else(|| self.reply_prefix(prompt))
             .or_else(|| self.draft_cut(prompt))
             .unwrap_or(0)
+    }
+
+    fn reuses_image_prefix(&self, prompt: &[u32], images: &[ImageKey]) -> usize {
+        self.visual
+            .as_ref()
+            .zip(self.cached.as_ref())
+            .map_or(0, |(visual, seq)| {
+                visual.reuses(&seq.tokens, prompt, images)
+            })
     }
 
     fn run_ahead(&mut self, prompt: &[u32]) -> usize {

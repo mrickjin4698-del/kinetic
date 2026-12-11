@@ -125,7 +125,9 @@ impl VulkanModel<'_> {
             let bufs = layer.save(s, state.pos, &mut transfer)?;
             snapshot.push(host.mixer.state_from_buffers(bufs));
         }
-        Ok(State::from_layers(state.pos, snapshot, state.marks.clone()))
+        let mut host = State::from_layers(state.pos, snapshot, state.marks.clone());
+        host.image_shifts.clone_from(&state.image_shifts);
+        Ok(host)
     }
 
     /// A new device state holding `state`, the host form of one this model
@@ -142,6 +144,7 @@ impl VulkanModel<'_> {
         // An imported mark may have different values at the same length.
         dev.mark_is_live = false;
         dev.pos = state.pos;
+        dev.image_shifts.clone_from(&state.image_shifts);
         dev.checkpoint = None;
         let layers = self.slot_layers().zip(&mut dev.layers).zip(&state.layers);
         let mut transfer = self.gpu.snapshots.borrow_mut();
@@ -182,6 +185,7 @@ impl VulkanModel<'_> {
             }
         }
         state.marks.retain(|m| m.pos <= to);
+        state.image_shifts.retain(|&(end, _)| end <= to);
         state.mark_is_live = false;
         state.pos = to;
         Ok(to)
