@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use kinetic_models::speculative::{Decoder, Ensemble, Policy};
-use kinetic_models::warm::Warm;
+use kinetic_models::warm::{DraftCache, DraftRead, Warm};
 use kinetic_models::{Model, State};
 
 use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
@@ -226,20 +226,23 @@ impl<'a> CpuBackend<'a> {
     }
 
     /// Starts a draft from the current sequence or a faster cached prefix.
-    fn start_draft(&mut self, prompt: &[u32], follows: bool) -> bool {
-        let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_GRID)];
-        if !follows && head.is_empty() {
-            return false;
-        }
-        if !follows {
-            self.cached = self.cut_cached(head);
-        }
-        let resident = self.cached.as_ref().map_or(0, |s| s.tokens.len());
-        let restored = self
-            .warm
-            .as_mut()
-            .filter(|_| resident < head.len())
-            .and_then(|warm| warm.resume_on_if_faster(self.model, head, resident, None));
+    fn start_draft(
+        &mut self,
+        head: &[u32],
+        follows: bool,
+        cache: DraftCache,
+    ) -> Result<(), DraftRead> {
+        let resident = self.cached.as_ref().map_or(0, |seq| {
+            if follows {
+                seq.tokens.len()
+            } else {
+                self.cut_point(seq, head)
+            }
+        });
+        let restored = match self.warm.as_mut().filter(|_| resident < head.len()) {
+            Some(warm) => warm.resume_draft(self.model, head, resident, None, cache)?,
+            None => None,
+        };
         if !follows || restored.is_some() {
             self.decoder.reset(self.model);
             self.ahead = None;
@@ -249,15 +252,22 @@ impl<'a> CpuBackend<'a> {
                 state,
                 tokens: head[..hit].to_vec(),
             });
+        } else if !follows {
+            self.cached = self.cut_cached(head);
         }
         self.cached.get_or_insert_with(|| Sequence {
             state: self.model.new_state(),
             tokens: Vec::new(),
         });
-        true
+        Ok(())
     }
 
-    fn ahead_of(&mut self, prompt: &[u32], revision: DraftRevision) -> usize {
+    fn ahead_of(
+        &mut self,
+        prompt: &[u32],
+        revision: DraftRevision,
+        cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
         let _seat = self.model.seat();
         let rewound = self.rewind(prompt);
         let follows = self
@@ -270,11 +280,18 @@ impl<'a> CpuBackend<'a> {
             .as_ref()
             .is_some_and(|s| s.tokens.starts_with(prompt));
         if !follows && covers {
-            return prompt.len();
+            return Ok(prompt.len());
         }
-        let check_cache = !follows || rewound || self.ahead.is_none_or(|a| a.revision != revision);
-        if check_cache && !self.start_draft(prompt, follows) {
-            return 0;
+        let check_cache = !follows
+            || rewound
+            || self.ahead.is_none_or(|a| a.revision != revision)
+            || matches!(&cache, DraftCache::Memory(Some(_)));
+        if check_cache {
+            let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_GRID)];
+            if !follows && head.is_empty() {
+                return Ok(0);
+            }
+            self.start_draft(head, follows, cache)?;
         }
         let grid = self.warm.as_ref().and_then(Warm::grid);
         let seq = self.cached.as_mut().expect("a cached sequence");
@@ -303,7 +320,7 @@ impl<'a> CpuBackend<'a> {
         if ran && grid.is_some_and(|g| (seq.tokens.len() - base).is_multiple_of(g)) {
             self.model.mark(&mut seq.state);
         }
-        seq.tokens.len()
+        Ok(seq.tokens.len())
     }
 
     /// A new sequence run up to the end of `prompt` with the token after it
@@ -400,10 +417,25 @@ impl Backend for CpuBackend<'_> {
     }
 
     fn run_ahead(&mut self, prompt: &[u32]) -> usize {
-        self.ahead_of(prompt, DraftRevision::Length(prompt.len()))
+        self.ahead_of(
+            prompt,
+            DraftRevision::Length(prompt.len()),
+            DraftCache::Inline,
+        )
+        .unwrap_or_else(|_| unreachable!("inline draft cache read"))
     }
 
     fn run_ahead_for(&mut self, prompt: &[u32], revision: u64) -> usize {
-        self.ahead_of(prompt, DraftRevision::Request(revision))
+        self.run_draft_step(prompt, revision, DraftCache::Inline)
+            .unwrap_or_else(|_| unreachable!("inline draft cache read"))
+    }
+
+    fn run_draft_step(
+        &mut self,
+        prompt: &[u32],
+        revision: u64,
+        cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
+        self.ahead_of(prompt, DraftRevision::Request(revision), cache)
     }
 }

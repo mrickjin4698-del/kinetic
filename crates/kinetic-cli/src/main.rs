@@ -1003,6 +1003,7 @@ fn with_engine(
     let receipts = receipt::receipts(path, kind, &device, matrix, runtime, context)?;
     let mut engine = Engine::new(name, file.source().header(), first, context)?
         .with_backends(backends)
+        .with_draft_model(&model)
         .with_receipts(receipts);
     if runtime.is_off(Tech::ZeroWait) {
         engine = engine.without_zero_wait();

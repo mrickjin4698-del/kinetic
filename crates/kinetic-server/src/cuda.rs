@@ -7,7 +7,7 @@ use std::time::Instant;
 use kinetic_cuda::MAX_BATCH;
 use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, PREFILL_GRID};
 use kinetic_models::speculative::{Decoder, Ensemble, Policy};
-use kinetic_models::warm::{PrefillProfile, Runner, Warm};
+use kinetic_models::warm::{DraftCache, DraftRead, PrefillProfile, Runner, Warm};
 use kinetic_models::{LoadError, Model, Seat, State};
 
 use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
@@ -533,16 +533,24 @@ impl<'a> CudaBackend<'a> {
     }
 
     /// Starts a draft from the current sequence or a faster cached prefix.
-    fn start_draft(&mut self, prompt: &[u32], follows: bool, seat: &Seat<'_>) -> bool {
+    fn start_draft(
+        &mut self,
+        prompt: &[u32],
+        follows: bool,
+        seat: &Seat<'_>,
+        cache: DraftCache,
+    ) -> Result<bool, DraftRead> {
         let head = &prompt[..sequence::ahead_end(0, prompt.len(), self.gpu.prefill_batch())];
         if !follows && head.is_empty() {
-            return false;
+            return Ok(false);
         }
-        if !follows {
-            self.cut(prompt, usize::MAX);
-            self.ahead = None;
-        }
-        let resident = self.cached.as_ref().map_or(0, |s| s.tokens.len());
+        let resident = self.cached.as_ref().map_or(0, |seq| {
+            if follows || seq.continues(prompt) {
+                seq.tokens.len()
+            } else {
+                self.cut_point(seq, prompt, usize::MAX)
+            }
+        });
         if let Some(warm) = self.warm.as_mut().filter(|_| resident < head.len()) {
             let (spare, tokens) = self
                 .cached
@@ -553,20 +561,28 @@ impl<'a> CudaBackend<'a> {
                 model: self.model,
                 spare: Cell::new(spare),
             };
-            self.cached = match warm.resume_on_if_faster(&runner, head, resident, Some(seat)) {
-                Some((state, hit)) => {
+            match warm.resume_draft(&runner, head, resident, Some(seat), cache) {
+                Ok(Some((state, hit))) => {
                     self.decoder.reset(&self.gpu);
                     self.ahead = None;
-                    Some(Sequence {
+                    self.cached = Some(Sequence {
                         state,
                         tokens: head[..hit].to_vec(),
-                    })
+                    });
+                    return Ok(true);
                 }
-                None => runner
-                    .spare
-                    .into_inner()
-                    .map(|state| Sequence { state, tokens }),
-            };
+                pending => {
+                    self.cached = runner
+                        .spare
+                        .into_inner()
+                        .map(|state| Sequence { state, tokens });
+                    pending?;
+                }
+            }
+        }
+        if !follows {
+            self.cut(prompt, usize::MAX);
+            self.ahead = None;
         }
         if self.cached.is_none() {
             self.decoder.reset(&self.gpu);
@@ -575,10 +591,15 @@ impl<'a> CudaBackend<'a> {
                 tokens: Vec::new(),
             });
         }
-        true
+        Ok(true)
     }
 
-    fn ahead_of(&mut self, prompt: &[u32], revision: DraftRevision) -> usize {
+    fn ahead_of(
+        &mut self,
+        prompt: &[u32],
+        revision: DraftRevision,
+        cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
         let gpu = Arc::clone(&self.gpu);
         let seat = gpu.seat();
         self.settle_for(prompt);
@@ -590,11 +611,14 @@ impl<'a> CudaBackend<'a> {
         // a stale draft the sequence already covers must not throw it away
         let covers = cached.is_some_and(|s| s.tokens.starts_with(prompt));
         if !follows && covers {
-            return prompt.len();
+            return Ok(prompt.len());
         }
-        let check_cache = !follows || rewound || self.ahead.is_none_or(|a| a.revision != revision);
-        if check_cache && !self.start_draft(prompt, follows, &seat) {
-            return 0;
+        let check_cache = !follows
+            || rewound
+            || self.ahead.is_none_or(|a| a.revision != revision)
+            || matches!(&cache, DraftCache::Memory(Some(_)));
+        if check_cache && !self.start_draft(prompt, follows, &seat, cache)? {
+            return Ok(0);
         }
         let grid = self.warm.as_ref().and_then(Warm::grid);
         let mut seq = self.cached.take().expect("a cached sequence");
@@ -625,7 +649,7 @@ impl<'a> CudaBackend<'a> {
         }
         let len = seq.tokens.len();
         self.cached = Some(seq);
-        len
+        Ok(len)
     }
 }
 
@@ -763,11 +787,26 @@ impl Backend for CudaBackend<'_> {
     }
 
     fn run_ahead(&mut self, prompt: &[u32]) -> usize {
-        self.ahead_of(prompt, DraftRevision::Length(prompt.len()))
+        self.ahead_of(
+            prompt,
+            DraftRevision::Length(prompt.len()),
+            DraftCache::Inline,
+        )
+        .unwrap_or_else(|_| unreachable!("inline draft cache read"))
     }
 
     fn run_ahead_for(&mut self, prompt: &[u32], revision: u64) -> usize {
-        self.ahead_of(prompt, DraftRevision::Request(revision))
+        self.run_draft_step(prompt, revision, DraftCache::Inline)
+            .unwrap_or_else(|_| unreachable!("inline draft cache read"))
+    }
+
+    fn run_draft_step(
+        &mut self,
+        prompt: &[u32],
+        revision: u64,
+        cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
+        self.ahead_of(prompt, DraftRevision::Request(revision), cache)
     }
 
     fn unsettled(&self) -> bool {

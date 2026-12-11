@@ -59,7 +59,9 @@ fn a_drafted_message_is_reused_by_its_request() {
     let file = GgufFile::open(&path).unwrap();
     let model = kinetic_models::load(&file).unwrap();
     let engine = |zero_wait: bool| {
-        let engine = Engine::new("m", file.header(), backend(&model), 4096).unwrap();
+        let engine = Engine::new("m", file.header(), backend(&model), 4096)
+            .unwrap()
+            .with_draft_model(&model);
         if zero_wait {
             engine
         } else {

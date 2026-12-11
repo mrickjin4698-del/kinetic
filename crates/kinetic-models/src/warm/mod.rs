@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocks::MixerState;
 use crate::{Model, Seat, State};
-use disk::Disk;
+use disk::{Disk, Indexed};
 use hash::Hasher;
 
 /// Marks are taken at multiples of this many tokens, or of a larger
@@ -216,6 +216,84 @@ struct Saved {
 
 /// Snapshot, reusable tokens, and seconds per token of its original prefill.
 type CacheHit = (Arc<Saved>, usize, f64);
+
+/// How a draft can read the warm cache during this batch.
+pub enum DraftCache {
+    /// Read a disk hit before returning to the caller.
+    Inline,
+    /// Hand a disk hit back to a caller that can release its inference slot.
+    Deferred,
+    /// Use memory and the result of a deferred read, if it succeeded.
+    Memory(Option<PreparedDraft>),
+}
+
+/// A disk hit selected for a draft, with everything needed to read it on
+/// the host while the inference slot is free.
+pub struct DraftRead {
+    model_addr: usize,
+    memory: Arc<Mutex<Memory>>,
+    budget: usize,
+    grid: Option<usize>,
+    disk: Arc<Disk>,
+    file: Arc<Indexed>,
+    hit: usize,
+}
+
+/// A decoded snapshot awaiting adoption by an idle slot.
+pub struct PreparedDraft {
+    read: DraftRead,
+    saved: Arc<Saved>,
+    measured_rate: Option<f64>,
+}
+
+impl DraftRead {
+    /// Reads and verifies the snapshot using the same model as the slot.
+    pub fn load(self, model: &Model<'_>) -> Option<PreparedDraft> {
+        if self.model_addr != std::ptr::from_ref(model).addr() {
+            return None;
+        }
+        let mut measured_rate = None;
+        let saved = self
+            .file
+            .read_shared(model, self.hit, self.budget, |keep| {
+                // Another slot may have filled memory after our lookup.
+                let meta = &self.file.header.meta;
+                let cached = self
+                    .memory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.meta.matches_disk_prefix(meta, keep)
+                            && (keep < meta.tokens.len() || !entry.saved.logits.is_empty())
+                    })
+                    .map(|entry| Arc::clone(&entry.saved));
+                if cached.is_some() {
+                    return cached;
+                }
+
+                let start = Instant::now();
+                let entry = self.disk.load(&self.file, model, keep).ok()?;
+                measured_rate =
+                    Some(start.elapsed().as_secs_f64() / self.file.file_bytes.max(1) as f64);
+                let saved = Arc::clone(&entry.saved);
+                keep_entry(&self.memory, self.budget, self.grid, entry, false);
+                Some(saved)
+            })?;
+        Some(PreparedDraft {
+            read: self,
+            saved,
+            measured_rate,
+        })
+    }
+}
+
+struct Lookup {
+    memory: Option<CacheHit>,
+    disk: Option<DraftRead>,
+    common: usize,
+}
 
 impl Entry {
     fn new(meta: Meta, state: State, logits: Vec<f32>) -> Entry {
@@ -479,13 +557,53 @@ impl<'m> Warm<'m> {
         resident: usize,
         seat: Option<&Seat<'_>>,
     ) -> Option<(R::State, usize)> {
+        self.resume_draft(runner, prompt, resident, seat, DraftCache::Inline)
+            .unwrap_or_else(|_| unreachable!("inline cache read"))
+    }
+
+    /// Checks the cache for a draft, optionally handing a disk hit back for
+    /// the caller to load. A loaded hit is ranked again against the current
+    /// resident prefix and any other memory hits.
+    pub fn resume_draft<R: Runner>(
+        &mut self,
+        runner: &R,
+        prompt: &[u32],
+        resident: usize,
+        seat: Option<&Seat<'_>>,
+        cache: DraftCache,
+    ) -> Result<Option<(R::State, usize)>, DraftRead> {
         assert!(!prompt.is_empty(), "empty prompt");
-        let (selected, _) = self.find(prompt, runner.restore_rate(), resident, seat, false);
+        let rate = runner.restore_rate();
+        let selected = match cache {
+            DraftCache::Inline => self.find(prompt, rate, resident, seat, false).0,
+            DraftCache::Deferred => {
+                let lookup = self.rank(prompt, rate, resident, false, true, None);
+                if let Some(read) = lookup.disk {
+                    return Err(read);
+                }
+                self.touch(lookup.memory)
+            }
+            DraftCache::Memory(prepared) => {
+                let prepared = prepared.filter(|p| {
+                    Arc::ptr_eq(&p.read.memory, &self.memory)
+                        && p.read.model_addr == std::ptr::from_ref(self.model).addr()
+                        && self
+                            .disk
+                            .as_ref()
+                            .is_some_and(|d| Arc::ptr_eq(&p.read.disk, d))
+                });
+                if let Some(ready) = &prepared {
+                    self.note_read(ready);
+                }
+                let lookup = self.rank(prompt, rate, resident, false, false, prepared);
+                self.touch(lookup.memory)
+            }
+        };
         if resident > 0 && selected.is_none() {
-            return None;
+            return Ok(None);
         }
         let (state, hit, _, _) = self.restore(runner, None, selected);
-        Some((state, hit))
+        Ok(Some((state, hit)))
     }
 
     /// The restored state, its length, the logits requested at `logits_at`
@@ -598,43 +716,13 @@ impl<'m> Warm<'m> {
         saved
     }
 
-    fn keep(&self, mut entry: Entry, drop_covered: bool) {
-        if self.budget == 0
-            || (entry.expanded_bytes > self.budget
-                && resident_bytes(std::slice::from_ref(&entry)) > self.budget)
-        {
-            return;
-        }
-        let mut memory = self.memory();
-        if entry.saved.logits.is_empty()
-            && memory.entries.iter().any(|existing| {
-                existing.meta.covers(&entry.meta, None)
-                    || (existing.meta.tokens == entry.meta.tokens
-                        && !existing.saved.logits.is_empty())
-            })
-        {
-            return;
-        }
-        memory.entries.retain(|e| {
-            !(drop_covered || entry.meta.tokens == e.meta.tokens)
-                || !entry.meta.covers(&e.meta, self.grid)
-        });
-        memory.clock += 1;
-        entry.used = memory.clock;
-        memory.entries.push(entry);
-        // The expanded sizes give a quick upper bound before checking sharing.
-        while memory
-            .entries
-            .iter()
-            .map(|e| e.expanded_bytes)
-            .sum::<usize>()
-            > self.budget
-            && resident_bytes(&memory.entries) > self.budget
-        {
-            let oldest = (0..memory.entries.len())
-                .min_by_key(|&i| memory.entries[i].used)
-                .expect("over budget with no entries");
-            memory.entries.swap_remove(oldest);
+    fn keep(&self, entry: Entry, drop_covered: bool) {
+        keep_entry(&self.memory, self.budget, self.grid, entry, drop_covered);
+    }
+
+    fn note_read(&mut self, ready: &PreparedDraft) {
+        if let Some(measured) = ready.measured_rate {
+            self.load_rate = average(Some(self.load_rate), measured);
         }
     }
 
@@ -649,6 +737,35 @@ impl<'m> Warm<'m> {
         seat: Option<&Seat<'_>>,
         need_logits: bool,
     ) -> (Option<CacheHit>, usize) {
+        let lookup = self.rank(prompt, initial_rate, resident, need_logits, true, None);
+        if let Some(read) = lookup.disk {
+            let load = || read.load(self.model);
+            let ready = match seat {
+                Some(seat) => seat.away(load),
+                None => load(),
+            };
+            if let Some(ready) = ready {
+                self.note_read(&ready);
+                let hit = (
+                    ready.saved,
+                    ready.read.hit,
+                    ready.read.file.header.meta.rate,
+                );
+                return (Some(hit), lookup.common);
+            }
+        }
+        (self.touch(lookup.memory), lookup.common)
+    }
+
+    fn rank(
+        &self,
+        prompt: &[u32],
+        initial_rate: f64,
+        resident: usize,
+        need_logits: bool,
+        allow_disk: bool,
+        prepared: Option<PreparedDraft>,
+    ) -> Lookup {
         let rate = self.rate;
         let align = self.align;
         let prefix_rate = self.prefix_restore_rate.unwrap_or(initial_rate);
@@ -699,7 +816,7 @@ impl<'m> Warm<'m> {
                 })
                 .map(|(i, (hit, gain))| (i, hit, gain))
         };
-        let in_memory = best(
+        let mut in_memory = best(
             &mut memory
                 .entries
                 .iter()
@@ -711,73 +828,53 @@ impl<'m> Warm<'m> {
         });
         // A candidate owns its snapshot while another slot updates the cache.
         drop(memory);
+        if let Some(ready) = prepared {
+            let meta = &ready.read.file.header.meta;
+            let (hit, gain) = gain(meta, !ready.saved.logits.is_empty(), 0.0);
+            if hit == ready.read.hit && gain > 0.0 && in_memory.as_ref().is_none_or(|m| gain > m.3)
+            {
+                in_memory = Some((ready.saved, hit, meta.rate, gain));
+            }
+        }
         let load_rate = self.load_rate;
-        let disk = self.disk.as_ref();
-        let on_disk = disk.and_then(|d| {
-            let files = d.files();
-            let (i, hit, gain) = best(
+        let disk = self.disk.as_ref().filter(|_| allow_disk).and_then(|disk| {
+            let files = disk.files();
+            let (i, hit, _) = best(
                 &mut files
                     .iter()
                     .map(|f| gain(&f.header.meta, true, f.file_bytes as f64 * load_rate)),
-            )?;
-            Some((Arc::clone(&files[i]), hit, gain))
+            )
+            .filter(|&(_, _, disk_gain)| in_memory.as_ref().is_none_or(|m| disk_gain > m.3))?;
+            Some(DraftRead {
+                model_addr: std::ptr::from_ref(self.model).addr(),
+                memory: Arc::clone(&self.memory),
+                budget: self.budget,
+                grid: self.grid,
+                disk: Arc::clone(disk),
+                file: Arc::clone(&files[i]),
+                hit,
+            })
         });
-        let disk = disk.zip(on_disk);
-        if let Some((disk, (file, hit, _))) =
-            disk.filter(|d| in_memory.as_ref().is_none_or(|m| d.1 .2 > m.3))
-        {
-            let load = || {
-                let mut elapsed = None;
-                let saved = file.read_shared(self.model, hit, self.budget, |keep| {
-                    // Another slot may have filled memory after our lookup.
-                    let meta = &file.header.meta;
-                    let cached = self
-                        .memory()
-                        .entries
-                        .iter()
-                        .find(|entry| {
-                            entry.meta.matches_disk_prefix(meta, keep)
-                                && (keep < meta.tokens.len() || !entry.saved.logits.is_empty())
-                        })
-                        .map(|entry| Arc::clone(&entry.saved));
-                    if cached.is_some() {
-                        return cached;
-                    }
-
-                    let start = Instant::now();
-                    let entry = disk.load(&file, self.model, keep).ok()?;
-                    elapsed = Some(start.elapsed());
-                    let saved = Arc::clone(&entry.saved);
-                    self.keep(entry, false);
-                    Some(saved)
-                });
-                (saved, elapsed)
-            };
-            let (saved, elapsed) = match seat {
-                Some(seat) => seat.away(load),
-                None => load(),
-            };
-            if let Some(elapsed) = elapsed {
-                let measured = elapsed.as_secs_f64() / file.file_bytes.max(1) as f64;
-                self.load_rate = average(Some(self.load_rate), measured);
-            }
-            if let Some(saved) = saved {
-                return (Some((saved, hit, file.header.meta.rate)), common);
-            }
+        Lookup {
+            memory: in_memory.map(|(saved, hit, rate, _)| (saved, hit, rate)),
+            disk,
+            common,
         }
-        let selected = in_memory.map(|(saved, hit, rate, _)| {
+    }
+
+    fn touch(&self, selected: Option<CacheHit>) -> Option<CacheHit> {
+        if let Some((saved, _, _)) = &selected {
             let mut memory = self.memory();
             if let Some(i) = memory
                 .entries
                 .iter()
-                .position(|e| Arc::ptr_eq(&e.saved, &saved))
+                .position(|e| Arc::ptr_eq(&e.saved, saved))
             {
                 memory.clock += 1;
                 memory.entries[i].used = memory.clock;
             }
-            (saved, hit, rate)
-        });
-        (selected, common)
+        }
+        selected
     }
 
     /// Runs `tokens` in batches that end on the grid, at length `branch`
@@ -818,6 +915,49 @@ impl<'m> Warm<'m> {
             rest = tail;
         }
         logits
+    }
+}
+
+fn keep_entry(
+    cache: &Mutex<Memory>,
+    budget: usize,
+    grid: Option<usize>,
+    mut entry: Entry,
+    drop_covered: bool,
+) {
+    if budget == 0
+        || (entry.expanded_bytes > budget && resident_bytes(std::slice::from_ref(&entry)) > budget)
+    {
+        return;
+    }
+    let mut memory = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if entry.saved.logits.is_empty()
+        && memory.entries.iter().any(|existing| {
+            existing.meta.covers(&entry.meta, None)
+                || (existing.meta.tokens == entry.meta.tokens && !existing.saved.logits.is_empty())
+        })
+    {
+        return;
+    }
+    memory.entries.retain(|e| {
+        !(drop_covered || entry.meta.tokens == e.meta.tokens) || !entry.meta.covers(&e.meta, grid)
+    });
+    memory.clock += 1;
+    entry.used = memory.clock;
+    memory.entries.push(entry);
+    // The expanded sizes give a quick upper bound before checking sharing.
+    while memory
+        .entries
+        .iter()
+        .map(|e| e.expanded_bytes)
+        .sum::<usize>()
+        > budget
+        && resident_bytes(&memory.entries) > budget
+    {
+        let oldest = (0..memory.entries.len())
+            .min_by_key(|&i| memory.entries[i].used)
+            .expect("over budget with no entries");
+        memory.entries.swap_remove(oldest);
     }
 }
 

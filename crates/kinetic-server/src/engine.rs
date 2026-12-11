@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use kinetic_gguf::Gguf;
 use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::speculative::dry_breakers;
+use kinetic_models::warm::DraftCache;
+use kinetic_models::Model;
 use kinetic_tokenizer::Tokenizer;
 use kinetic_vision::VisionEncoder;
 use serde_json::{Map, Value};
@@ -169,6 +171,9 @@ pub struct Engine<'a> {
     waiting: AtomicUsize,
     /// Calls to [`Engine::prefill`] so far; each gives way to the next.
     drafts: AtomicU64,
+    draft_model: Option<&'a Model<'a>>,
+    /// Only one draft can read a snapshot outside a slot at a time.
+    draft_reader: Mutex<()>,
     zero_wait: bool,
     receipts: Option<Receipts>,
 }
@@ -235,6 +240,8 @@ impl<'a> Engine<'a> {
             freed: Condvar::new(),
             waiting: AtomicUsize::new(0),
             drafts: AtomicU64::new(0),
+            draft_model: None,
+            draft_reader: Mutex::new(()),
             zero_wait: true,
             receipts: None,
         })
@@ -264,6 +271,13 @@ impl<'a> Engine<'a> {
     /// Turns Zero Wait off: [`Engine::prefill`] then runs nothing.
     pub fn without_zero_wait(mut self) -> Self {
         self.zero_wait = false;
+        self
+    }
+
+    /// Uses the backends' model to read Zero Wait snapshots on the host
+    /// between slot leases.
+    pub fn with_draft_model(mut self, model: &'a Model<'a>) -> Self {
+        self.draft_model = Some(model);
         self
     }
 
@@ -819,7 +833,37 @@ impl Engine<'_> {
         let me = self.drafts.fetch_add(1, Ordering::SeqCst) + 1;
         let live = || self.drafts.load(Ordering::SeqCst) == me;
         let mut ran = None;
-        while let Some(now) = self.on_idle_backend(&ids, live, |_, b| b.run_ahead_for(&ids, me)) {
+        let mut tried_disk = false;
+        while let Some(step) = self.on_idle_backend(&ids, live, |_, b| {
+            let cache = match (self.draft_model, tried_disk) {
+                (None, _) => DraftCache::Inline,
+                (Some(_), false) => DraftCache::Deferred,
+                (Some(_), true) => DraftCache::Memory(None),
+            };
+            b.run_draft_step(&ids, me, cache)
+        }) {
+            let now = match step {
+                Ok(now) => now,
+                Err(read) => {
+                    // The slot has returned to the pool. A newer draft may
+                    // use the idle slot while this snapshot is being read.
+                    if tried_disk || !live() || self.waiting.load(Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    tried_disk = true;
+                    let reader = self.draft_reader.try_lock().ok();
+                    let prepared = reader
+                        .as_ref()
+                        .and(self.draft_model)
+                        .and_then(|model| read.load(model));
+                    let Some(Ok(now)) = self.on_idle_backend(&ids, live, |_, b| {
+                        b.run_draft_step(&ids, me, DraftCache::Memory(prepared))
+                    }) else {
+                        break;
+                    };
+                    now
+                }
+            };
             if ran == Some(now) {
                 break;
             }

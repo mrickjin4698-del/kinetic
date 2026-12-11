@@ -497,6 +497,33 @@ fn disk_restore_must_pay_for_the_extra_tokens_over_resident() {
     assert_eq!(profile.common_prefix_tokens, prompt.len());
     assert_eq!(bits(&restored.logits), bits(&expected));
 
+    let read_draft = |warm: &mut Warm<'_>| {
+        warm.load_rate = load_rate;
+        let Err(read) = warm.resume_draft(&model, &prompt, 8, None, DraftCache::Deferred) else {
+            panic!("expected a deferred read");
+        };
+        read.load(&model).expect("valid snapshot")
+    };
+    let ready = read_draft(&mut warm);
+    let result = warm.resume_draft(&model, &prompt, 27, None, DraftCache::Memory(Some(ready)));
+    assert!(
+        matches!(result, Ok(None)),
+        "keep the current resident prefix"
+    );
+
+    let ready = read_draft(&mut warm);
+    let Ok(Some((mut resumed, hit))) =
+        warm.resume_draft(&model, &prompt, 8, None, DraftCache::Memory(Some(ready)))
+    else {
+        panic!("expected to restore the deferred hit");
+    };
+    assert_eq!(hit, prompt.len());
+    let next = 17;
+    assert_eq!(
+        bits(&model.forward(&mut resumed, next)),
+        bits(&model.forward(&mut state, next))
+    );
+
     let path = std::fs::read_dir(&dir)
         .unwrap()
         .next()

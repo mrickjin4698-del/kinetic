@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use kinetic_grammar::{Grammar, Vocabulary};
+use kinetic_models::warm::{DraftCache, DraftRead};
 use kinetic_models::Input;
 use kinetic_vision::Embeddings;
 
@@ -123,6 +124,17 @@ pub trait Backend: Send {
     /// across batches, including when another request runs between them.
     fn run_ahead_for(&mut self, prompt: &[u32], _revision: u64) -> usize {
         self.run_ahead(prompt)
+    }
+
+    /// Runs one draft batch or returns a disk read for the scheduler to
+    /// finish before trying the batch again.
+    fn run_draft_step(
+        &mut self,
+        prompt: &[u32],
+        revision: u64,
+        _cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
+        Ok(self.run_ahead_for(prompt, revision))
     }
 
     /// Whether the last request left work that the next one to continue

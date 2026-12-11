@@ -1010,6 +1010,31 @@ With a damaged snapshot, the candidate discarded the file and prepared
 The CPU and CUDA Zero Wait regressions and the 18 stateful Responses
 checks passed on the candidate.
 
+### Zero Wait yields its slot during snapshot reads
+
+Zero Wait returns the inference slot before reading and verifying a
+snapshot on the host. The current draft compares the decoded snapshot
+with the slot's resident prefix when it resumes. Each engine allows one
+draft read at a time.
+
+Against `2f3bc7e`, each build ran four fresh servers on the same
+single-slot CUDA setup above. A short Responses request arrived after the
+long draft had read 34–36 MB of a 1,036 MB snapshot. The two requests used
+different prefixes. Both builds served the short request's expected text.
+
+| Measurement | Before | After |
+|:---|---:|---:|
+| Short request queue median (ms) | 822.5 | 0.001 |
+| Short request time to first text median (ms) | 876.8 | 36.8 |
+| Long draft prefill median (ms) | 908.7 | 889.0 |
+| Tokens reused by the subsequent long request | 12,288 | 12,480 |
+
+A newer draft prepared 800 tokens while the old snapshot was still being
+read. The old draft returned zero prepared tokens, and the next request
+reused the newer draft's 800 tokens. In a separate run, the cache rejected
+a damaged snapshot and prepared all 12,480 tokens by recomputing. The short
+request started during the failed read and waited less than 1 ms for a slot.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
