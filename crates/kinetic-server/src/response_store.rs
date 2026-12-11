@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -30,6 +30,17 @@ impl ResponseStore {
                  response_json TEXT NOT NULL
              );",
         )?;
+        // Switching an existing rollback database to WAL requires an
+        // exclusive lock. A concurrent connection can defer the switch.
+        match connection.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) => {}
+            Err(error) => return Err(error),
+        }
         Ok(Self(Mutex::new(connection)))
     }
 
@@ -125,6 +136,42 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn file_store_opens_existing_rows_with_wal_and_full_sync() {
+        let path = std::env::temp_dir().join(format!(
+            "kinetic-responses-{:016x}.sqlite3",
+            crate::server::id_nonce()
+        ));
+        let root = json!({"id": "root", "output": []});
+        let user = json!({"role": "user", "content": "Read the east gauge."});
+        {
+            let store = ResponseStore::open(&path).unwrap();
+            store
+                .connection()
+                .unwrap()
+                .pragma_update(None, "journal_mode", "DELETE")
+                .unwrap();
+            store.insert(std::slice::from_ref(&user), &root).unwrap();
+        }
+        {
+            let store = ResponseStore::open(&path).unwrap();
+            {
+                let connection = store.connection().unwrap();
+                let journal: String = connection
+                    .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                    .unwrap();
+                let synchronous: i64 = connection
+                    .pragma_query_value(None, "synchronous", |row| row.get(0))
+                    .unwrap();
+                assert_eq!(journal, "wal");
+                assert_eq!(synchronous, 2);
+            }
+            assert_eq!(store.get("root").unwrap(), root);
+            assert_eq!(store.history("root").unwrap(), [user]);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn stored_history_follows_the_selected_branch() {

@@ -232,6 +232,30 @@ Use a new output directory for each run. The script keeps the server log, respon
 python scripts/bench_responses.py <kinetic-binary> <model.gguf> <new-output-directory> --timing --pairs 16
 ```
 
+### Stored Responses commit latency
+
+File-backed stores use SQLite's write-ahead log with full synchronization
+when WAL is available. A stored tool response is committed before the
+server sends the call and the terminal event.
+
+The CUDA comparison against `1718837` used Qwen3.5-4B Q8_0 on the RTX
+5070 Ti Laptop GPU. There were two fresh servers per build in alternating
+order, reversing the order for the second pair. Each server ran 12 measured
+tool rounds after two warm-up rounds. Both steps in each round were stored
+locally. The instructions were stable and the disk prompt cache was disabled.
+
+| Server phase | Rollback journal P50 / P95 (ms) | WAL P50 / P95 (ms) |
+|:---|---:|---:|
+| Tool response persistence | 8.04 / 10.32 | 2.90 / 3.66 |
+| Follow-up response persistence | 7.82 / 9.65 | 2.62 / 3.37 |
+| Tool request through terminal event | 698.1 / 748.0 | 691.7 / 736.3 |
+
+Every measured tool round returned the expected code. The 18 stateful
+Responses checks passed, including recovery after process termination.
+The candidate also read an old store with a concurrent reader holding
+the rollback database open. After the reader closed it, the candidate
+opened the same store in WAL mode and continued the original tool call.
+
 ### Blackwell Q8 cold prefill prototype
 
 An experiment on `codex/q8-bulk-prefill` used bulk shared-memory loads for Q8_0 on SM120. It staged the original weight codes and retained the same scales and arithmetic. On the RTX 5070 Ti Laptop GPU, stock and experimental output fingerprints agreed for four model tensor shapes and five input batch sizes in three alternating trials. For 256 input rows, the bulk kernel took 1.70 to 3.38 times the stock kernel time across the four shapes. [Basalt reference revision](https://github.com/jesdga95/basalt/tree/41f19c6da35f9d8924dd6d23d66bae3ecf86bbe0)

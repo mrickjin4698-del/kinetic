@@ -279,6 +279,8 @@ kinetic serve model.gguf --responses-store responses.sqlite3
 
 With a store configured, Responses defaults to `store: true`. Read back a stored response with `GET /v1/responses/{id}`. Send its ID as `previous_response_id` with just the new `input`. An earlier response can be the starting point for multiple branches. The new request supplies any top-level `instructions` and tool definitions for that turn. When a stored response made a function call, send just its `function_call_output` with the original `call_id`.
 
+File-backed stores use SQLite's write-ahead log when available. Each saved turn is synchronized before Kinetic sends its tool calls or terminal event. To copy a store while Kinetic is running, use SQLite's `.backup` command. [SQLite write-ahead log](https://sqlite.org/wal.html#the_wal_file)
+
 Completed and incomplete responses are saved before the terminal event or JSON reply. Restart the server with the same database file to retrieve or continue them. Unknown or unstored IDs return 404. `store: false` can read stored history and leaves its own response ephemeral. With no database configured, clients keep their own history. Function execution stays with the client.
 
 ### Responses timing
