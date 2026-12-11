@@ -13,6 +13,7 @@ use std::path::PathBuf;
 mod inkling_tiny;
 
 use kinetic_gguf::{GgufFile, TensorType, Value};
+use kinetic_models::speculative::Target;
 
 use inkling_tiny::{model, unrolled_of, weights, write, Memory, Tensor, LOOP, N_PHYS, REFERENCE};
 
@@ -163,6 +164,23 @@ fn taps_add_layer_inputs_and_change_nothing_else() {
     assert_eq!(
         run(&unrolled, taps.clone()),
         (tapped_logits, tapped.clone())
+    );
+
+    let mut model = kinetic_models::load(&looped).unwrap();
+    model.set_taps(taps.clone());
+    let mut prefix = model.new_state();
+    let hidden = model.advance(&mut prefix, &tokens[..3]);
+    assert_eq!(hidden, tapped[..3 * row]);
+    assert_eq!(
+        model.forward(&mut prefix, tokens[3]),
+        logits[3 * model.n_vocab()..]
+    );
+
+    let mut prefix = model.new_state();
+    model.advance_state(&mut prefix, &tokens[..3]);
+    assert_eq!(
+        model.forward(&mut prefix, tokens[3]),
+        logits[3 * model.n_vocab()..]
     );
 
     let weights = weights(&REFERENCE);

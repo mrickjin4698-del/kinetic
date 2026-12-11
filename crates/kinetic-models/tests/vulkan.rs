@@ -69,6 +69,12 @@ fn borrowed_warm_restore_keeps_prompt_logits() {
     let restored = warm.prefill_on(&runner, &ids[..96]);
     assert_eq!(restored.hit, 64);
     assert_eq!(bits(&restored.logits), bits(&expected));
+
+    let expected = run_cut(&gpu, &mut state, &ids[..96], 32);
+    let mut cold = Warm::new(&model, 0, 1 << 30).aligned(32);
+    let prefill = cold.prefill_on(&runner, &ids[..96]);
+    assert_eq!(prefill.state.len(), 96);
+    assert_eq!(bits(&prefill.logits), expected);
 }
 
 /// One test, so one model on the device.

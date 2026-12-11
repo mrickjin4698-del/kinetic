@@ -221,6 +221,13 @@ impl Runner for VulkanRunner<'_, '_> {
         device(out)
     }
 
+    fn advance_batch(&self, state: &mut VulkanState, tokens: &[u32]) {
+        self.gpu.set_prompt(state, true);
+        let result = self.gpu.advance_state(state, tokens);
+        self.gpu.set_prompt(state, false);
+        device(result);
+    }
+
     fn mark(&self, state: &mut VulkanState) {
         device(self.gpu.mark(self.model, state));
     }

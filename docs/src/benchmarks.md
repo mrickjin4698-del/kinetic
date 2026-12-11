@@ -390,6 +390,33 @@ The Responses comparison used one slot on the same device with Warm Start enable
 
 A compatibility trial loaded a 322 MB snapshot written by the stock server with `--cache-spacing 8192`. After restart, the state-only build restored its 4,096-token prefix and returned the expected reply. A separate default-spacing trial indexed a 533 MB snapshot for the same prefix and ran it cold because the estimated disk and restore cost exceeded the saved prefill time.
 
+### CPU and Vulkan intermediate prefill
+
+The CPU and Vulkan Warm Start runners advance intermediate batches
+without vocabulary scoring. On the CPU, a batch that only needs state
+runs the final mixer and skips the rest of that layer. Shared CPU passes
+return hidden rows and scores to the requests that asked for them.
+
+The comparison against `b346f7a` used Qwen3.5-4B Q8_0 on an Intel Core
+Ultra 9 275HX and an RTX 5070 Ti Laptop GPU with cooperative matrices.
+Each build ran four fresh servers per device in alternating order, with
+RAD-1 and Zero Wait disabled. Each server ran a short warm-up, a cold
+request and a replay after an unrelated request displaced its resident
+sequence.
+
+| Device | Prompt tokens | Cold prefill median before (ms) | After (ms) | Replay tokens reused |
+|:---|---:|---:|---:|---:|
+| CPU | 1,571 | 17,894.0 | 17,343.6 | 1,568 |
+| Vulkan | 5,588 | 1,903.0 | 1,934.2 | 5,376 |
+
+All requests returned the expected text. The Vulkan request timings
+overlapped across builds. A separate probe alternated scored and
+state-only batches on the same model and compared the next batch's
+logits bit for bit. The paired median savings were 42.2 ms for 256 CPU
+tokens, 2.76 ms for 256 Vulkan tokens, and 0.80 ms for a 1,024-token
+Vulkan batch extending a 2,048-token prefix. The probe ran six CPU pairs
+and eight Vulkan pairs per length after warm-up.
+
 ### Compact Warm Start snapshots
 
 The compact format packs buffers that round-trip exactly through half precision and references the live state from an identical final checkpoint. The cache uses the file size for the disk-read estimate and the expanded size for the restore estimate.

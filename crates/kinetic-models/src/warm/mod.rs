@@ -86,6 +86,10 @@ impl Runner for Model<'_> {
         self.forward_batch(state, tokens)
     }
 
+    fn advance_batch(&self, state: &mut State, tokens: &[u32]) {
+        self.advance_prompt(state, tokens, false);
+    }
+
     fn mark(&self, state: &mut State) {
         Model::mark(self, state);
     }

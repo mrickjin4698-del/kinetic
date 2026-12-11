@@ -56,6 +56,14 @@ impl Layer<'_> {
         self.forward_with(x, eps, |h| self.mixer.forward_parts(h, parts));
     }
 
+    fn mixer_input(&self, x: &[f32], eps: f32) -> Vec<f32> {
+        let mut h = x.to_vec();
+        if let Some(w) = &self.mixer_norm {
+            pool::for_each_chunk(&mut h, self.width(), |_, row| rms_norm(row, w, eps));
+        }
+        h
+    }
+
     /// [`Layer::forward`] with `mix` in place of the mixer.
     pub(crate) fn forward_with(
         &self,
@@ -77,8 +85,7 @@ impl Layer<'_> {
                     .for_each(|(x, y)| *x += y * scale)
             })
         };
-        let mut h = x.to_vec();
-        norm(&mut h, &self.mixer_norm);
+        let mut h = self.mixer_input(x, eps);
         let mut mixed = mix(&h);
         norm(&mut mixed, &self.mixer_out_norm);
         add(x, &mixed);
@@ -157,8 +164,14 @@ pub(crate) struct Lane {
     x: Vec<f32>,
     /// Per-layer inputs of the rows, when the model has them.
     inputs: Vec<f32>,
-    all_logits: bool,
-    top: Option<usize>,
+    output: BatchOutput,
+}
+
+#[derive(Clone, Copy)]
+enum BatchOutput {
+    State,
+    Hidden,
+    Scores { all_rows: bool, top: Option<usize> },
 }
 
 /// Everything a sequence carries between calls. A clone is an exact copy
@@ -353,7 +366,29 @@ impl Model<'_> {
         grid: Option<&[[usize; 3]]>,
         all_logits: bool,
     ) -> Forward {
-        self.run_layers(state, x, tokens, grid, None, all_logits, None)
+        let output = BatchOutput::Scores {
+            all_rows: all_logits,
+            top: None,
+        };
+        self.run_layers(state, x, tokens, grid, None, output)
+    }
+
+    /// Runs a prompt batch whose caller needs the state and optionally the
+    /// normalized hidden rows, as the drafter does.
+    pub(crate) fn advance_prompt(
+        &self,
+        state: &mut State,
+        tokens: &[u32],
+        hidden: bool,
+    ) -> Vec<f32> {
+        assert!(!tokens.is_empty(), "empty batch");
+        let output = if hidden {
+            BatchOutput::Hidden
+        } else {
+            BatchOutput::State
+        };
+        self.run_layers(state, self.embed(tokens), tokens, None, None, output)
+            .hidden
     }
 
     /// [`Model::run`] for a choice that depends only on the `top` highest
@@ -370,7 +405,11 @@ impl Model<'_> {
     ) -> Forward {
         assert!(!tokens.is_empty(), "empty batch");
         let x = self.embed(tokens);
-        self.run_layers(state, x, tokens, None, None, all_logits, Some(top))
+        let output = BatchOutput::Scores {
+            all_rows: all_logits,
+            top: Some(top),
+        };
+        self.run_layers(state, x, tokens, None, None, output)
     }
 
     /// Runs a tree of tokens in one batch inside a checkpoint: token `i`
@@ -388,7 +427,11 @@ impl Model<'_> {
         assert_eq!(tokens.len(), parents.len());
         let tree = Tree::new(parents);
         let x = self.embed(tokens);
-        self.run_layers(state, x, tokens, None, Some(&tree), true, None)
+        let output = BatchOutput::Scores {
+            all_rows: true,
+            top: None,
+        };
+        self.run_layers(state, x, tokens, None, Some(&tree), output)
     }
 
     /// Takes a seat for one sequence: while it is held, runs of this model
@@ -400,7 +443,6 @@ impl Model<'_> {
         self.convoy.seat()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_layers(
         &self,
         state: &mut State,
@@ -408,22 +450,20 @@ impl Model<'_> {
         tokens: &[u32],
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
-        all_logits: bool,
-        top: Option<usize>,
+        output: BatchOutput,
     ) -> Forward {
         let inputs = self
             .per_layer
             .as_ref()
             .map_or_else(Vec::new, |p| p.inputs(tokens, &x, self.eps));
         if grid.is_some() || tree.is_some() || !self.taps.is_empty() {
-            return self.run_alone(state, x, &inputs, grid, tree, all_logits, top);
+            return self.run_alone(state, x, &inputs, grid, tree, output);
         }
         let lane = Lane {
             state: std::mem::replace(state, State::placeholder()),
             x,
             inputs,
-            all_logits,
-            top,
+            output,
         };
         let (done, forward) = self.convoy.run(lane, |lanes| self.run_lanes(lanes));
         *state = done;
@@ -434,9 +474,9 @@ impl Model<'_> {
     /// with every weight read once for all of their rows.
     fn run_lanes(&self, mut lanes: Vec<Lane>) -> Vec<(State, Forward)> {
         if let [lane] = &mut lanes[..] {
-            let (x, all, top) = (std::mem::take(&mut lane.x), lane.all_logits, lane.top);
+            let x = std::mem::take(&mut lane.x);
             let inputs = std::mem::take(&mut lane.inputs);
-            let forward = self.run_alone(&mut lane.state, x, &inputs, None, None, all, top);
+            let forward = self.run_alone(&mut lane.state, x, &inputs, None, None, lane.output);
             let lane = lanes.pop().expect("one lane");
             return vec![(lane.state, forward)];
         }
@@ -444,9 +484,8 @@ impl Model<'_> {
             return lanes
                 .into_iter()
                 .map(|mut l| {
-                    let (all, top) = (l.all_logits, l.top);
                     let forward =
-                        self.run_alone(&mut l.state, l.x, &l.inputs, None, None, all, top);
+                        self.run_alone(&mut l.state, l.x, &l.inputs, None, None, l.output);
                     (l.state, forward)
                 })
                 .collect();
@@ -465,6 +504,7 @@ impl Model<'_> {
             .iter_mut()
             .flat_map(|l| std::mem::take(&mut l.inputs))
             .collect();
+        let state_only = lanes.iter().all(|l| matches!(l.output, BatchOutput::State));
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(from) = layer.mixer.kv_source() {
                 lanes
@@ -481,6 +521,13 @@ impl Model<'_> {
                     state: &mut l.state.layers[i],
                 })
                 .collect();
+            if state_only && i + 1 == self.layers.len() {
+                // The final mixer updates the cache. There are no output
+                // rows to pass through the rest of this layer.
+                let input = layer.mixer_input(&x, self.eps);
+                layer.mixer.forward_parts(&input, &mut parts);
+                break;
+            }
             layer.forward_parts(&mut x, self.eps, &mut parts);
             if let Some(p) = &self.per_layer {
                 p.apply(i, &mut x, &inputs, self.eps);
@@ -489,36 +536,29 @@ impl Model<'_> {
         lanes
             .iter_mut()
             .for_each(|l| end_lending(&mut l.state.layers));
-        self.norm_rows(&mut x, &self.output_norm);
+        if !state_only {
+            self.norm_rows(&mut x, &self.output_norm);
+        }
 
         // Rows of each lane given to the head, and their logits.
-        let mut starts = Vec::with_capacity(lanes.len());
+        let mut heads = Vec::new();
         let mut at = 0;
-        for &n in &rows {
-            starts.push(at);
+        for (i, (lane, &n)) in lanes.iter().zip(&rows).enumerate() {
+            if let BatchOutput::Scores { all_rows, top } = lane.output {
+                let start = if all_rows { at } else { at + n - 1 };
+                heads.push((i, start..at + n, top));
+            }
             at += n;
         }
-        let heads: Vec<std::ops::Range<usize>> = lanes
-            .iter()
-            .zip(&rows)
-            .zip(&starts)
-            .map(|((l, &n), &s)| {
-                if l.all_logits {
-                    s..s + n
-                } else {
-                    s + n - 1..s + n
-                }
-            })
-            .collect();
         let mut logits: Vec<Vec<f32>> = vec![Vec::new(); lanes.len()];
-        let mut tops: Vec<Option<usize>> = lanes.iter().map(|l| l.top).collect();
+        let mut tops: Vec<_> = heads.iter().map(|(_, _, top)| *top).collect();
         tops.sort_unstable();
         tops.dedup();
         for top in tops {
-            let group: Vec<usize> = (0..lanes.len()).filter(|&i| lanes[i].top == top).collect();
+            let group: Vec<_> = heads.iter().filter(|(_, _, k)| *k == top).collect();
             let input: Vec<f32> = group
                 .iter()
-                .flat_map(|&i| &x[heads[i].start * d..heads[i].end * d])
+                .flat_map(|(_, rows, _)| &x[rows.start * d..rows.end * d])
                 .copied()
                 .collect();
             let out = match top {
@@ -527,9 +567,9 @@ impl Model<'_> {
             };
             let vocab = self.n_vocab();
             let mut out = &out[..];
-            for &i in &group {
-                let (mine, rest) = out.split_at(heads[i].len() * vocab);
-                logits[i] = mine.to_vec();
+            for (lane, rows, _) in group {
+                let (mine, rest) = out.split_at(rows.len() * vocab);
+                logits[*lane] = mine.to_vec();
                 out = rest;
             }
         }
@@ -545,14 +585,16 @@ impl Model<'_> {
                 hidden = rest;
                 let forward = Forward {
                     logits,
-                    hidden: mine.to_vec(),
+                    hidden: match l.output {
+                        BatchOutput::State => Vec::new(),
+                        _ => mine.to_vec(),
+                    },
                 };
                 (l.state, forward)
             })
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_alone(
         &self,
         state: &mut State,
@@ -560,12 +602,16 @@ impl Model<'_> {
         inputs: &[f32],
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
-        all_logits: bool,
-        top: Option<usize>,
+        output: BatchOutput,
     ) -> Forward {
         let d = self.n_embd;
         let pos0 = state.pos - state.rope_shift();
-        let mut tapped = vec![Vec::new(); self.taps.len()];
+        let state_only = matches!(output, BatchOutput::State);
+        let taps = match output {
+            BatchOutput::State => &[][..],
+            _ => self.taps.as_slice(),
+        };
+        let mut tapped = vec![Vec::new(); taps.len()];
         if let Some(network) = &self.network {
             assert!(grid.is_none(), "this model takes no images");
             x = network.forward(
@@ -574,15 +620,22 @@ impl Model<'_> {
                 pos0,
                 tree,
                 &mut state.layers,
-                &self.taps,
+                taps,
                 &mut tapped,
                 None,
             );
         } else {
             for (i, layer) in self.layers.iter().enumerate() {
-                tap(&self.taps, i, &x, &mut tapped);
+                tap(taps, i, &x, &mut tapped);
                 if let Some(from) = layer.mixer.kv_source() {
                     lend_kv(&mut state.layers, from, i);
+                }
+                if state_only && i + 1 == self.layers.len() {
+                    let input = layer.mixer_input(&x, self.eps);
+                    layer
+                        .mixer
+                        .forward(&input, pos0, grid, tree, &mut state.layers[i]);
+                    break;
                 }
                 layer.forward(&mut x, self.eps, pos0, grid, tree, &mut state.layers[i]);
                 if let Some(p) = &self.per_layer {
@@ -593,15 +646,22 @@ impl Model<'_> {
         }
         state.pos += x.len() / d;
 
+        if state_only {
+            return Forward {
+                logits: Vec::new(),
+                hidden: Vec::new(),
+            };
+        }
         self.norm_rows(&mut x, &self.output_norm);
-        let rows = if all_logits {
-            &x[..]
-        } else {
-            &x[x.len() - d..]
-        };
-        let logits = match top {
-            Some(top) => self.head_top(rows, top),
-            None => self.head(rows),
+        let logits = match output {
+            BatchOutput::Scores { all_rows, top } => {
+                let rows = if all_rows { &x[..] } else { &x[x.len() - d..] };
+                match top {
+                    Some(top) => self.head_top(rows, top),
+                    None => self.head(rows),
+                }
+            }
+            _ => Vec::new(),
         };
         if !tapped.is_empty() {
             x = x
@@ -947,5 +1007,103 @@ pub(crate) fn embed_into(embd: &Matrix, scale: Option<f32>, tokens: &[u32], x: &
     }
     if let Some(scale) = scale {
         x.iter_mut().for_each(|v| *v *= scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kinetic_gguf::GgufFile;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "needs KINETIC_TEST_GGUF"]
+    fn shared_cpu_pass_keeps_each_lanes_requested_outputs() {
+        let path = std::env::var("KINETIC_TEST_GGUF").expect("set KINETIC_TEST_GGUF");
+        let file = GgufFile::open(&path).unwrap();
+        let model = crate::load(&file).unwrap();
+        let cases = [
+            (&[11, 12, 13, 14][..], BatchOutput::State),
+            (&[21, 22, 23][..], BatchOutput::Hidden),
+            (
+                &[31, 32][..],
+                BatchOutput::Scores {
+                    all_rows: true,
+                    top: None,
+                },
+            ),
+            (
+                &[41, 42, 43][..],
+                BatchOutput::Scores {
+                    all_rows: false,
+                    top: Some(1),
+                },
+            ),
+        ];
+        let lane = |tokens: &[u32], output| {
+            let x = model.embed(tokens);
+            let inputs = model
+                .per_layer
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.inputs(tokens, &x, model.eps));
+            Lane {
+                state: model.new_state(),
+                x,
+                inputs,
+                output,
+            }
+        };
+        let shared = model.run_lanes(
+            cases
+                .iter()
+                .map(|&(tokens, output)| lane(tokens, output))
+                .collect(),
+        );
+        let states = model.run_lanes(
+            cases
+                .iter()
+                .map(|&(tokens, _)| lane(tokens, BatchOutput::State))
+                .collect(),
+        );
+        let same = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .map(|x| x.to_bits())
+                .eq(b.iter().map(|x| x.to_bits()))
+        };
+        for (((tokens, output), (mut state, actual)), (mut stripped, empty)) in
+            cases.into_iter().zip(shared).zip(states)
+        {
+            let mut expected_state = model.new_state();
+            let expected = match output {
+                BatchOutput::Scores {
+                    all_rows,
+                    top: Some(top),
+                } => model.run_top(&mut expected_state, tokens, all_rows, top),
+                BatchOutput::Scores {
+                    all_rows,
+                    top: None,
+                } => model.run(&mut expected_state, tokens, all_rows),
+                _ => model.run(&mut expected_state, tokens, false),
+            };
+            match output {
+                BatchOutput::State => assert!(actual.hidden.is_empty() && actual.logits.is_empty()),
+                BatchOutput::Hidden => {
+                    assert!(actual.logits.is_empty());
+                    assert!(same(&actual.hidden, &expected.hidden));
+                }
+                BatchOutput::Scores { .. } => {
+                    assert!(same(&actual.logits, &expected.logits));
+                    assert!(same(&actual.hidden, &expected.hidden));
+                }
+            }
+            assert!(empty.hidden.is_empty() && empty.logits.is_empty());
+            let next = model.forward(&mut expected_state, 17);
+            assert!(same(&model.forward(&mut state, 17), &next));
+            assert!(same(&model.forward(&mut stripped, 17), &next));
+
+            let mut solo = model.new_state();
+            model.advance_prompt(&mut solo, tokens, false);
+            assert!(same(&model.forward(&mut solo, 17), &next));
+        }
     }
 }

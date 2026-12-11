@@ -137,6 +137,14 @@ impl Target for Model<'_> {
         self.top_logits(state, tokens, all_rows, 1)
     }
 
+    fn advance(&self, state: &mut State, tokens: &[u32]) -> Vec<f32> {
+        self.advance_prompt(state, tokens, true)
+    }
+
+    fn advance_state(&self, state: &mut State, tokens: &[u32]) {
+        self.advance_prompt(state, tokens, false);
+    }
+
     fn logits(&self, state: &mut State, tokens: &[u32], all_rows: bool) -> (Vec<f32>, Vec<f32>) {
         let f = self.run(state, tokens, all_rows);
         (f.logits, f.hidden)
