@@ -68,10 +68,18 @@ impl Seat<'_> {
     /// Runs `f` without holding the device, as for work that may block,
     /// such as handing tokens to a client.
     pub fn away<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Reacquire<'a>(&'a dyn Turns);
+
+        impl Drop for Reacquire<'_> {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+
         self.convoy.release();
-        let out = f();
-        self.convoy.take();
-        out
+        // The caller may drop device state if host work panics.
+        let _reacquire = Reacquire(self.convoy);
+        f()
     }
 }
 
@@ -320,6 +328,7 @@ impl<J, R> Convoy<J, R> {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
@@ -442,9 +451,20 @@ mod tests {
     }
 
     #[test]
+    fn a_seat_reacquires_the_device_when_host_work_panics() {
+        let convoy = Convoy::<(), ()>::for_device(16);
+        let seat = convoy.seat();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            seat.away(|| panic!("host work failed"));
+        }));
+        assert!(result.is_err());
+        assert_eq!(convoy.lock().holder, Some(std::thread::current().id()));
+    }
+
+    #[test]
     fn a_failed_pass_fails_every_job_in_it() {
         let convoy = Convoy::<usize, usize>::default();
-        let r = std::panic::catch_unwind(|| convoy.run(1, |_| panic!("device lost")));
+        let r = catch_unwind(|| convoy.run(1, |_| panic!("device lost")));
         assert!(r.is_err());
         assert_eq!(convoy.run(2, |jobs| jobs), 2);
     }

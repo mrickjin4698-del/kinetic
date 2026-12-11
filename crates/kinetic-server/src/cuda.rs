@@ -8,7 +8,7 @@ use kinetic_cuda::MAX_BATCH;
 use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, PREFILL_GRID};
 use kinetic_models::speculative::{Decoder, Ensemble, Policy};
 use kinetic_models::warm::{PrefillProfile, Runner, Warm};
-use kinetic_models::{LoadError, Model, State};
+use kinetic_models::{LoadError, Model, Seat, State};
 
 use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::cpu::CpuBackend;
@@ -227,6 +227,7 @@ impl<'a> CudaBackend<'a> {
         prompt: &[u32],
         policy: &mut impl Policy<CudaModel<'a>>,
         mut profile: Option<&mut BackendProfile>,
+        seat: &Seat<'_>,
     ) -> (Sequence<CudaState>, usize, Option<Keep>) {
         if let Some(p) = profile.as_deref_mut() {
             p.resident_prefix_tokens = Some(
@@ -272,11 +273,12 @@ impl<'a> CudaBackend<'a> {
                 spare: Cell::new(spare),
             };
             let mut warm_profile = PrefillProfile::default();
-            let selected = warm.prefill_on_if_faster(
+            let selected = warm.prefill_on_with_seat(
                 &runner,
                 head,
                 resident,
                 profile.as_ref().map(|_| &mut warm_profile),
+                Some(seat),
             );
             if let Some(p) = selected {
                 if let Some(profile) = profile.as_deref_mut() {
@@ -533,7 +535,7 @@ impl<'a> CudaBackend<'a> {
     /// Takes the sequence a request for `prompt` would start from when it
     /// cannot continue the cached one: that one cut back to where they
     /// part, else the longest warm prefix, or none.
-    fn restart(&mut self, prompt: &[u32]) -> bool {
+    fn restart(&mut self, prompt: &[u32], seat: &Seat<'_>) -> bool {
         let batch = self.gpu.prefill_batch();
         let head = &prompt[..(prompt.len() - 1) / batch * batch];
         if head.is_empty() {
@@ -553,7 +555,7 @@ impl<'a> CudaBackend<'a> {
                     model: self.model,
                     spare: Cell::new(old),
                 };
-                warm.resume_on(&runner, head)
+                warm.resume_on_with_seat(&runner, head, Some(seat))
             }
             None => (self.empty_state(old), 0),
         };
@@ -565,7 +567,7 @@ impl<'a> CudaBackend<'a> {
         true
     }
 
-    fn ahead_of(&mut self, prompt: &[u32]) -> usize {
+    fn ahead_of(&mut self, prompt: &[u32], seat: &Seat<'_>) -> usize {
         self.settle_for(prompt);
         self.rewind(prompt);
         let fresh = self.warm.is_some();
@@ -577,7 +579,7 @@ impl<'a> CudaBackend<'a> {
         if !follows && covers {
             return prompt.len();
         }
-        if !follows && !self.restart(prompt) {
+        if !follows && !self.restart(prompt, seat) {
             return 0;
         }
         let grid = self.warm.as_ref().and_then(Warm::grid);
@@ -627,7 +629,7 @@ fn device<T>(r: kinetic_cuda::Result<T>) -> T {
 }
 
 impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
-    type Output = (Timings, Option<Keep>);
+    type Output = Timings;
 
     fn run<P: Policy<CudaModel<'a>>>(
         &mut self,
@@ -635,11 +637,24 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         job: &Job,
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
-        profile: Option<&mut BackendProfile>,
+        mut profile: Option<&mut BackendProfile>,
     ) -> Self::Output {
+        let gpu = Arc::clone(&self.gpu);
+        let queued = profile.as_ref().map(|_| Instant::now());
+        let seat = gpu.seat();
+        if let Some((p, queued)) = profile.as_deref_mut().zip(queued) {
+            p.device_wait = Some(queued.elapsed());
+        }
+        // drafts shrink so every seat's rows fit one shared GEMV
+        let rows = match gpu.seats() {
+            1 => gpu.verify_rows(),
+            seats => MAX_BATCH / seats,
+        };
+        self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
+
         let start = Instant::now();
         let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
-            self.prefill(prompt, policy, profile)
+            self.prefill(prompt, policy, profile, &seat)
         } else {
             (self.prefill_images(prompt, job.images, policy), 0, None)
         };
@@ -647,7 +662,9 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
 
         let start = Instant::now();
         let generated =
-            sequence::decode(&*self.gpu, &mut self.decoder, policy, &mut seq, job, emit);
+            sequence::decode(&*gpu, &mut self.decoder, policy, &mut seq, job, &mut |t| {
+                seat.away(|| emit(t))
+            });
         let decode = start.elapsed();
         // placeholder tokens do not tell images apart
         self.cached = job.images.is_empty().then_some(seq);
@@ -656,16 +673,18 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         let mark = (prompt.len() - 1) / PREFILL_GRID * PREFILL_GRID;
         self.unsettled = self.cached.is_some().then_some(mark);
         self.ahead = None;
-        (
-            Timings {
-                prompt_tokens: prompt.len(),
-                cached_tokens,
-                prefill,
-                generated,
-                decode,
-            },
-            keep,
-        )
+        // Queuing a host snapshot can wait for the disk writer.
+        drop(seat);
+        if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
+            let _ = warm.insert_owned(k.tokens, k.state, k.logits);
+        }
+        Timings {
+            prompt_tokens: prompt.len(),
+            cached_tokens,
+            prefill,
+            generated,
+            decode,
+        }
     }
 }
 
@@ -684,26 +703,7 @@ impl CudaBackend<'_> {
         if !job.images.is_empty() && !self.gpu.takes_images() {
             return self.cpu.generate(prompt, job, emit);
         }
-        let gpu = Arc::clone(&self.gpu);
-        let queued = profile.as_ref().map(|_| Instant::now());
-        let seat = gpu.seat();
-        if let Some((p, queued)) = profile.as_deref_mut().zip(queued) {
-            p.device_wait = Some(queued.elapsed());
-        }
-        // drafts shrink so every seat's rows fit one shared GEMV
-        let rows = match gpu.seats() {
-            1 => gpu.verify_rows(),
-            seats => MAX_BATCH / seats,
-        };
-        self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
-        let (timings, keep) =
-            sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)), profile);
-        // Queuing a host snapshot can wait for the disk writer.
-        drop(seat);
-        if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
-            let _ = warm.insert_owned(k.tokens, k.state, k.logits);
-        }
-        timings
+        sequence::generate(self, prompt, job, emit, profile)
     }
 }
 
@@ -749,8 +749,8 @@ impl Backend for CudaBackend<'_> {
 
     fn run_ahead(&mut self, prompt: &[u32]) -> usize {
         let gpu = Arc::clone(&self.gpu);
-        let _seat = gpu.seat();
-        self.ahead_of(prompt)
+        let seat = gpu.seat();
+        self.ahead_of(prompt, &seat)
     }
 
     fn unsettled(&self) -> bool {

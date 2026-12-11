@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocks::MixerState;
-use crate::{Model, State};
+use crate::{Model, Seat, State};
 use disk::{Disk, Loaded};
 use hash::Hasher;
 
@@ -373,6 +373,19 @@ impl<'m> Warm<'m> {
         resident: usize,
         profile: Option<&mut PrefillProfile>,
     ) -> Option<Prefill<R::State>> {
+        self.prefill_on_with_seat(runner, prompt, resident, profile, None)
+    }
+
+    /// [`Warm::prefill_on_if_faster`] with a device seat that releases the
+    /// device while reading and decoding a disk snapshot on the host.
+    pub fn prefill_on_with_seat<R: Runner>(
+        &mut self,
+        runner: &R,
+        prompt: &[u32],
+        resident: usize,
+        profile: Option<&mut PrefillProfile>,
+        seat: Option<&Seat<'_>>,
+    ) -> Option<Prefill<R::State>> {
         assert!(!prompt.is_empty(), "empty prompt");
         let start = Instant::now();
         let common = {
@@ -393,7 +406,7 @@ impl<'m> Warm<'m> {
                 .unwrap_or(0)
         };
         let branch = common / self.align * self.align;
-        let selected = self.find(prompt, runner.restore_rate(), resident);
+        let selected = self.find(prompt, runner.restore_rate(), resident, seat);
         if resident > 0 && selected.is_none() {
             return None;
         }
@@ -430,8 +443,19 @@ impl<'m> Warm<'m> {
     /// state when nothing pays off. [`Warm::prefill_on`] without running
     /// the rest, for callers that run it in batches of their own.
     pub fn resume_on<R: Runner>(&mut self, runner: &R, prompt: &[u32]) -> (R::State, usize) {
+        self.resume_on_with_seat(runner, prompt, None)
+    }
+
+    /// [`Warm::resume_on`] with a device seat that releases the device while
+    /// reading and decoding a disk snapshot on the host.
+    pub fn resume_on_with_seat<R: Runner>(
+        &mut self,
+        runner: &R,
+        prompt: &[u32],
+        seat: Option<&Seat<'_>>,
+    ) -> (R::State, usize) {
         assert!(!prompt.is_empty(), "empty prompt");
-        let selected = self.find(prompt, runner.restore_rate(), 0);
+        let selected = self.find(prompt, runner.restore_rate(), 0, seat);
         let (state, hit, _, _) = self.restore(runner, prompt, selected);
         (state, hit)
     }
@@ -584,6 +608,7 @@ impl<'m> Warm<'m> {
         prompt: &[u32],
         initial_rate: f64,
         resident: usize,
+        seat: Option<&Seat<'_>>,
     ) -> Option<(Arc<Saved>, usize, f64)> {
         let rate = self.rate;
         let align = self.align;
@@ -655,10 +680,18 @@ impl<'m> Warm<'m> {
         if let Some((disk, (file, hit, _))) =
             disk.filter(|d| in_memory.as_ref().is_none_or(|m| d.1 .2 > m.3))
         {
-            let start = Instant::now();
-            if let Ok(loaded) = disk.load(&file, self.model, hit, self.budget) {
+            let load = || {
+                let start = Instant::now();
+                let loaded = disk.load(&file, self.model, hit, self.budget);
+                (loaded, start.elapsed())
+            };
+            let (loaded, elapsed) = match seat {
+                Some(seat) => seat.away(load),
+                None => load(),
+            };
+            if let Ok(loaded) = loaded {
                 let rate = file.meta.rate;
-                let measured = start.elapsed().as_secs_f64() / file.file_bytes.max(1) as f64;
+                let measured = elapsed.as_secs_f64() / file.file_bytes.max(1) as f64;
                 self.load_rate = average(Some(self.load_rate), measured);
                 let saved = match loaded {
                     Loaded::Complete(entry) => {

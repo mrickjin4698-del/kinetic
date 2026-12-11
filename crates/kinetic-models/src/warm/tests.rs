@@ -93,14 +93,14 @@ fn cloned_handles_reuse_and_evict_under_one_budget() {
     let mut peer = owner.clone();
 
     owner.keep(first, true);
-    let (held, hit, _) = peer.find(&[1], 0.0, 0).unwrap();
+    let (held, hit, _) = peer.find(&[1], 0.0, 0, None).unwrap();
     assert_eq!(hit, 1);
     peer.keep(entry(2), true);
 
     assert_eq!(owner.memory_bytes(), budget);
     assert_eq!(peer.memory_bytes(), budget);
-    assert!(owner.find(&[1], 0.0, 0).is_none());
-    assert_eq!(owner.find(&[2], 0.0, 0).unwrap().1, 1);
+    assert!(owner.find(&[1], 0.0, 0, None).is_none());
+    assert_eq!(owner.find(&[2], 0.0, 0, None).unwrap().1, 1);
     assert_eq!(held.logits, [1.0]);
 }
 
@@ -126,13 +126,13 @@ fn exact_memory_hit_is_ranked_with_the_same_rate_as_a_sibling() {
     warm.keep(entry(exact), true);
     warm.keep(entry(sibling), true);
     assert_eq!(warm.memory().entries.len(), 2);
-    assert_eq!(warm.find(&prompt, 0.0, 0).unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 0.0, 0, None).unwrap().1, 4);
     warm.prefix_restore_rate = Some(1.0e-12);
-    assert_eq!(warm.find(&prompt, 1.0, 0).unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 1.0, 0, None).unwrap().1, 4);
     for entry in &mut warm.memory().entries {
         entry.meta.rate = 0.0;
     }
-    assert_eq!(warm.find(&prompt, 0.0, 0).unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 0.0, 0, None).unwrap().1, 4);
 }
 
 #[test]
@@ -154,13 +154,13 @@ fn only_the_tokens_beyond_the_resident_prefix_pay_for_the_restore() {
     );
     warm.restore_rate = Some(0.0025 / model.state_bytes(4) as f64);
 
-    assert_eq!(warm.find(&prompt, 0.0, 1).unwrap().1, 4);
-    assert!(warm.find(&prompt, 0.0, 3).is_none());
-    assert!(warm.find(&prompt, 0.0, 4).is_none());
+    assert_eq!(warm.find(&prompt, 0.0, 1, None).unwrap().1, 4);
+    assert!(warm.find(&prompt, 0.0, 3, None).is_none());
+    assert!(warm.find(&prompt, 0.0, 4, None).is_none());
 
     warm.memory().entries[0].meta.rate = 0.0;
-    assert!(warm.find(&prompt, 0.0, 1).is_none());
-    assert_eq!(warm.find(&prompt, 0.0, 0).unwrap().1, 4);
+    assert!(warm.find(&prompt, 0.0, 1, None).is_none());
+    assert_eq!(warm.find(&prompt, 0.0, 0, None).unwrap().1, 4);
 }
 
 #[test]

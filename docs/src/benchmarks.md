@@ -869,6 +869,34 @@ the expected text.
 A CPU check with an 856-token request increased reuse from 288 to 832 tokens.
 The candidate passed the 18 stateful Responses checks.
 
+### CUDA requests during a disk snapshot read
+
+Warm Start releases the CUDA device while the host reads, decodes and
+verifies a disk snapshot during generation or Zero Wait. It reacquires the
+device before uploading the restored state. The disk cost estimate times
+the host read and decode.
+
+The comparison against `dcc317c` used Qwen3.5-4B Q8_0 on the RTX 5070 Ti
+Laptop GPU with two slots and with RAD-1 and Zero Wait disabled. Each build
+ran four fresh servers, in two blocks of baseline, candidate, candidate,
+baseline. Each server ran an isolated short request, then a short request
+sent 40 ms after another slot started a request with a disk hit. Both builds
+restored 4,096 tokens from the same 346 MB snapshot. Every response returned
+the expected text.
+
+| Metric (ms) | Before P50 | After P50 |
+|:---|---:|---:|
+| Short request first text during the restore | 227.6 | 65.9 |
+| Short request device wait during the restore | 177.9 | <0.001 |
+| Isolated short request first text | 55.9 | 54.7 |
+| Request with the disk hit, first text | 471.5 | 415.0 |
+| Snapshot lookup and restore | 261.6 | 260.5 |
+
+Zero Wait read the snapshot and prepared a 4,480-token resident prefix that
+generation reused. A checksum failure fell back to cold prefill while the
+short request completed on the other slot. The 18 stateful Responses checks
+passed on the candidate.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
