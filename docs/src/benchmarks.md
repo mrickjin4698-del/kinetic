@@ -931,6 +931,30 @@ expands to 1.49 GB. In the checksum check, both requests fell back after a
 single read of the damaged file. A version 1 snapshot restored, and the
 candidate passed all 18 stateful Responses checks.
 
+### Disk restores with a resident prefix
+
+Warm Start considers disk snapshots alongside memory snapshots and the
+resident sequence. A disk restore has to save enough prefill time beyond
+the resident prefix to cover reading, verification, decoding and restoring
+the state. Candidate ranking and branch marks use the same prefix lookup.
+
+The comparison against `a35ac25` ran Qwen3.5-4B Q8_0 on one CUDA slot of
+an RTX 5070 Ti Laptop GPU with RAD-1 and Zero Wait disabled. A short request
+left 800 reusable resident tokens. The following 12,496-token request
+matched a 12,288-token snapshot on disk. Each build ran four fresh servers
+in alternating order. All responses returned the expected text.
+
+| Return to the 12,496-token request | Before | After |
+|:---|---:|---:|
+| Cached tokens | 800 | 12,288 |
+| Snapshot bytes read (MB) | 0 | 1,036.0 |
+| First text median (ms) | 3,388.1 | 919.8 |
+
+A control with 12,224 resident tokens used the resident sequence in both
+builds, with zero bytes read during the 12,496-token request. With a damaged
+snapshot, the candidate failed the checksum and completed the request from
+its 800 resident tokens.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

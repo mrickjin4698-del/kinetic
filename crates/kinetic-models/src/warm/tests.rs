@@ -2,7 +2,7 @@
 //!
 //! KINETIC_TEST_GGUF=model.gguf cargo test --release -p kinetic-models warm -- --ignored --nocapture
 
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -93,14 +93,14 @@ fn cloned_handles_reuse_and_evict_under_one_budget() {
     let mut peer = owner.clone();
 
     owner.keep(first, true);
-    let (held, hit, _) = peer.find(&[1], 0.0, 0, None).unwrap();
+    let (held, hit, _) = peer.find(&[1], 0.0, 0, None).0.unwrap();
     assert_eq!(hit, 1);
     peer.keep(entry(2), true);
 
     assert_eq!(owner.memory_bytes(), budget);
     assert_eq!(peer.memory_bytes(), budget);
-    assert!(owner.find(&[1], 0.0, 0, None).is_none());
-    assert_eq!(owner.find(&[2], 0.0, 0, None).unwrap().1, 1);
+    assert!(owner.find(&[1], 0.0, 0, None).0.is_none());
+    assert_eq!(owner.find(&[2], 0.0, 0, None).0.unwrap().1, 1);
     assert_eq!(held.logits, [1.0]);
 }
 
@@ -126,13 +126,13 @@ fn exact_memory_hit_is_ranked_with_the_same_rate_as_a_sibling() {
     warm.keep(entry(exact), true);
     warm.keep(entry(sibling), true);
     assert_eq!(warm.memory().entries.len(), 2);
-    assert_eq!(warm.find(&prompt, 0.0, 0, None).unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 0.0, 0, None).0.unwrap().1, 4);
     warm.prefix_restore_rate = Some(1.0e-12);
-    assert_eq!(warm.find(&prompt, 1.0, 0, None).unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 1.0, 0, None).0.unwrap().1, 4);
     for entry in &mut warm.memory().entries {
         entry.meta.rate = 0.0;
     }
-    assert_eq!(warm.find(&prompt, 0.0, 0, None).unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 0.0, 0, None).0.unwrap().1, 4);
 }
 
 #[test]
@@ -154,13 +154,13 @@ fn only_the_tokens_beyond_the_resident_prefix_pay_for_the_restore() {
     );
     warm.restore_rate = Some(0.0025 / model.state_bytes(4) as f64);
 
-    assert_eq!(warm.find(&prompt, 0.0, 1, None).unwrap().1, 4);
-    assert!(warm.find(&prompt, 0.0, 3, None).is_none());
-    assert!(warm.find(&prompt, 0.0, 4, None).is_none());
+    assert_eq!(warm.find(&prompt, 0.0, 1, None).0.unwrap().1, 4);
+    assert!(warm.find(&prompt, 0.0, 3, None).0.is_none());
+    assert!(warm.find(&prompt, 0.0, 4, None).0.is_none());
 
     warm.memory().entries[0].meta.rate = 0.0;
-    assert!(warm.find(&prompt, 0.0, 1, None).is_none());
-    assert_eq!(warm.find(&prompt, 0.0, 0, None).unwrap().1, 4);
+    assert!(warm.find(&prompt, 0.0, 1, None).0.is_none());
+    assert_eq!(warm.find(&prompt, 0.0, 0, None).0.unwrap().1, 4);
 }
 
 #[test]
@@ -177,20 +177,20 @@ fn reach_stops_at_marks_unless_caches_cut_anywhere() {
 fn a_whole_prompt_hit_needs_the_same_length() {
     let m = meta(10, &[], true);
     let prompt: Vec<u32> = (0..10).collect();
-    assert_eq!(m.hit(&prompt, 1), 10);
-    assert_eq!(m.hit(&prompt[..6], 1), 5);
+    assert_eq!(m.hit(&prompt, 1), (10, 10));
+    assert_eq!(m.hit(&prompt[..6], 1), (5, 6));
     let mut other = prompt.clone();
     other[7] = 99;
-    assert_eq!(m.hit(&other, 1), 7);
+    assert_eq!(m.hit(&other, 1), (7, 7));
 }
 
 #[test]
 fn aligned_hits_fall_on_multiples() {
     let prompt: Vec<u32> = (0..100).collect();
-    assert_eq!(meta(100, &[], true).hit(&prompt[..90], 32), 64);
-    assert_eq!(meta(100, &[48, 64], false).hit(&prompt[..90], 32), 64);
-    assert_eq!(meta(100, &[48], false).hit(&prompt[..90], 32), 0);
-    assert_eq!(meta(90, &[48], false).hit(&prompt[..90], 32), 90);
+    assert_eq!(meta(100, &[], true).hit(&prompt[..90], 32), (64, 90));
+    assert_eq!(meta(100, &[48, 64], false).hit(&prompt[..90], 32), (64, 90));
+    assert_eq!(meta(100, &[48], false).hit(&prompt[..90], 32), (0, 90));
+    assert_eq!(meta(90, &[48], false).hit(&prompt[..90], 32), (90, 90));
 }
 
 #[test]
@@ -379,6 +379,66 @@ fn disk_restore_works_without_a_memory_cache() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn disk_restore_must_pay_for_the_extra_tokens_over_resident() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let prompt = tokens(32, 17, model.n_vocab());
+    let mut state = model.new_state();
+    let expected = model.forward_batch(&mut state, &prompt);
+    let dir = temp_dir("warm-disk-resident");
+    let open = || Warm::new(&model, 0, 0).with_disk(&dir, 1 << 30).unwrap();
+    let mut writer = open();
+    writer.rate = 0.001;
+    writer.insert(&prompt, &state, &expected).unwrap();
+    drop(writer);
+
+    let mut warm = open();
+    let bytes = warm.disk.as_ref().unwrap().files()[0].file_bytes;
+    let load_rate = 0.010 / bytes as f64;
+    warm.load_rate = load_rate;
+    warm.restore_rate = Some(0.006 / model.state_bytes(prompt.len()) as f64);
+    assert!(warm
+        .prefill_on_if_faster(&model, &prompt, 27, None)
+        .is_none());
+    assert_eq!(warm.load_rate, load_rate);
+
+    let mut profile = PrefillProfile::default();
+    let restored = warm
+        .prefill_on_if_faster(&model, &prompt, 8, Some(&mut profile))
+        .unwrap();
+    assert_eq!(restored.hit, prompt.len());
+    assert_eq!(profile.common_prefix_tokens, prompt.len());
+    assert_eq!(bits(&restored.logits), bits(&expected));
+
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut damaged = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    damaged.seek(SeekFrom::End(-1)).unwrap();
+    let mut byte = [0];
+    damaged.read_exact(&mut byte).unwrap();
+    damaged.seek(SeekFrom::End(-1)).unwrap();
+    damaged.write_all(&[byte[0] ^ 1]).unwrap();
+    drop(damaged);
+
+    warm.load_rate = load_rate;
+    assert!(warm
+        .prefill_on_if_faster(&model, &prompt, 8, None)
+        .is_none());
+    assert!(warm.disk.as_ref().unwrap().files().is_empty());
+    drop(warm);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Runs the rest of `prompt` in batches that end at `cuts`, returning the
 /// logits after the last token.
 fn run_split(model: &Model, state: &mut State, prompt: &[u32], cuts: &[usize]) -> Vec<f32> {
@@ -511,7 +571,8 @@ fn warm_prefills_match_cold_ones() {
         in_place: warm.grid.is_none(),
         rate: 0.0,
     }
-    .hit(&second, 1);
+    .hit(&second, 1)
+    .0;
     assert_eq!(b.hit, want_hit);
 
     // The batches the warm run used: the grid, then where the prompts part.
