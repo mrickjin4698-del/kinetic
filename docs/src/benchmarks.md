@@ -448,7 +448,7 @@ A short-overlap control recomputed from the start, and the complete 8,192-token 
 
 ### Warm Start prefix decoding
 
-When a snapshot exceeds the memory cache budget and a request reuses a shorter prefix, the reader materializes the reusable state and its checkpoints. The checksum covers every byte of the snapshot, including discarded buffers.
+When a snapshot exceeds the memory cache budget and a request reuses a shorter prefix, the reader materializes the reusable state and its checkpoints. In this version 2 comparison, the checksum covered the entire snapshot, including discarded buffers.
 
 Four fresh servers per build restored each prefix from the same 1.04 GB file, which expands to 1.49 GB. The model and GPU matched the preceding test. All requests resumed at the expected checkpoint and returned the expected text.
 
@@ -1065,6 +1065,30 @@ read. The old draft returned zero prepared tokens, and the next request
 reused the newer draft's 800 tokens. In a separate run, the cache rejected
 a damaged snapshot and prepared all 12,480 tokens by recomputing. The short
 request started during the failed read and waited less than 1 ms for a slot.
+
+### Warm Start reads verified blocks
+
+Version 3 snapshots store independently checked 64 KiB blocks. A prefix
+restore verifies each block it reads and seeks past whole blocks outside
+the retained state. Selection estimates how much of the file the prefix
+needs. Versions 1 and 2 still use their whole-file checksum.
+
+The comparison against `fea50a2` used Qwen3.5-4B Q8_0 on one CUDA slot of
+an RTX 5070 Ti Laptop GPU. Both files held the same 12,288-token payload,
+which expands to 1.49 GB. The 9,216-token branch ran on four fresh servers
+per build in alternating order. The 8,192-token branch ran twice per
+build. All requests returned the expected text.
+
+| Branch | Metric | Before | After |
+|:---|:---|---:|---:|
+| 9,216 tokens | Snapshot bytes read (MB) | 1,036.0 | 786.9 |
+| 9,216 tokens | First text median (ms) | 982.1 | 877.9 |
+| 8,192 tokens | Tokens reused | 0 | 8,192 |
+| 8,192 tokens | First text median (ms) | 2,550.4 | 822.3 |
+
+The 8,192-token restore read 703.7 MB. Controls restored all 12,288 tokens
+from version 3, the 9,216-token branch from version 2, and all 4,096 tokens
+from a version 1 file. Each control read its entire file.
 
 ## Share your numbers
 

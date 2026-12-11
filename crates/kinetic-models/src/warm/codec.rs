@@ -1,13 +1,14 @@
-//! The byte form of a [`State`]: little-endian words with a running
-//! checksum, every length checked against the model before anything is
-//! allocated. An open checkpoint is not part of it.
+//! The byte form of a [`State`]: little-endian words and checked buffers.
+//! Lengths are checked against the model before allocating state. An open
+//! checkpoint is not part of the snapshot.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::mem::size_of_val;
 
 use half::f16;
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 
+use super::frames::{FrameReader, FrameWriter};
 use super::{hash::Hasher, Meta};
 use crate::blocks::{Mixer, MixerState};
 use crate::model::Mark;
@@ -24,16 +25,21 @@ pub fn invalid(what: &str) -> io::Error {
 }
 
 pub struct Writer<W> {
-    inner: W,
-    hash: Hasher,
+    output: Output<W>,
+    hash: Option<Hasher>,
     compact: bool,
+}
+
+enum Output<W> {
+    Legacy(W),
+    Framed(FrameWriter<W>),
 }
 
 impl<W: Write> Writer<W> {
     pub fn new(inner: W) -> Self {
         Writer {
-            inner,
-            hash: Hasher::default(),
+            output: Output::Legacy(inner),
+            hash: Some(Hasher::default()),
             compact: false,
         }
     }
@@ -43,9 +49,26 @@ impl<W: Write> Writer<W> {
         self
     }
 
+    pub fn framed(mut self) -> Self {
+        if let Output::Legacy(inner) = self.output {
+            self.output = Output::Framed(FrameWriter::new(inner));
+        }
+        self.hash = None;
+        self.compact()
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.output {
+            Output::Legacy(inner) => inner.write_all(bytes),
+            Output::Framed(frames) => frames.append(bytes),
+        }
+    }
+
     pub fn u64(&mut self, v: u64) -> io::Result<()> {
-        self.hash.word(v);
-        self.inner.write_all(&v.to_le_bytes())
+        if let Some(hash) = &mut self.hash {
+            hash.word(v);
+        }
+        self.write_bytes(&v.to_le_bytes())
     }
 
     pub fn u32s(&mut self, v: &[u32]) -> io::Result<()> {
@@ -85,8 +108,10 @@ impl<W: Write> Writer<W> {
             // SAFETY: the packed u16s are initialized and have no padding.
             let bytes =
                 unsafe { std::slice::from_raw_parts(packed.as_ptr().cast(), size_of_val(packed)) };
-            self.hash.bytes(bytes);
-            self.inner.write_all(bytes)?;
+            if let Some(hash) = &mut self.hash {
+                hash.bytes(bytes);
+            }
+            self.write_bytes(bytes)?;
         }
         Ok(())
     }
@@ -95,10 +120,12 @@ impl<W: Write> Writer<W> {
     fn raw_word_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.u64((bytes.len() / 4) as u64)?;
         for chunk in bytes.chunks(CHUNK) {
-            for &word in chunk.as_chunks::<4>().0 {
-                self.hash.word(u32::from_le_bytes(word).into());
+            if let Some(hash) = &mut self.hash {
+                for &word in chunk.as_chunks::<4>().0 {
+                    hash.word(u32::from_le_bytes(word).into());
+                }
             }
-            self.inner.write_all(chunk)?;
+            self.write_bytes(chunk)?;
         }
         Ok(())
     }
@@ -108,39 +135,65 @@ impl<W: Write> Writer<W> {
         self.u64(len as u64)?;
         let mut buf = Vec::with_capacity(CHUNK);
         for w in words {
-            self.hash.word(w.into());
+            if let Some(hash) = &mut self.hash {
+                hash.word(w.into());
+            }
             buf.extend_from_slice(&w.to_le_bytes());
             if buf.len() == CHUNK {
-                self.inner.write_all(&buf)?;
+                self.write_bytes(&buf)?;
                 buf.clear();
             }
         }
-        self.inner.write_all(&buf)
+        self.write_bytes(&buf)
     }
 
-    /// Appends the checksum of everything written and returns the sink.
-    pub fn finish(mut self) -> io::Result<W> {
-        let sum = self.hash.finish();
-        self.inner.write_all(&sum.to_le_bytes())?;
-        Ok(self.inner)
+    /// Finishes the final block or the legacy checksum and returns the sink.
+    pub fn finish(self) -> io::Result<W> {
+        match self.output {
+            Output::Framed(frames) => frames.finish(),
+            Output::Legacy(mut inner) => {
+                let sum = self.hash.expect("legacy checksum").finish();
+                inner.write_all(&sum.to_le_bytes())?;
+                Ok(inner)
+            }
+        }
     }
 }
 
 pub struct Reader<R> {
-    inner: R,
-    hash: Hasher,
+    input: Input<R>,
+    hash: Option<Hasher>,
     compact: bool,
     remaining: u64,
+    total: u64,
 }
 
-impl<R: Read> Reader<R> {
+enum Input<R> {
+    Legacy(R),
+    Framed(FrameReader<R>),
+}
+
+impl<R: Read + Seek> Reader<R> {
     pub fn new(inner: R, bytes: u64) -> Self {
         Reader {
-            inner,
-            hash: Hasher::default(),
+            input: Input::Legacy(inner),
+            hash: Some(Hasher::default()),
             compact: false,
             remaining: bytes,
+            total: bytes,
         }
+    }
+
+    pub fn framed(inner: R, start: u64, bytes: u64) -> io::Result<Self> {
+        let frames = FrameReader::new(inner, start, bytes)?;
+        let total = frames.len();
+        Ok(Self {
+            input: Input::Framed(frames),
+            hash: None,
+            compact: true,
+            remaining: total,
+            total,
+        })
     }
 
     pub fn enable_compact(&mut self) {
@@ -155,7 +208,10 @@ impl<R: Read> Reader<R> {
 
     fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         self.require(bytes.len() as u64)?;
-        self.inner.read_exact(bytes)?;
+        match &mut self.input {
+            Input::Legacy(inner) => inner.read_exact(bytes),
+            Input::Framed(frames) => frames.read_exact(bytes),
+        }?;
         self.remaining -= bytes.len() as u64;
         Ok(())
     }
@@ -184,7 +240,9 @@ impl<R: Read> Reader<R> {
 
     pub fn u64(&mut self) -> io::Result<u64> {
         let v = self.raw()?;
-        self.hash.word(v);
+        if let Some(hash) = &mut self.hash {
+            hash.word(v);
+        }
         Ok(v)
     }
 
@@ -207,7 +265,7 @@ impl<R: Read> Reader<R> {
         self.f32_prefix(len, len)
     }
 
-    /// Checksums the entire encoded buffer and decodes its first `keep` values.
+    /// Decodes the first `keep` values from a checked buffer.
     pub fn f32_prefix(&mut self, len: usize, keep: usize) -> io::Result<Vec<f32>> {
         if keep > len {
             return Err(invalid("buffer prefix is too long"));
@@ -225,18 +283,21 @@ impl<R: Read> Reader<R> {
         }
 
         let mut out = self.reserve_buffer(len, keep, 2)?;
-        let chunk = len.min(CHUNK / 2);
+        let limit = if self.hash.is_some() { len } else { keep };
+        let chunk = limit.min(CHUNK / 2);
         let mut bits = vec![0u16; chunk];
         let mut read = 0;
-        while read < len {
-            let n = (len - read).min(chunk);
+        while read < limit {
+            let n = (limit - read).min(chunk);
             let bits = &mut bits[..n];
             // SAFETY: each initialized u16 consists of two writable bytes,
             // and every bit pattern is valid. The byte view ends before we
             // access the words again.
             let bytes = unsafe { std::slice::from_raw_parts_mut(bits.as_mut_ptr().cast(), 2 * n) };
             self.read_exact(bytes)?;
-            self.hash.bytes(bytes);
+            if let Some(hash) = &mut self.hash {
+                hash.bytes(bytes);
+            }
             let start = out.len();
             let retained = n.min(keep - start);
             let bits = &mut bits[..retained];
@@ -246,6 +307,7 @@ impl<R: Read> Reader<R> {
             }
             read += n;
         }
+        self.skip_frames(2 * (len - limit) as u64)?;
         Ok(out)
     }
 
@@ -263,31 +325,53 @@ impl<R: Read> Reader<R> {
             self.read_exact(bytes)?;
             for word in words {
                 *word = u32::from_le(*word);
-                self.hash.word((*word).into());
+                if let Some(hash) = &mut self.hash {
+                    hash.word((*word).into());
+                }
             }
         }
 
         let mut remaining = len - keep;
+        if self.skip_frames(4 * remaining as u64)? {
+            return Ok(out);
+        }
         let mut buf = vec![0; 4 * remaining.min(chunk)];
         while remaining > 0 {
             let n = remaining.min(chunk);
             let bytes = &mut buf[..4 * n];
             self.read_exact(bytes)?;
+            let hash = self.hash.as_mut().expect("legacy checksum");
             for &word in bytes.as_chunks::<4>().0 {
-                self.hash.word(u32::from_le_bytes(word).into());
+                hash.word(u32::from_le_bytes(word).into());
             }
             remaining -= n;
         }
         Ok(out)
     }
 
-    /// Checks the checksum [`Writer::finish`] appended.
-    pub fn finish(mut self) -> io::Result<()> {
-        let want = self.hash.finish();
+    fn skip_frames(&mut self, bytes: u64) -> io::Result<bool> {
+        self.require(bytes)?;
+        let Input::Framed(frames) = &mut self.input else {
+            return Ok(false);
+        };
+        frames.skip(bytes);
+        self.remaining -= bytes;
+        Ok(true)
+    }
+
+    /// Checks the end of the payload and returns bytes read from the file.
+    pub fn finish(mut self) -> io::Result<u64> {
+        if let Input::Framed(frames) = &self.input {
+            if self.remaining != 0 {
+                return Err(invalid("extra snapshot data"));
+            }
+            return Ok(frames.read_bytes());
+        }
+        let want = self.hash.expect("legacy checksum").finish();
         if self.raw()? != want {
             return Err(invalid("checksum mismatch"));
         }
-        Ok(())
+        Ok(self.total - self.remaining)
     }
 }
 
@@ -380,7 +464,7 @@ mod tests {
             if damaged {
                 encoded[8 + 4 * (keep + 1)] ^= 0x80;
             }
-            let mut reader = Reader::new(&encoded[..], encoded.len() as u64);
+            let mut reader = Reader::new(io::Cursor::new(&encoded[..]), encoded.len() as u64);
             let prefix = reader.f32_prefix(values.len(), keep).unwrap();
             assert!(prefix
                 .iter()
@@ -395,6 +479,35 @@ mod tests {
                 reader.finish().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn framed_reader_resumes_after_skipping_buffer_tails() {
+        let raw = vec![f32::from_bits(0x3f80_0001); CHUNK];
+        let packed = vec![-0.0; CHUNK];
+        let mut writer = Writer::new(Vec::new()).framed();
+        writer.f32s(&raw).unwrap();
+        writer.f32s(&packed).unwrap();
+        writer.u64(77).unwrap();
+        let encoded = writer.finish().unwrap();
+        let read = || Reader::framed(io::Cursor::new(&encoded), 0, encoded.len() as u64).unwrap();
+
+        let mut prefix = read();
+        let part = prefix.f32_prefix(raw.len(), 3).unwrap();
+        assert_eq!(part[0].to_bits(), raw[0].to_bits());
+        assert_eq!(part.len(), 3);
+        let part = prefix.f32_prefix(packed.len(), 7).unwrap();
+        assert_eq!(part[0].to_bits(), packed[0].to_bits());
+        assert_eq!(part.len(), 7);
+        assert_eq!(prefix.u64().unwrap(), 77);
+        assert!(prefix.finish().unwrap() < encoded.len() as u64 / 2);
+
+        let mut full = read();
+        assert_eq!(full.f32s(raw.len()).unwrap(), raw);
+        let zeroes = full.f32s(packed.len()).unwrap();
+        assert!(zeroes.iter().all(|v| v.to_bits() == packed[0].to_bits()));
+        assert_eq!(full.u64().unwrap(), 77);
+        assert_eq!(full.finish().unwrap(), encoded.len() as u64);
     }
 }
 
@@ -496,7 +609,7 @@ fn write_buffers<W: Write>(w: &mut Writer<W>, state: &MixerState) -> io::Result<
 }
 
 /// Reads a state and returns the requested prefix and the full expanded size.
-pub fn read_state<R: Read>(
+pub fn read_state<R: Read + Seek>(
     r: &mut Reader<R>,
     model: &Model,
     meta: &Meta,
@@ -580,7 +693,7 @@ pub fn read_state<R: Read>(
     ))
 }
 
-fn read_buffers<R: Read>(
+fn read_buffers<R: Read + Seek>(
     r: &mut Reader<R>,
     mixer: &Mixer,
     retain: bool,

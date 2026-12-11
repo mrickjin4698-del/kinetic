@@ -2,7 +2,7 @@
 //!
 //! KINETIC_TEST_GGUF=model.gguf cargo test --release -p kinetic-models warm -- --ignored --nocapture
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -274,14 +274,14 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
     let mut encoded = w.finish().unwrap();
     assert_eq!(encoded.len(), packed.len() * 2 + raw.len() * 4 + 24);
 
-    let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+    let mut r = Reader::new(Cursor::new(&encoded[..]), encoded.len() as u64);
     r.enable_compact();
     assert_eq!(bits(&r.f32s(packed.len()).unwrap()), bits(&packed));
     assert_eq!(bits(&r.f32s(raw.len()).unwrap()), bits(&raw));
     r.finish().unwrap();
 
     let keep = (1 << 15) + 1;
-    let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+    let mut r = Reader::new(Cursor::new(&encoded[..]), encoded.len() as u64);
     r.enable_compact();
     assert_eq!(
         bits(&r.f32_prefix(packed.len(), keep).unwrap()),
@@ -290,7 +290,7 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
     assert_eq!(bits(&r.f32_prefix(raw.len(), 2).unwrap()), bits(&raw[..2]));
     r.finish().unwrap();
 
-    let mut truncated = Reader::new(&encoded[..8], 8);
+    let mut truncated = Reader::new(Cursor::new(&encoded[..8]), 8);
     truncated.enable_compact();
     assert_eq!(
         truncated.f32s(packed.len()).unwrap_err().kind(),
@@ -298,7 +298,7 @@ fn compact_buffers_preserve_exact_float_bits_and_checksum() {
     );
 
     encoded[8 + packed.len() * 2 - 1] ^= 1;
-    let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+    let mut r = Reader::new(Cursor::new(&encoded[..]), encoded.len() as u64);
     r.enable_compact();
     r.f32_prefix(packed.len(), keep).unwrap();
     r.f32_prefix(raw.len(), 0).unwrap();
@@ -624,7 +624,7 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
         }
         codec::write_state(&mut w, &full).unwrap();
         let mut encoded = w.finish().unwrap();
-        let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+        let mut r = Reader::new(Cursor::new(&encoded[..]), encoded.len() as u64);
         if compact {
             r.enable_compact();
         }
@@ -634,7 +634,7 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
         assert_eq!(bytes, codec::state_bytes(&full));
         assert_eq!(bits(&model.forward_batch(&mut loaded, &next)), expected);
 
-        let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+        let mut r = Reader::new(Cursor::new(&encoded[..]), encoded.len() as u64);
         if compact {
             r.enable_compact();
         }
@@ -650,7 +650,7 @@ fn truncated_and_reloaded_states_continue_bit_for_bit() {
 
         let len = encoded.len();
         encoded[len / 2] ^= 1;
-        let mut r = Reader::new(&encoded[..], encoded.len() as u64);
+        let mut r = Reader::new(Cursor::new(&encoded[..]), encoded.len() as u64);
         if compact {
             r.enable_compact();
         }

@@ -19,6 +19,7 @@
 
 mod codec;
 mod disk;
+mod frames;
 mod hash;
 #[cfg(test)]
 mod tests;
@@ -274,9 +275,8 @@ impl DraftRead {
                 }
 
                 let start = Instant::now();
-                let entry = self.disk.load(&self.file, model, keep).ok()?;
-                measured_rate =
-                    Some(start.elapsed().as_secs_f64() / self.file.file_bytes.max(1) as f64);
+                let (entry, read_bytes) = self.disk.load(&self.file, model, keep).ok()?;
+                measured_rate = Some(start.elapsed().as_secs_f64() / read_bytes.max(1) as f64);
                 let saved = Arc::clone(&entry.saved);
                 keep_entry(&self.memory, self.budget, self.grid, entry, false);
                 Some(saved)
@@ -728,7 +728,7 @@ impl<'m> Warm<'m> {
 
     /// Finds the hit expected to save the most time over the resident prefix
     /// and the longest matching prefix for placing a mark. A disk restore pays
-    /// for reading and checking the whole file as well as restoring live bytes.
+    /// for reading and checking the requested state as well as restoring it.
     fn find(
         &mut self,
         prompt: &[u32],
@@ -768,6 +768,7 @@ impl<'m> Warm<'m> {
     ) -> Lookup {
         let rate = self.rate;
         let align = self.align;
+        let load_rate = self.load_rate;
         let prefix_rate = self.prefix_restore_rate.unwrap_or(initial_rate);
         // A measured prefix restore also pays for a host copy. Use it to
         // refine the starting estimate before timing a complete restore.
@@ -783,7 +784,7 @@ impl<'m> Warm<'m> {
             .find(|e| e.meta.tokens == prompt)
             .map(|e| if e.meta.rate > 0.0 { e.meta.rate } else { rate });
         let mut common = 0;
-        let mut gain = |m: &Meta, has_logits: bool, load_cost: f64| {
+        let mut gain = |m: &Meta, has_logits: bool, file: Option<&Indexed>| {
             let (hit, prefix) = m.hit(prompt, align, has_logits, need_logits);
             common = common.max(prefix);
             if hit <= resident {
@@ -805,6 +806,9 @@ impl<'m> Warm<'m> {
                 complete_rate
             };
             let restore_cost = self.model.state_bytes(hit) as f64 * restore_rate;
+            let load_cost = file.map_or(0.0, |disk| {
+                disk.estimated_read_bytes(self.model, hit, self.budget) as f64 * load_rate
+            });
             (hit, saved - load_cost - restore_cost)
         };
         let best = |gains: &mut dyn Iterator<Item = (usize, f64)>| {
@@ -820,7 +824,7 @@ impl<'m> Warm<'m> {
             &mut memory
                 .entries
                 .iter()
-                .map(|entry| gain(&entry.meta, !entry.saved.logits.is_empty(), 0.0)),
+                .map(|entry| gain(&entry.meta, !entry.saved.logits.is_empty(), None)),
         )
         .map(|(i, hit, gain)| {
             let entry = &memory.entries[i];
@@ -830,21 +834,16 @@ impl<'m> Warm<'m> {
         drop(memory);
         if let Some(ready) = prepared {
             let meta = &ready.read.file.header.meta;
-            let (hit, gain) = gain(meta, !ready.saved.logits.is_empty(), 0.0);
+            let (hit, gain) = gain(meta, !ready.saved.logits.is_empty(), None);
             if hit == ready.read.hit && gain > 0.0 && in_memory.as_ref().is_none_or(|m| gain > m.3)
             {
                 in_memory = Some((ready.saved, hit, meta.rate, gain));
             }
         }
-        let load_rate = self.load_rate;
         let disk = self.disk.as_ref().filter(|_| allow_disk).and_then(|disk| {
             let files = disk.files();
-            let (i, hit, _) = best(
-                &mut files
-                    .iter()
-                    .map(|f| gain(&f.header.meta, true, f.file_bytes as f64 * load_rate)),
-            )
-            .filter(|&(_, _, disk_gain)| in_memory.as_ref().is_none_or(|m| disk_gain > m.3))?;
+            let (i, hit, _) = best(&mut files.iter().map(|f| gain(&f.header.meta, true, Some(f))))
+                .filter(|&(_, _, disk_gain)| in_memory.as_ref().is_none_or(|m| disk_gain > m.3))?;
             Some(DraftRead {
                 model_addr: std::ptr::from_ref(self.model).addr(),
                 memory: Arc::clone(&self.memory),

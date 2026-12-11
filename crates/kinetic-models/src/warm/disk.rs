@@ -4,7 +4,7 @@
 //! directory outgrows its budget.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
@@ -19,6 +19,8 @@ use crate::Model;
 const MAGIC: u64 = u64::from_le_bytes(*b"KNWARM\0\0");
 const RAW_VERSION: u64 = 1;
 const COMPACT_VERSION: u64 = 2;
+const FRAMED_VERSION: u64 = 3;
+const PROLOGUE: u64 = 2 * size_of::<u64>() as u64;
 const EXT: &str = "kwarm";
 const TEMP_EXT: &str = "kwarm-tmp";
 
@@ -64,6 +66,37 @@ impl Indexed {
             file_bytes,
             reads: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Estimates the fraction of the encoded file needed for a framed
+    /// prefix using the expanded size of its retained buffers.
+    pub fn estimated_read_bytes(&self, model: &Model, hit: usize, budget: usize) -> usize {
+        let header = &self.header;
+        let len = header.meta.tokens.len();
+        if header.version != FRAMED_VERSION {
+            return self.file_bytes;
+        }
+        let keep = header.kept_len(model, hit, budget);
+        if keep == len {
+            return self.file_bytes;
+        }
+        let marks: usize = header
+            .meta
+            .marks
+            .iter()
+            .copied()
+            .take_while(|&pos| pos <= keep)
+            .flat_map(|pos| {
+                model
+                    .layers
+                    .iter()
+                    .filter(|layer| layer.mixer.needs_mark())
+                    .map(move |layer| layer.mixer.state_bytes(pos))
+            })
+            .sum();
+        let retained = model.state_bytes(keep) + marks + 4 * len;
+        let fraction = retained as f64 / header.expanded_bytes(model).max(1) as f64;
+        (fraction * self.file_bytes as f64).min(self.file_bytes as f64) as usize
     }
 
     /// Shares a decoded snapshot with requests that can resume within it.
@@ -178,9 +211,14 @@ impl Disk {
         Ok(writer.as_ref().unwrap().queue.clone())
     }
 
-    /// Checks the entire published file and decodes the requested state.
+    /// Decodes a checked state and reports how many bytes the read needed.
     /// A file with an invalid payload is deleted.
-    pub fn load(&self, indexed: &Arc<Indexed>, model: &Model, keep: usize) -> io::Result<Entry> {
+    pub fn load(
+        &self,
+        indexed: &Arc<Indexed>,
+        model: &Model,
+        keep: usize,
+    ) -> io::Result<(Entry, u64)> {
         let input = {
             // Pair opening the file with publication of its index entry.
             let files = self.files();
@@ -263,6 +301,7 @@ fn publish(dir: &Path, budget: u64, model_id: u64, index: &FileIndex, write: Pen
         let header = Header {
             meta,
             restore_bytes: Some(bytes),
+            version: FRAMED_VERSION,
         };
         files.push(Arc::new(Indexed::new(path, header, file_bytes)));
         Ok(covered)
@@ -341,8 +380,11 @@ fn write_entry(
     saved: &Saved,
     restore_bytes: usize,
 ) -> io::Result<usize> {
-    let mut w = Writer::new(BufWriter::new(File::create(path)?)).compact();
-    for v in [MAGIC, COMPACT_VERSION, model_id, restore_bytes as u64] {
+    let mut file = BufWriter::new(File::create(path)?);
+    file.write_all(&MAGIC.to_le_bytes())?;
+    file.write_all(&FRAMED_VERSION.to_le_bytes())?;
+    let mut w = Writer::new(file).framed();
+    for v in [model_id, restore_bytes as u64] {
         w.u64(v)?;
     }
     w.u32s(&meta.tokens)?;
@@ -363,6 +405,7 @@ fn write_entry(
 pub struct Header {
     pub meta: Meta,
     restore_bytes: Option<usize>,
+    version: u64,
 }
 
 impl Header {
@@ -394,15 +437,16 @@ impl Header {
     }
 }
 
-fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Header> {
-    let magic = r.u64()?;
-    let version = r.u64()?;
-    if magic != MAGIC || r.u64()? != model_id {
+fn header<R: Read + Seek>(r: &mut Reader<R>, model_id: u64, version: u64) -> io::Result<Header> {
+    if version != FRAMED_VERSION && (r.u64()? != MAGIC || r.u64()? != version) {
+        return Err(invalid("cache file header changed"));
+    }
+    if r.u64()? != model_id {
         return Err(invalid("not a cache file for this model and version"));
     }
     let restore_bytes = match version {
         RAW_VERSION => None,
-        COMPACT_VERSION => {
+        COMPACT_VERSION | FRAMED_VERSION => {
             r.enable_compact();
             Some(r.len(usize::MAX)?)
         }
@@ -423,17 +467,41 @@ fn header<R: io::Read>(r: &mut Reader<R>, model_id: u64) -> io::Result<Header> {
             rate,
         },
         restore_bytes,
+        version,
     })
 }
 
-fn reader(file: &File, capacity: usize) -> io::Result<Reader<BufReader<&File>>> {
+fn reader(mut file: &File, capacity: usize) -> io::Result<(u64, Reader<BufReader<&File>>)> {
     let bytes = file.metadata()?.len();
-    Ok(Reader::new(BufReader::with_capacity(capacity, file), bytes))
+    if bytes < PROLOGUE {
+        return Err(invalid("truncated cache file prologue"));
+    }
+    let mut prologue = [0; PROLOGUE as usize];
+    file.read_exact(&mut prologue)?;
+    let (magic, version) = prologue.split_at(8);
+    if magic != MAGIC.to_le_bytes() {
+        return Err(invalid("not a cache file"));
+    }
+    let version = u64::from_le_bytes(version.try_into().expect("eight-byte version"));
+    let reader = match version {
+        RAW_VERSION | COMPACT_VERSION => {
+            file.rewind()?;
+            Reader::new(BufReader::with_capacity(capacity, file), bytes)
+        }
+        FRAMED_VERSION => Reader::framed(
+            BufReader::with_capacity(0, file),
+            PROLOGUE,
+            bytes - PROLOGUE,
+        )?,
+        _ => return Err(invalid("unknown cache file version")),
+    };
+    Ok((version, reader))
 }
 
 fn read_header(path: &Path, model_id: u64) -> io::Result<Header> {
     let file = File::open(path)?;
-    header(&mut reader(&file, 1 << 13)?, model_id)
+    let (version, mut reader) = reader(&file, 1 << 13)?;
+    header(&mut reader, model_id, version)
 }
 
 fn read_entry(
@@ -442,9 +510,9 @@ fn read_entry(
     indexed: &Header,
     model: &Model,
     keep: usize,
-) -> io::Result<Entry> {
-    let mut r = reader(file, 1 << 20)?;
-    let header = header(&mut r, model_id)?;
+) -> io::Result<(Entry, u64)> {
+    let (version, mut r) = reader(file, 1 << 20)?;
+    let header = header(&mut r, model_id, version)?;
     if header != *indexed {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -459,7 +527,7 @@ fn read_entry(
     } else {
         r.f32_prefix(model.n_vocab(), 0)?
     };
-    r.finish()?;
+    let read_bytes = r.finish()?;
     let expanded_bytes = state_bytes + 4 * (len + model.n_vocab());
     if header
         .restore_bytes
@@ -476,7 +544,7 @@ fn read_entry(
             .iter()
             .all(|layer| layer.mixer.truncates_in_place(keep));
     }
-    Ok(Entry::new(meta, state, logits))
+    Ok((Entry::new(meta, state, logits), read_bytes))
 }
 
 #[cfg(test)]
@@ -496,6 +564,7 @@ mod tests {
                 rate: 0.0,
             },
             restore_bytes: Some(4096),
+            version: FRAMED_VERSION,
         };
         Indexed::new(PathBuf::from("snapshot.kwarm"), header, 2048)
     }
@@ -606,7 +675,7 @@ mod tests {
         let disk = Disk::open(dir.clone(), budget, 0).unwrap();
         assert_eq!(disk.files().len(), 1);
         let indexed = Arc::clone(&disk.files()[0]);
-        let restored = disk.load(&indexed, &model, 64).unwrap();
+        let (restored, _) = disk.load(&indexed, &model, 64).unwrap();
         assert_eq!(restored.meta.tokens, long.meta.tokens);
         assert!(restored.saved.logits.iter().map(|x| x.to_bits()).eq(long
             .saved
