@@ -8,7 +8,9 @@ use kinetic_models::{Model, State};
 
 use crate::backend::{image_inputs, Backend, BackendProfile, Job, PromptImage, Timings};
 use crate::drafter::{self, Source};
-use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK, PREFILL_GRID};
+use crate::sequence::{
+    self, DraftProgress, DraftRevision, Run, Sequence, PREFILL_CHUNK, PREFILL_GRID,
+};
 
 /// Runs a [`Model`] on the CPU with lossless speculative decoding: greedy
 /// requests produce exactly the plain greedy tokens, and sampled ones draw
@@ -21,8 +23,7 @@ pub struct CpuBackend<'a> {
     model: &'a Model<'a>,
     decoder: Decoder<Ensemble<Source<Model<'a>>>>,
     cached: Option<Sequence<State>>,
-    /// The length `cached` had when it began to run ahead of a request.
-    ahead: Option<usize>,
+    ahead: Option<DraftProgress>,
     warm: Option<Warm<'a>>,
 }
 
@@ -207,45 +208,58 @@ impl<'a> CpuBackend<'a> {
 
     /// Cuts the cached sequence back to where a request for `prompt` would
     /// continue it from, once it ran ahead along text `prompt` leaves.
-    fn rewind(&mut self, prompt: &[u32]) {
-        let (Some(base), Some(seq)) = (self.ahead, self.cached.as_mut()) else {
-            return;
+    fn rewind(&mut self, prompt: &[u32]) -> bool {
+        let (Some(ahead), Some(seq)) = (self.ahead, self.cached.as_mut()) else {
+            return false;
         };
         if seq.continues(prompt) {
-            return;
-        }
-        if let Some(to) = sequence::rewind_to(&seq.tokens, base, prompt, PREFILL_GRID) {
-            // marks sit only at batch edges after `base`
-            let reached = self.model.truncate(&mut seq.state, to);
-            seq.tokens.truncate(reached);
-            self.decoder.reset(self.model);
-        }
-    }
-
-    /// Takes the sequence a request for `prompt` would start from when it
-    /// cannot continue the cached one: the longest warm prefix, or none.
-    fn restart(&mut self, prompt: &[u32]) -> bool {
-        let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_GRID)];
-        if head.is_empty() {
             return false;
         }
+        let Some(to) = sequence::rewind_to(&seq.tokens, ahead.base, prompt, PREFILL_GRID) else {
+            return false;
+        };
+        // marks sit only at batch edges after `base`
+        let reached = self.model.truncate(&mut seq.state, to);
+        seq.tokens.truncate(reached);
         self.decoder.reset(self.model);
-        self.cached = self.cut_cached(head).or_else(|| {
-            let (state, hit) = match self.warm.as_mut() {
-                Some(warm) => warm.resume_on(self.model, head),
-                None => (self.model.new_state(), 0),
-            };
-            Some(Sequence {
-                state,
-                tokens: head[..hit].to_vec(),
-            })
-        });
-        self.ahead = None;
         true
     }
 
-    fn ahead_of(&mut self, prompt: &[u32]) -> usize {
-        self.rewind(prompt);
+    /// Starts a draft from the current sequence or a faster cached prefix.
+    fn start_draft(&mut self, prompt: &[u32], follows: bool) -> bool {
+        let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_GRID)];
+        if !follows && head.is_empty() {
+            return false;
+        }
+        if !follows {
+            self.cached = self.cut_cached(head);
+        }
+        let resident = self.cached.as_ref().map_or(0, |s| s.tokens.len());
+        let restored = self
+            .warm
+            .as_mut()
+            .filter(|_| resident < head.len())
+            .and_then(|warm| warm.resume_on_if_faster(self.model, head, resident, None));
+        if !follows || restored.is_some() {
+            self.decoder.reset(self.model);
+            self.ahead = None;
+        }
+        if let Some((state, hit)) = restored {
+            self.cached = Some(Sequence {
+                state,
+                tokens: head[..hit].to_vec(),
+            });
+        }
+        self.cached.get_or_insert_with(|| Sequence {
+            state: self.model.new_state(),
+            tokens: Vec::new(),
+        });
+        true
+    }
+
+    fn ahead_of(&mut self, prompt: &[u32], revision: DraftRevision) -> usize {
+        let _seat = self.model.seat();
+        let rewound = self.rewind(prompt);
         let follows = self
             .cached
             .as_ref()
@@ -258,13 +272,14 @@ impl<'a> CpuBackend<'a> {
         if !follows && covers {
             return prompt.len();
         }
-        if !follows && !self.restart(prompt) {
+        let check_cache = !follows || rewound || self.ahead.is_none_or(|a| a.revision != revision);
+        if check_cache && !self.start_draft(prompt, follows) {
             return 0;
         }
         let grid = self.warm.as_ref().and_then(Warm::grid);
         let seq = self.cached.as_mut().expect("a cached sequence");
         let base = match self.ahead {
-            Some(base) => base,
+            Some(ahead) => ahead.base,
             None => {
                 // a mark here lets edits cut back to where the request
                 // would have started
@@ -272,9 +287,10 @@ impl<'a> CpuBackend<'a> {
                 if !seq.tokens.is_empty() {
                     self.model.mark(&mut seq.state);
                 }
-                *self.ahead.insert(seq.tokens.len())
+                seq.tokens.len()
             }
         };
+        self.ahead = Some(DraftProgress { base, revision });
         let ran = sequence::feed_ahead(
             self.model,
             &mut self.decoder,
@@ -384,7 +400,10 @@ impl Backend for CpuBackend<'_> {
     }
 
     fn run_ahead(&mut self, prompt: &[u32]) -> usize {
-        let _seat = self.model.seat();
-        self.ahead_of(prompt)
+        self.ahead_of(prompt, DraftRevision::Length(prompt.len()))
+    }
+
+    fn run_ahead_for(&mut self, prompt: &[u32], revision: u64) -> usize {
+        self.ahead_of(prompt, DraftRevision::Request(revision))
     }
 }

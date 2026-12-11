@@ -982,6 +982,34 @@ the logits bit for bit on an extension and an exact-prefix request. Tests
 also covered concurrent reads, checksum failure, version 1 files, and 18
 stateful Responses checks.
 
+### Warm Start selection for Zero Wait
+
+Zero Wait compares the resident sequence with longer memory and disk
+snapshots when a draft starts or changes. Batches of the same draft reuse
+the selected starting point. A checkpoint can supply the full state for
+draft prefill even when the cache has no logits at that position.
+
+The comparison against `ff65695` used Qwen3.5-4B Q8_0 on an RTX 5070 Ti
+Laptop GPU with one slot and RAD-1 disabled. A short request left 800
+reusable resident tokens. The next draft matched a 12,288-token disk
+snapshot. Each build ran four fresh servers in alternating order.
+
+| Long draft | Before | After |
+|:---|---:|---:|
+| Draft prefill median (ms) | 3,415.6 | 899.3 |
+| Snapshot bytes read (MB) | 0 | 1,036.0 |
+| Tokens reused by the formal request | 12,480 | 12,480 |
+
+A draft that grew from 1,248 prepared tokens took 3,318.8 ms before and
+906.6 ms after. Both builds continued from a 12,224-token resident prefix
+with zero snapshot bytes read. After an edit inside the restored prefix,
+the formal request reused 8,736 tokens and returned the edited answer.
+With a damaged snapshot, the candidate discarded the file and prepared
+12,480 tokens from the resident prefix.
+
+The CPU and CUDA Zero Wait regressions and the 18 stateful Responses
+checks passed on the candidate.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

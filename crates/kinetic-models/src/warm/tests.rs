@@ -93,14 +93,14 @@ fn cloned_handles_reuse_and_evict_under_one_budget() {
     let mut peer = owner.clone();
 
     owner.keep(first, true);
-    let (held, hit, _) = peer.find(&[1], 0.0, 0, None).0.unwrap();
+    let (held, hit, _) = peer.find(&[1], 0.0, 0, None, true).0.unwrap();
     assert_eq!(hit, 1);
     peer.keep(entry(2), true);
 
     assert_eq!(owner.memory_bytes(), budget);
     assert_eq!(peer.memory_bytes(), budget);
-    assert!(owner.find(&[1], 0.0, 0, None).0.is_none());
-    assert_eq!(owner.find(&[2], 0.0, 0, None).0.unwrap().1, 1);
+    assert!(owner.find(&[1], 0.0, 0, None, true).0.is_none());
+    assert_eq!(owner.find(&[2], 0.0, 0, None, true).0.unwrap().1, 1);
     assert_eq!(held.logits, [1.0]);
 }
 
@@ -126,13 +126,13 @@ fn exact_memory_hit_is_ranked_with_the_same_rate_as_a_sibling() {
     warm.keep(entry(exact), true);
     warm.keep(entry(sibling), true);
     assert_eq!(warm.memory().entries.len(), 2);
-    assert_eq!(warm.find(&prompt, 0.0, 0, None).0.unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 0.0, 0, None, true).0.unwrap().1, 4);
     warm.prefix_restore_rate = Some(1.0e-12);
-    assert_eq!(warm.find(&prompt, 1.0, 0, None).0.unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 1.0, 0, None, true).0.unwrap().1, 4);
     for entry in &mut warm.memory().entries {
         entry.meta.rate = 0.0;
     }
-    assert_eq!(warm.find(&prompt, 0.0, 0, None).0.unwrap().1, 4);
+    assert_eq!(warm.find(&prompt, 0.0, 0, None, true).0.unwrap().1, 4);
 }
 
 #[test]
@@ -154,13 +154,13 @@ fn only_the_tokens_beyond_the_resident_prefix_pay_for_the_restore() {
     );
     warm.restore_rate = Some(0.0025 / model.state_bytes(4) as f64);
 
-    assert_eq!(warm.find(&prompt, 0.0, 1, None).0.unwrap().1, 4);
-    assert!(warm.find(&prompt, 0.0, 3, None).0.is_none());
-    assert!(warm.find(&prompt, 0.0, 4, None).0.is_none());
+    assert_eq!(warm.find(&prompt, 0.0, 1, None, true).0.unwrap().1, 4);
+    assert!(warm.find(&prompt, 0.0, 3, None, true).0.is_none());
+    assert!(warm.find(&prompt, 0.0, 4, None, true).0.is_none());
 
     warm.memory().entries[0].meta.rate = 0.0;
-    assert!(warm.find(&prompt, 0.0, 1, None).0.is_none());
-    assert_eq!(warm.find(&prompt, 0.0, 0, None).0.unwrap().1, 4);
+    assert!(warm.find(&prompt, 0.0, 1, None, true).0.is_none());
+    assert_eq!(warm.find(&prompt, 0.0, 0, None, true).0.unwrap().1, 4);
 }
 
 #[test]
@@ -177,28 +177,33 @@ fn reach_stops_at_marks_unless_caches_cut_anywhere() {
 fn a_whole_prompt_hit_needs_the_same_length_and_logits() {
     let m = meta(10, &[], true);
     let prompt: Vec<u32> = (0..10).collect();
-    assert_eq!(m.hit(&prompt, 1, true), (10, 10));
-    assert_eq!(m.hit(&prompt, 1, false), (9, 10));
-    assert_eq!(m.hit(&prompt[..6], 1, true), (5, 6));
+    assert_eq!(m.hit(&prompt, 1, true, true), (10, 10));
+    assert_eq!(m.hit(&prompt, 1, false, true), (9, 10));
+    assert_eq!(m.hit(&prompt, 1, false, false), (10, 10));
+    assert_eq!(m.hit(&prompt[..6], 1, true, true), (5, 6));
+    assert_eq!(m.hit(&prompt[..6], 1, false, false), (6, 6));
     let mut other = prompt.clone();
     other[7] = 99;
-    assert_eq!(m.hit(&other, 1, true), (7, 7));
+    assert_eq!(m.hit(&other, 1, true, true), (7, 7));
 }
 
 #[test]
 fn aligned_hits_fall_on_multiples() {
     let prompt: Vec<u32> = (0..100).collect();
-    assert_eq!(meta(100, &[], true).hit(&prompt[..90], 32, true), (64, 90));
     assert_eq!(
-        meta(100, &[48, 64], false).hit(&prompt[..90], 32, true),
+        meta(100, &[], true).hit(&prompt[..90], 32, true, true),
         (64, 90)
     );
     assert_eq!(
-        meta(100, &[48], false).hit(&prompt[..90], 32, true),
+        meta(100, &[48, 64], false).hit(&prompt[..90], 32, true, true),
+        (64, 90)
+    );
+    assert_eq!(
+        meta(100, &[48], false).hit(&prompt[..90], 32, true, true),
         (0, 90)
     );
     assert_eq!(
-        meta(90, &[48], false).hit(&prompt[..90], 32, true),
+        meta(90, &[48], false).hit(&prompt[..90], 32, true, true),
         (90, 90)
     );
 }
@@ -443,6 +448,18 @@ fn an_oversized_file_leaves_a_reusable_prefix_in_memory() {
     let exact_prompt = warm.prefill(&prompt[..32]);
     assert_eq!(exact_prompt.hit, 16);
     assert_eq!(bits(&exact_prompt.logits), bits(&exact));
+
+    let (mut resumed, hit) = warm
+        .resume_on_if_faster(&model, &prompt[..32], 16, None)
+        .unwrap();
+    assert_eq!(hit, 32);
+    assert_eq!(
+        bits(&model.forward_batch(&mut resumed, &prompt[32..33])),
+        bits(&extended)
+    );
+    assert!(warm
+        .resume_on_if_faster(&model, &prompt[..32], 32, None)
+        .is_none());
     drop(warm);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -639,7 +656,7 @@ fn warm_prefills_match_cold_ones() {
         in_place: warm.grid.is_none(),
         rate: 0.0,
     }
-    .hit(&second, 1, true)
+    .hit(&second, 1, true, true)
     .0;
     assert_eq!(b.hit, want_hit);
 

@@ -23,6 +23,20 @@ pub struct Sequence<S> {
     pub tokens: Vec<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DraftRevision {
+    Request(u64),
+    /// Direct backend callers use the prompt length as drafts grow.
+    Length(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DraftProgress {
+    /// The checkpoint from which the slot began feeding draft batches.
+    pub base: usize,
+    pub revision: DraftRevision,
+}
+
 impl<S> Sequence<S> {
     /// Whether `prompt` continues this sequence with at least one new token.
     pub fn continues(&self, prompt: &[u32]) -> bool {

@@ -171,14 +171,24 @@ impl Meta {
     }
 
     /// Returns the aligned reusable length and the common prefix length.
-    /// Running at least one token is needed for logits, unless the entry
-    /// is the whole prompt and has them.
-    fn hit(&self, prompt: &[u32], align: usize, has_logits: bool) -> (usize, usize) {
+    /// A prefill that needs logits has to run at least one token unless the
+    /// entry supplies the whole prompt's logits. A state-only resume can
+    /// also use a checkpoint at the end of its prompt.
+    fn hit(
+        &self,
+        prompt: &[u32],
+        align: usize,
+        has_logits: bool,
+        need_logits: bool,
+    ) -> (usize, usize) {
         let common = common_prefix(&self.tokens, prompt);
-        if has_logits && common == prompt.len() && self.tokens.len() == prompt.len() {
+        if (has_logits || !need_logits)
+            && common == prompt.len()
+            && self.tokens.len() == prompt.len()
+        {
             return (common, common);
         }
-        let mut len = common.min(prompt.len() - 1);
+        let mut len = common.min(prompt.len() - usize::from(need_logits));
         loop {
             let reached = self.reach(len / align * align);
             if reached.is_multiple_of(align) {
@@ -405,12 +415,12 @@ impl<'m> Warm<'m> {
     ) -> Option<Prefill<R::State>> {
         assert!(!prompt.is_empty(), "empty prompt");
         let start = Instant::now();
-        let (selected, common) = self.find(prompt, runner.restore_rate(), resident, seat);
+        let (selected, common) = self.find(prompt, runner.restore_rate(), resident, seat, true);
         if resident > 0 && selected.is_none() {
             return None;
         }
         let branch = common / self.align * self.align;
-        let (mut state, hit, cached, rate) = self.restore(runner, prompt, selected);
+        let (mut state, hit, cached, rate) = self.restore(runner, Some(prompt.len()), selected);
         if let Some(profile) = profile {
             profile.common_prefix_tokens = common;
             profile.lookup_restore = start.elapsed();
@@ -454,31 +464,50 @@ impl<'m> Warm<'m> {
         prompt: &[u32],
         seat: Option<&Seat<'_>>,
     ) -> (R::State, usize) {
-        assert!(!prompt.is_empty(), "empty prompt");
-        let (selected, _) = self.find(prompt, runner.restore_rate(), 0, seat);
-        let (state, hit, _, _) = self.restore(runner, prompt, selected);
-        (state, hit)
+        self.resume_on_if_faster(runner, prompt, 0, seat)
+            .expect("an empty resident prefix always resumes")
     }
 
-    /// The restored state, its length, its logits when it is all of
-    /// `prompt`, and the seconds per token of the run that made it.
-    fn restore<R: Runner>(
+    /// Resumes the state only, when a snapshot saves more time than keeping
+    /// `resident` tokens. With an empty resident prefix, creates a state
+    /// even on a cache miss. A positive resident prefix stays with the caller
+    /// when the result is `None`.
+    pub fn resume_on_if_faster<R: Runner>(
         &mut self,
         runner: &R,
         prompt: &[u32],
+        resident: usize,
+        seat: Option<&Seat<'_>>,
+    ) -> Option<(R::State, usize)> {
+        assert!(!prompt.is_empty(), "empty prompt");
+        let (selected, _) = self.find(prompt, runner.restore_rate(), resident, seat, false);
+        if resident > 0 && selected.is_none() {
+            return None;
+        }
+        let (state, hit, _, _) = self.restore(runner, None, selected);
+        Some((state, hit))
+    }
+
+    /// The restored state, its length, the logits requested at `logits_at`
+    /// when this hit reaches them, and seconds per token of its original run.
+    fn restore<R: Runner>(
+        &mut self,
+        runner: &R,
+        logits_at: Option<usize>,
         selected: Option<CacheHit>,
     ) -> (R::State, usize, Option<Vec<f32>>, f64) {
         let Some((saved, hit, rate)) = selected else {
             return (runner.restore(self.model.new_state()), 0, None, 0.0);
         };
-        debug_assert!(hit < prompt.len() || !saved.logits.is_empty());
+        let wants_logits = logits_at == Some(hit);
+        debug_assert!(!wants_logits || !saved.logits.is_empty());
         let saved = match Arc::try_unwrap(saved) {
             // A disk hit can serve this request even when it did not fit in
             // the memory cache. Its owned state can be cut back in place.
             Ok(Saved { mut state, logits }) => {
                 let reached = self.model.truncate(&mut state, hit);
                 debug_assert_eq!(reached, hit);
-                let logits = (hit == prompt.len()).then_some(logits);
+                let logits = wants_logits.then_some(logits);
                 return (runner.restore(state), hit, logits, rate);
             }
             Err(shared) => shared,
@@ -486,7 +515,7 @@ impl<'m> Warm<'m> {
 
         let restore = Instant::now();
         let cached = &saved.state;
-        let logits = (hit == prompt.len()).then(|| saved.logits.clone());
+        let logits = wants_logits.then(|| saved.logits.clone());
         let shortened = hit < cached.len();
         let state = if !shortened && !cached.has_checkpoint() {
             runner.restore_ref(cached)
@@ -618,6 +647,7 @@ impl<'m> Warm<'m> {
         initial_rate: f64,
         resident: usize,
         seat: Option<&Seat<'_>>,
+        need_logits: bool,
     ) -> (Option<CacheHit>, usize) {
         let rate = self.rate;
         let align = self.align;
@@ -637,7 +667,7 @@ impl<'m> Warm<'m> {
             .map(|e| if e.meta.rate > 0.0 { e.meta.rate } else { rate });
         let mut common = 0;
         let mut gain = |m: &Meta, has_logits: bool, load_cost: f64| {
-            let (hit, prefix) = m.hit(prompt, align, has_logits);
+            let (hit, prefix) = m.hit(prompt, align, has_logits, need_logits);
             common = common.max(prefix);
             if hit <= resident {
                 return (0, 0.0);

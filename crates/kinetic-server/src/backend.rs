@@ -119,6 +119,12 @@ pub trait Backend: Send {
         0
     }
 
+    /// Runs one batch for a draft request. Its revision stays the same
+    /// across batches, including when another request runs between them.
+    fn run_ahead_for(&mut self, prompt: &[u32], _revision: u64) -> usize {
+        self.run_ahead(prompt)
+    }
+
     /// Whether the last request left work that the next one to continue
     /// its sequence would otherwise run first; see [`Backend::settle_some`].
     fn unsettled(&self) -> bool {

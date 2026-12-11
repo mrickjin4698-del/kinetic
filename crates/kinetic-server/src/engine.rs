@@ -819,7 +819,7 @@ impl Engine<'_> {
         let me = self.drafts.fetch_add(1, Ordering::SeqCst) + 1;
         let live = || self.drafts.load(Ordering::SeqCst) == me;
         let mut ran = None;
-        while let Some(now) = self.on_idle_backend(&ids, live, |_, b| b.run_ahead(&ids)) {
+        while let Some(now) = self.on_idle_backend(&ids, live, |_, b| b.run_ahead_for(&ids, me)) {
             if ran == Some(now) {
                 break;
             }
