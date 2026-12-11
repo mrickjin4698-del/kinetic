@@ -256,6 +256,8 @@ fn device<T>(r: kinetic_vulkan::Result<T>) -> T {
 }
 
 impl<'a> Run<VulkanModel<'a>> for VulkanBackend<'a> {
+    type Output = Timings;
+
     fn run<P: Policy<VulkanModel<'a>>>(
         &mut self,
         prompt: &[u32],

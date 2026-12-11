@@ -308,6 +308,8 @@ impl<'a> CpuBackend<'a> {
 }
 
 impl<'a> Run<Model<'a>> for CpuBackend<'a> {
+    type Output = Timings;
+
     fn run<P: Policy<Model<'a>>>(
         &mut self,
         prompt: &[u32],

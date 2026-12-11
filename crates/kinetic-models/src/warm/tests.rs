@@ -65,12 +65,43 @@ fn an_entry_too_large_to_keep_preserves_a_covered_prefix() {
     let prefix = entry(1, 8);
     let long = entry(2, 32);
     assert!(long.meta.covers(&prefix.meta, None));
-    let mut warm = Warm::new(&model, 0, prefix.expanded_bytes);
+    let warm = Warm::new(&model, 0, prefix.expanded_bytes);
     warm.keep(prefix, true);
     warm.keep(long, true);
-    assert_eq!(warm.entries.len(), 1);
-    assert_eq!(warm.entries[0].meta.tokens, [0]);
+    assert_eq!(warm.memory().entries.len(), 1);
+    assert_eq!(warm.memory().entries[0].meta.tokens, [0]);
     assert_eq!(warm.memory_bytes(), 40);
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn cloned_handles_reuse_and_evict_under_one_budget() {
+    let (_, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let entry = |token| {
+        let mut meta = meta(1, &[], true);
+        meta.tokens[0] = token;
+        Entry::new(
+            meta,
+            State::from_layers(1, vec![cache_layer(8)], Vec::new()),
+            vec![token as f32],
+        )
+    };
+    let first = entry(1);
+    let budget = first.expanded_bytes;
+    let mut owner = Warm::new(&model, 0, budget);
+    let mut peer = owner.clone();
+
+    owner.keep(first, true);
+    let (held, hit, _) = peer.find(&[1], 0.0).unwrap();
+    assert_eq!(hit, 1);
+    peer.keep(entry(2), true);
+
+    assert_eq!(owner.memory_bytes(), budget);
+    assert_eq!(peer.memory_bytes(), budget);
+    assert!(owner.find(&[1], 0.0).is_none());
+    assert_eq!(owner.find(&[2], 0.0).unwrap().1, 1);
+    assert_eq!(held.logits, [1.0]);
 }
 
 #[test]
@@ -94,11 +125,11 @@ fn exact_memory_hit_is_ranked_with_the_same_rate_as_a_sibling() {
     let mut warm = Warm::new(&model, 0, 512);
     warm.keep(entry(exact), true);
     warm.keep(entry(sibling), true);
-    assert_eq!(warm.entries.len(), 2);
+    assert_eq!(warm.memory().entries.len(), 2);
     assert_eq!(warm.find(&prompt, 0.0).unwrap().1, 4);
     warm.prefix_restore_rate = Some(1.0e-12);
     assert_eq!(warm.find(&prompt, 1.0).unwrap().1, 4);
-    for entry in &mut warm.entries {
+    for entry in &mut warm.memory().entries {
         entry.meta.rate = 0.0;
     }
     assert_eq!(warm.find(&prompt, 0.0).unwrap().1, 4);
@@ -277,10 +308,13 @@ fn owned_snapshot_keeps_the_original_buffers() {
 
     let mut warm = Warm::new(&model, 0, 1 << 30);
     warm.insert_owned(prompt, state, logits).unwrap();
-    let entry = &warm.entries[0];
-    assert_eq!(entry.meta.tokens.as_ptr(), token_ptr);
-    assert_eq!(largest_buffer(&entry.saved.state), state_ptr);
-    assert_eq!(entry.saved.logits.as_ptr(), logits_ptr);
+    {
+        let memory = warm.memory();
+        let entry = &memory.entries[0];
+        assert_eq!(entry.meta.tokens.as_ptr(), token_ptr);
+        assert_eq!(largest_buffer(&entry.saved.state), state_ptr);
+        assert_eq!(entry.saved.logits.as_ptr(), logits_ptr);
+    }
 
     let resumed = warm.prefill(&tokens(32, 17, model.n_vocab()));
     assert_eq!(resumed.hit, 32);
@@ -497,7 +531,7 @@ fn warm_prefills_match_cold_ones() {
     );
     warm.insert(&longer, &c.state, &c.logits).unwrap();
     assert_eq!(
-        warm.entries.len(),
+        warm.memory().entries.len(),
         2,
         "the agent's entries cover each other"
     );
@@ -566,14 +600,18 @@ fn time_to_first_token() {
     let branched = warm.prefill(&third);
     let repeat = warm.prefill(&first);
 
-    let entry = warm
-        .entries
-        .iter()
-        .find(|e| e.meta.tokens == first)
-        .unwrap();
+    let (saved, expanded_bytes) = {
+        let memory = warm.memory();
+        let entry = memory
+            .entries
+            .iter()
+            .find(|e| e.meta.tokens == first)
+            .unwrap();
+        (Arc::clone(&entry.saved), entry.expanded_bytes)
+    };
     let mut disk_bytes = 0;
     let mut sized = Writer::new(Counter(&mut disk_bytes));
-    codec::write_state(&mut sized, &entry.saved.state).unwrap();
+    codec::write_state(&mut sized, &saved.state).unwrap();
     sized.f32s(&cold.logits).unwrap();
     sized.finish().unwrap();
 
@@ -616,8 +654,8 @@ fn time_to_first_token() {
     );
     println!(
         "memory {:.1} KB/token ({:.1} MB), disk {:.1} KB/token ({:.1} MB)",
-        entry.expanded_bytes as f64 / n / 1024.0,
-        entry.expanded_bytes as f64 / (1 << 20) as f64,
+        expanded_bytes as f64 / n / 1024.0,
+        expanded_bytes as f64 / (1 << 20) as f64,
         disk_bytes as f64 / n / 1024.0,
         disk_bytes as f64 / (1 << 20) as f64
     );

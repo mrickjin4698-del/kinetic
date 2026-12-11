@@ -41,7 +41,7 @@ pub struct CudaBackend<'a> {
 }
 
 /// A prompt's state to keep in the warm cache once the reply is out.
-struct Keep {
+pub(crate) struct Keep {
     tokens: Vec<u32>,
     state: State,
     logits: Vec<f32>,
@@ -176,7 +176,8 @@ impl<'a> CudaBackend<'a> {
     }
 
     /// Another backend on the same device and weights, with a sequence and
-    /// drafts of its own, so that requests on the two run at once. Fails
+    /// drafts of its own, so that requests on the two run at once. A Warm
+    /// Start cache attached before making slots is shared by them. Fails
     /// when the device has no room for the slot's caches and
     /// [`SLOT_RESERVE`] more.
     pub fn slot(&self) -> Result<Self, LoadError> {
@@ -200,7 +201,7 @@ impl<'a> CudaBackend<'a> {
                 state,
                 tokens: Vec::new(),
             }),
-            warm: None,
+            warm: self.warm.clone(),
             cpu: match self.max_draft {
                 0 => CpuBackend::new(self.model).without_drafts(),
                 _ => CpuBackend::new(self.model),
@@ -609,6 +610,8 @@ fn device<T>(r: kinetic_cuda::Result<T>) -> T {
 }
 
 impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
+    type Output = (Timings, Option<Keep>);
+
     fn run<P: Policy<CudaModel<'a>>>(
         &mut self,
         prompt: &[u32],
@@ -616,7 +619,7 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
         profile: Option<&mut BackendProfile>,
-    ) -> Timings {
+    ) -> Self::Output {
         let start = Instant::now();
         let (mut seq, cached_tokens, keep) = if job.images.is_empty() {
             self.prefill(prompt, policy, profile)
@@ -629,9 +632,6 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         let generated =
             sequence::decode(&*self.gpu, &mut self.decoder, policy, &mut seq, job, emit);
         let decode = start.elapsed();
-        if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
-            let _ = warm.insert_owned(k.tokens, k.state, k.logits);
-        }
         // placeholder tokens do not tell images apart
         self.cached = job.images.is_empty().then_some(seq);
         // settled when a request goes on from it, which spares the others,
@@ -639,13 +639,16 @@ impl<'a> Run<CudaModel<'a>> for CudaBackend<'a> {
         let mark = (prompt.len() - 1) / PREFILL_GRID * PREFILL_GRID;
         self.unsettled = self.cached.is_some().then_some(mark);
         self.ahead = None;
-        Timings {
-            prompt_tokens: prompt.len(),
-            cached_tokens,
-            prefill,
-            generated,
-            decode,
-        }
+        (
+            Timings {
+                prompt_tokens: prompt.len(),
+                cached_tokens,
+                prefill,
+                generated,
+                decode,
+            },
+            keep,
+        )
     }
 }
 
@@ -676,7 +679,14 @@ impl CudaBackend<'_> {
             seats => MAX_BATCH / seats,
         };
         self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
-        sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)), profile)
+        let (timings, keep) =
+            sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)), profile);
+        // Queuing a host snapshot can wait for the disk writer.
+        drop(seat);
+        if let (Some(warm), Some(k)) = (self.warm.as_mut(), keep) {
+            let _ = warm.insert_owned(k.tokens, k.state, k.logits);
+        }
+        timings
     }
 }
 

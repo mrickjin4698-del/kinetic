@@ -28,7 +28,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::mem::size_of_val;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocks::MixerState;
@@ -230,6 +230,9 @@ fn resident_bytes(entries: &[Entry]) -> usize {
 const LOAD_RATE: f64 = 1.0 / 5e8;
 
 /// A prefix cache of exact model states for one model.
+/// Clones share the snapshots and budgets. Each clone measures the speed of
+/// the runner that uses it.
+#[derive(Clone)]
 pub struct Warm<'m> {
     model: &'m Model<'m>,
     model_id: u64,
@@ -239,9 +242,8 @@ pub struct Warm<'m> {
     /// Aligned batches a runner is handed at once.
     batches_per_call: usize,
     budget: usize,
-    clock: u64,
-    entries: Vec<Entry>,
-    disk: Option<Disk>,
+    memory: Arc<Mutex<Memory>>,
+    disk: Option<Arc<Disk>>,
     /// Seconds per token of the latest prefill.
     rate: f64,
     /// Measured seconds per live byte for a complete restore and for one
@@ -250,6 +252,12 @@ pub struct Warm<'m> {
     prefix_restore_rate: Option<f64>,
     /// Measured seconds per encoded byte for loading a file from disk.
     load_rate: f64,
+}
+
+#[derive(Default)]
+struct Memory {
+    clock: u64,
+    entries: Vec<Entry>,
 }
 
 impl<'m> Warm<'m> {
@@ -264,8 +272,7 @@ impl<'m> Warm<'m> {
             align: 1,
             batches_per_call: 1,
             budget: memory_bytes,
-            clock: 0,
-            entries: Vec::new(),
+            memory: Arc::new(Mutex::new(Memory::default())),
             disk: None,
             rate: 0.0,
             restore_rate: None,
@@ -277,7 +284,7 @@ impl<'m> Warm<'m> {
     /// Also keeps every inserted entry in `dir`, up to `budget` bytes, and
     /// finds those of earlier runs there. See [`default_dir`].
     pub fn with_disk(mut self, dir: impl Into<PathBuf>, budget: u64) -> io::Result<Self> {
-        self.disk = Some(Disk::open(dir.into(), budget, self.model_id)?);
+        self.disk = Some(Arc::new(Disk::open(dir.into(), budget, self.model_id)?));
         Ok(self)
     }
 
@@ -302,7 +309,11 @@ impl<'m> Warm<'m> {
 
     /// Bytes in the cached state, token and logit buffers. Shared float buffers count once.
     pub fn memory_bytes(&self) -> usize {
-        resident_bytes(&self.entries)
+        resident_bytes(&self.memory().entries)
+    }
+
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The number of positions between the marks of a recurrent model, or
@@ -358,9 +369,11 @@ impl<'m> Warm<'m> {
         assert!(!prompt.is_empty(), "empty prompt");
         let start = Instant::now();
         let common = {
-            let files = self.disk.as_ref().map(Disk::files);
+            let memory = self.memory();
+            let files = self.disk.as_deref().map(Disk::files);
             let disk = files.iter().flat_map(|files| files.iter().map(|f| &f.meta));
-            self.entries
+            memory
+                .entries
                 .iter()
                 .map(|e| &e.meta)
                 .chain(disk)
@@ -500,7 +513,7 @@ impl<'m> Warm<'m> {
             rate: self.rate,
         };
         let entry = Entry::new(meta, state, logits);
-        let saved = self.disk.as_mut().map_or(Ok(()), |d| {
+        let saved = self.disk.as_ref().map_or(Ok(()), |d| {
             d.save(
                 &entry.meta,
                 &entry.saved,
@@ -514,28 +527,34 @@ impl<'m> Warm<'m> {
         saved
     }
 
-    fn keep(&mut self, mut entry: Entry, drop_covered: bool) {
+    fn keep(&self, mut entry: Entry, drop_covered: bool) {
         if self.budget == 0
             || (entry.expanded_bytes > self.budget
                 && resident_bytes(std::slice::from_ref(&entry)) > self.budget)
         {
             return;
         }
-        if drop_covered {
-            self.entries
-                .retain(|e| !entry.meta.covers(&e.meta, self.grid));
-        }
-        self.clock += 1;
-        entry.used = self.clock;
-        self.entries.push(entry);
+        let mut memory = self.memory();
+        memory.entries.retain(|e| {
+            !(drop_covered || entry.meta.tokens == e.meta.tokens)
+                || !entry.meta.covers(&e.meta, self.grid)
+        });
+        memory.clock += 1;
+        entry.used = memory.clock;
+        memory.entries.push(entry);
         // The expanded sizes give a quick upper bound before checking sharing.
-        while self.entries.iter().map(|e| e.expanded_bytes).sum::<usize>() > self.budget
-            && self.memory_bytes() > self.budget
+        while memory
+            .entries
+            .iter()
+            .map(|e| e.expanded_bytes)
+            .sum::<usize>()
+            > self.budget
+            && resident_bytes(&memory.entries) > self.budget
         {
-            let oldest = (0..self.entries.len())
-                .min_by_key(|&i| self.entries[i].used)
+            let oldest = (0..memory.entries.len())
+                .min_by_key(|&i| memory.entries[i].used)
                 .expect("over budget with no entries");
-            self.entries.swap_remove(oldest);
+            memory.entries.swap_remove(oldest);
         }
     }
 
@@ -553,7 +572,8 @@ impl<'m> Warm<'m> {
             .unwrap_or_else(|| prefix_rate.min(initial_rate));
         // An exact memory entry supplies a rate for this prompt. A sibling's
         // rate may have been measured only on its uncached suffix.
-        let exact_rate = self
+        let memory = self.memory();
+        let exact_rate = memory
             .entries
             .iter()
             .find(|e| e.meta.tokens == prompt)
@@ -587,7 +607,13 @@ impl<'m> Warm<'m> {
                 })
                 .map(|(i, (hit, gain))| (i, hit, gain))
         };
-        let memory = best(&mut self.entries.iter().map(|e| gain(&e.meta, 0.0)));
+        let in_memory =
+            best(&mut memory.entries.iter().map(|e| gain(&e.meta, 0.0))).map(|(i, hit, gain)| {
+                let entry = &memory.entries[i];
+                (Arc::clone(&entry.saved), hit, entry.meta.rate, gain)
+            });
+        // A candidate owns its snapshot while another slot updates the cache.
+        drop(memory);
         let load_rate = self.load_rate;
         let on_disk = self.disk.as_ref().and_then(|d| {
             let files = d.files();
@@ -599,7 +625,9 @@ impl<'m> Warm<'m> {
             Some((Arc::clone(&files[i]), hit, gain))
         });
         let disk = self.disk.as_ref().zip(on_disk);
-        if let Some((disk, (file, hit, _))) = disk.filter(|d| memory.is_none_or(|m| d.1 .2 > m.2)) {
+        if let Some((disk, (file, hit, _))) =
+            disk.filter(|d| in_memory.as_ref().is_none_or(|m| d.1 .2 > m.3))
+        {
             let start = Instant::now();
             if let Ok(loaded) = disk.load(&file, self.model, hit, self.budget) {
                 let rate = file.meta.rate;
@@ -619,11 +647,17 @@ impl<'m> Warm<'m> {
                 return Some((saved, hit, rate));
             }
         }
-        memory.map(|(i, hit, _)| {
-            self.clock += 1;
-            let entry = &mut self.entries[i];
-            entry.used = self.clock;
-            (Arc::clone(&entry.saved), hit, entry.meta.rate)
+        in_memory.map(|(saved, hit, rate, _)| {
+            let mut memory = self.memory();
+            if let Some(i) = memory
+                .entries
+                .iter()
+                .position(|e| Arc::ptr_eq(&e.saved, &saved))
+            {
+                memory.clock += 1;
+                memory.entries[i].used = memory.clock;
+            }
+            (saved, hit, rate)
         })
     }
 

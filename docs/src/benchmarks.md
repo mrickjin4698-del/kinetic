@@ -819,6 +819,32 @@ Every request returned the expected text. After inserting a third,
 unrelated 4,608-token prefix, the older branch missed the cache in both
 builds. The 18 stateful Responses checks passed on the candidate.
 
+### Warm Start across parallel slots
+
+A model's CPU or CUDA slots share its Warm Start snapshots, memory budget
+and disk writer. A slot can restore a prefix captured by another slot.
+Snapshot selection releases the memory lock before disk reads and model
+work. CUDA releases its seat before queuing writes.
+
+The CUDA comparison against `f98b949` used Qwen3.5-4B Q8_0 on the RTX
+5070 Ti Laptop GPU, two slots and a memory-only prompt cache. The driver
+stored a 4,525-token turn, occupied its original slot with a 4,885-token
+cold prompt, then sent a 4,551-token continuation to the other slot.
+Each build ran two transfers in each direction, with a fresh server for
+every transfer.
+
+| Continuation on the other slot | Before | After |
+|:---|---:|---:|
+| Reused tokens | 0 | 4,096 |
+| First text P50 / P95 (ms) | 2,462.3 / 2,580.5 | 394.3 / 410.5 |
+| Total request P50 (ms) | 2,538.1 | 931.5 |
+
+Every continuation returned the expected verification code. A CPU trial
+reused 704 tokens from a snapshot made on the other slot. In a disk-backed
+CUDA trial, the second slot published a 4,096-token snapshot and restored
+it after the server restarted. The shared budget and disk writer regressions
+passed, along with 18 stateful Responses checks.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

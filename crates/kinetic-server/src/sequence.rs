@@ -3,7 +3,7 @@
 
 use kinetic_models::speculative::{Decoder, Drafter, Greedy, Policy, Sampler, Target};
 
-use crate::backend::{BackendProfile, Job, Timings};
+use crate::backend::{BackendProfile, Job};
 use crate::constrained::Constrained;
 
 /// Prompt tokens per forward pass on the CPU; bounds the activations of
@@ -32,7 +32,9 @@ impl<S> Sequence<S> {
 
 /// A backend that runs a request under any policy; [`generate`] picks the
 /// policy the request asks for.
-pub trait Run<M: Target> {
+pub(crate) trait Run<M: Target> {
+    type Output;
+
     fn run<P: Policy<M>>(
         &mut self,
         prompt: &[u32],
@@ -40,18 +42,18 @@ pub trait Run<M: Target> {
         policy: &mut P,
         emit: &mut dyn FnMut(&[u32]) -> bool,
         profile: Option<&mut BackendProfile>,
-    ) -> Timings;
+    ) -> Self::Output;
 }
 
 /// Runs `job` on `backend` with greedy choice, seeded sampling or a
 /// grammar, as the job asks.
-pub fn generate<M: Target, B: Run<M>>(
+pub(crate) fn generate<M: Target, B: Run<M>>(
     backend: &mut B,
     prompt: &[u32],
     job: &Job,
     emit: &mut dyn FnMut(&[u32]) -> bool,
     profile: Option<&mut BackendProfile>,
-) -> Timings {
+) -> B::Output {
     assert!(!prompt.is_empty(), "empty prompt");
     let greedy = job.sampling.is_greedy() && job.logprobs.is_none();
     let sampler = || {

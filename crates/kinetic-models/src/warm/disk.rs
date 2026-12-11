@@ -28,7 +28,7 @@ pub struct Disk {
     model_id: u64,
     /// The published files for this model.
     files: Arc<FileIndex>,
-    writer: Option<WriterThread>,
+    writer: Mutex<Option<WriterThread>>,
 }
 
 type FileIndex = Mutex<Vec<Arc<Indexed>>>;
@@ -80,7 +80,7 @@ impl Disk {
             budget,
             model_id,
             files: Arc::new(Mutex::new(files)),
-            writer: None,
+            writer: Mutex::new(None),
         })
     }
 
@@ -91,7 +91,7 @@ impl Disk {
     /// Queues a snapshot for the writer. The queue holds one waiting state
     /// within the memory budget. A larger state waits for the writer to take it.
     pub fn save(
-        &mut self,
+        &self,
         meta: &Meta,
         saved: &Arc<Saved>,
         bytes: usize,
@@ -104,8 +104,7 @@ impl Disk {
         } else {
             (None, None)
         };
-        self.writer()?
-            .queue
+        self.sender()?
             .send(PendingWrite {
                 meta: meta.clone(),
                 saved: Arc::clone(saved),
@@ -121,8 +120,9 @@ impl Disk {
         Ok(())
     }
 
-    fn writer(&mut self) -> io::Result<&WriterThread> {
-        if self.writer.is_none() {
+    fn sender(&self) -> io::Result<SyncSender<PendingWrite>> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.is_none() {
             let (queue, pending) = mpsc::sync_channel::<PendingWrite>(1);
             let files = Arc::clone(&self.files);
             let (dir, budget, model_id) = (self.dir.clone(), self.budget, self.model_id);
@@ -136,9 +136,11 @@ impl Disk {
                         publish(&dir, budget, model_id, &files, write);
                     }
                 })?;
-            self.writer = Some(WriterThread { queue, thread });
+            *writer = Some(WriterThread { queue, thread });
         }
-        Ok(self.writer.as_ref().unwrap())
+        // Sending can wait for a queue slot, so callers take a sender and
+        // release the writer lock first.
+        Ok(writer.as_ref().unwrap().queue.clone())
     }
 
     /// Checks a published file in full and restores its state or the requested
@@ -196,7 +198,8 @@ impl Disk {
 
 impl Drop for Disk {
     fn drop(&mut self) {
-        if let Some(WriterThread { queue, thread }) = self.writer.take() {
+        let writer = self.writer.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(WriterThread { queue, thread }) = writer.take() {
             drop(queue);
             let _ = thread.join();
         }
@@ -481,7 +484,7 @@ mod tests {
             now.as_nanos()
         ));
         let budget = 1 << 30;
-        let mut disk = Disk::open(dir.clone(), budget, 0).unwrap();
+        let disk = Disk::open(dir.clone(), budget, 0).unwrap();
         let files = Arc::clone(&disk.files);
         // Block publication so the second save must use the pending slot.
         let guard = files.lock().unwrap();
@@ -499,7 +502,7 @@ mod tests {
         drop(guard);
         drop(disk);
 
-        let mut disk = Disk::open(dir.clone(), budget, 0).unwrap();
+        let disk = Disk::open(dir.clone(), budget, 0).unwrap();
         assert_eq!(disk.files().len(), 1);
         assert_eq!(disk.files()[0].meta.tokens.len(), long.meta.tokens.len());
         fs::create_dir(snapshot_path(&dir, 0, &fails.meta.tokens)).unwrap();
