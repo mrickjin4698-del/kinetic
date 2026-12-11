@@ -206,6 +206,12 @@ impl VulkanState {
     pub fn is_empty(&self) -> bool {
         self.pos == 0
     }
+
+    /// Drops every mark, as [`crate::State::forget_marks`] does.
+    pub fn forget_marks(&mut self) {
+        self.marks.clear();
+        self.mark_is_live = false;
+    }
 }
 
 /// A pass's buffers and recordings for its possible outputs.

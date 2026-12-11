@@ -64,6 +64,13 @@ fn borrowed_warm_restore_keeps_prompt_logits() {
     let saved = gpu.host_state(&model, &state).unwrap();
     let expected = runner.forward(&mut state, &ids[64..96]);
 
+    assert_eq!(gpu.truncate(&model, &mut state, 64).unwrap(), 64);
+    assert_eq!(state.len(), 64);
+    assert_eq!(
+        bits(&runner.forward(&mut state, &ids[64..96])),
+        bits(&expected)
+    );
+
     let mut warm = Warm::new(&model, 0, 1 << 30).aligned(32);
     warm.insert(&ids[..64], &saved, &logits).unwrap();
     let restored = warm.prefill_on(&runner, &ids[..96]);

@@ -160,6 +160,7 @@ after Enter                                          [ second section say?][assi
 to just before the last word of the message (its tokens may still merge
 with the next keystroke) and never the end of the turn. Apps do the same
 through [`/v1/prefill`](server.md#prefill).
+Draft prefill runs on CPU, CUDA and Vulkan.
 
 - It runs only the whole batches the request would run first, from where
   the request would start, so the request continues with exactly the

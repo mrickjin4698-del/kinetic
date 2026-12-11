@@ -152,6 +152,41 @@ impl VulkanModel<'_> {
         Ok(())
     }
 
+    /// The longest length at or before `len` to which this state can return.
+    pub fn reach(&self, model: &Model, state: &VulkanState, len: usize) -> usize {
+        model.reach_marks(state.pos, &state.marks, len)
+    }
+
+    /// Cuts a sequence back to [`VulkanModel::reach`]. Layers with a mark
+    /// restore it, while unbounded attention keeps its existing prefix.
+    pub fn truncate(&self, model: &Model, state: &mut VulkanState, len: usize) -> R<usize> {
+        assert!(state.checkpoint.is_none(), "truncate inside a checkpoint");
+        let to = self.reach(model, state, len);
+        if to == state.pos {
+            return Ok(to);
+        }
+        if to == 0 {
+            self.reset(state)?;
+            return Ok(0);
+        }
+        if let Some(mark) = state.marks.iter().find(|m| m.pos == to) {
+            let mut transfer = self.gpu.snapshots.borrow_mut();
+            for ((layer, live), saved) in self
+                .slot_layers()
+                .zip(&mut state.layers)
+                .zip(&mark.layers[..])
+            {
+                if let Some(saved) = saved {
+                    layer.load(live, to, &saved.buffers(), &mut transfer)?;
+                }
+            }
+        }
+        state.marks.retain(|m| m.pos <= to);
+        state.mark_is_live = false;
+        state.pos = to;
+        Ok(to)
+    }
+
     /// Keeps host copies of the layers a truncation cannot cut back in
     /// place, as [`Model::mark`] does.
     fn mark(&self, model: &Model, state: &mut VulkanState) -> R<()> {

@@ -5,13 +5,13 @@ use std::time::Instant;
 
 use kinetic_models::speculative::{Decoder, Ensemble, Policy};
 use kinetic_models::vulkan::{VulkanModel, VulkanRunner, VulkanState};
-use kinetic_models::warm::Warm;
+use kinetic_models::warm::{DraftCache, DraftRead, Runner, Warm};
 use kinetic_models::{LoadError, Model, State};
 
 use crate::backend::{Backend, BackendProfile, Job, Timings};
 use crate::cpu::CpuBackend;
 use crate::drafter::{self, Source};
-use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK};
+use crate::sequence::{self, DraftProgress, DraftRevision, Run, Sequence, PREFILL_CHUNK};
 
 /// Runs a model on a Vulkan GPU (AMD, Intel or NVIDIA) with the guarantees
 /// of [`CpuBackend`]: speculative decoding that changes no token, greedy or
@@ -27,6 +27,9 @@ pub struct VulkanBackend<'a> {
     model: &'a Model<'a>,
     decoder: Decoder<Ensemble<Source<VulkanModel<'a>>>>,
     cached: Option<Sequence<VulkanState>>,
+    ahead: Option<DraftProgress>,
+    /// Spacing for host marks that let edited drafts reuse recurrent state.
+    draft_grid: Option<usize>,
     /// Whether `cached` ends with tokens a reply ran as decode steps.
     replied: bool,
     warm: Option<Warm<'a>>,
@@ -89,6 +92,8 @@ impl<'a> VulkanBackend<'a> {
                 state,
                 tokens: Vec::new(),
             }),
+            ahead: None,
+            draft_grid: Warm::new(model, 0, 0).aligned(PREFILL_CHUNK).grid(),
             replied: false,
             warm: None,
             cpu: CpuBackend::new(model),
@@ -158,7 +163,9 @@ impl<'a> VulkanBackend<'a> {
     /// this device made; see [`kinetic_models::warm::device_id`].
     pub fn with_warm(mut self, warm: Warm<'a>) -> Self {
         let batches = self.prefill_chunk() / PREFILL_CHUNK;
-        self.warm = Some(warm.aligned(PREFILL_CHUNK).batches_per_call(batches));
+        let warm = warm.aligned(PREFILL_CHUNK).batches_per_call(batches);
+        self.draft_grid = warm.grid();
+        self.warm = Some(warm);
         self
     }
 
@@ -172,6 +179,153 @@ impl<'a> VulkanBackend<'a> {
         self.gpu.prefill_batch().max(PREFILL_CHUNK)
     }
 
+    fn empty_state(&self, old: Option<VulkanState>) -> VulkanState {
+        match old {
+            Some(mut state) => {
+                device(self.gpu.reset(&mut state));
+                state
+            }
+            None => device(self.gpu.new_state()),
+        }
+    }
+
+    fn exact_prefix(&self, prompt: &[u32]) -> Option<usize> {
+        let seq = self.cached.as_ref()?;
+        let exact = !(self.replied && self.gpu.matrix());
+        (exact && prompt.starts_with(&seq.tokens)).then_some(seq.tokens.len())
+    }
+
+    /// Where an edited draft can return to for these tokens.
+    fn draft_cut(&self, prompt: &[u32]) -> Option<usize> {
+        let ahead = self.ahead?;
+        let seq = self.cached.as_ref()?;
+        let len = sequence::rewind_to(&seq.tokens, ahead.base, prompt, PREFILL_CHUNK)?;
+        let to = self.gpu.reach(self.model, &seq.state, len);
+        (to >= ahead.base && to < seq.tokens.len()).then_some(to)
+    }
+
+    fn rewind_draft(&mut self, prompt: &[u32]) -> bool {
+        if self
+            .exact_prefix(prompt)
+            .is_some_and(|len| len < prompt.len())
+        {
+            return false;
+        }
+        let Some(to) = self.draft_cut(prompt) else {
+            return false;
+        };
+        let seq = self.cached.as_mut().expect("a drafted sequence");
+        let reached = device(self.gpu.truncate(self.model, &mut seq.state, to));
+        seq.tokens.truncate(reached);
+        self.decoder.reset(&self.gpu);
+        true
+    }
+
+    /// Starts a draft from a resident or Warm Start prefix.
+    fn start_draft(&mut self, prompt: &[u32], cache: DraftCache) -> Result<bool, DraftRead> {
+        let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_CHUNK)];
+        let prefix = self.exact_prefix(prompt);
+        if prefix.is_none() && head.is_empty() {
+            return Ok(false);
+        }
+        let resident = prefix.unwrap_or(0);
+        let restored = if let Some(warm) = self.warm.as_mut().filter(|_| resident < head.len()) {
+            let (spare, tokens) = self
+                .cached
+                .take()
+                .map_or((None, Vec::new()), |seq| (Some(seq.state), seq.tokens));
+            let runner = VulkanRunner {
+                gpu: &self.gpu,
+                model: self.model,
+                spare: Cell::new(spare),
+            };
+            match warm.resume_draft(&runner, head, resident, None, cache) {
+                Ok(Some((state, hit))) => Some(Sequence {
+                    state,
+                    tokens: head[..hit].to_vec(),
+                }),
+                pending => {
+                    self.cached = runner
+                        .spare
+                        .into_inner()
+                        .map(|state| Sequence { state, tokens });
+                    pending?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(seq) = restored.or_else(|| {
+            prefix.is_none().then(|| {
+                let old = self.cached.take().map(|seq| seq.state);
+                Sequence {
+                    state: self.empty_state(old),
+                    tokens: Vec::new(),
+                }
+            })
+        }) {
+            self.cached = Some(seq);
+            self.decoder.reset(&self.gpu);
+            self.ahead = None;
+            self.replied = false;
+        }
+        Ok(true)
+    }
+
+    fn ahead_of(
+        &mut self,
+        prompt: &[u32],
+        revision: DraftRevision,
+        cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
+        let rewound = self.rewind_draft(prompt);
+        let check_cache = rewound
+            || self.exact_prefix(prompt).is_none()
+            || self.ahead.is_none_or(|ahead| ahead.revision != revision)
+            || matches!(&cache, DraftCache::Memory(Some(_)));
+        if check_cache && !self.start_draft(prompt, cache)? {
+            return Ok(0);
+        }
+        let chunk = self.prefill_chunk();
+        let seq = self.cached.as_mut().expect("a cached sequence");
+        let start = seq.tokens.len();
+        let base = self.ahead.map_or(start, |ahead| ahead.base);
+        if start >= sequence::ahead_end(base, prompt.len(), PREFILL_CHUNK) {
+            return Ok(start);
+        }
+        let runner = VulkanRunner {
+            gpu: &self.gpu,
+            model: self.model,
+            spare: Cell::new(None),
+        };
+        if self.ahead.is_none() {
+            seq.state.forget_marks();
+            if base > 0 && self.draft_grid.is_some() {
+                runner.mark(&mut seq.state);
+            }
+        }
+        sequence::feed_ahead(
+            &self.gpu,
+            &mut self.decoder,
+            seq,
+            base,
+            prompt,
+            chunk,
+            PREFILL_CHUNK,
+        );
+        let len = seq.tokens.len();
+        if self
+            .draft_grid
+            .is_some_and(|spacing| (len - base) / spacing > (start - base) / spacing)
+        {
+            runner.mark(&mut seq.state);
+        }
+        self.ahead = Some(DraftProgress { base, revision });
+        self.replied = false;
+        Ok(len)
+    }
+
     /// The cached sequence when `prompt` extends it, else a new one, run up
     /// to the end of `prompt` with the token after it chosen; the number of
     /// tokens reused; and the state to keep warm, if any.
@@ -180,6 +334,8 @@ impl<'a> VulkanBackend<'a> {
         prompt: &[u32],
         policy: &mut impl Policy<VulkanModel<'a>>,
     ) -> (Sequence<VulkanState>, usize, Option<Keep>) {
+        self.rewind_draft(prompt);
+        self.ahead = None;
         let chunk = self.prefill_chunk();
         // the empty sequence made at load time leaves warm starts their go
         let fresh = |s: &Sequence<VulkanState>| s.tokens.is_empty() && self.warm.is_some();
@@ -225,15 +381,8 @@ impl<'a> VulkanBackend<'a> {
                 (seq, p.hit, keep)
             }
             None => {
-                let state = match old {
-                    Some(mut seq) => {
-                        device(self.gpu.reset(&mut seq.state));
-                        seq.state
-                    }
-                    None => device(self.gpu.new_state()),
-                };
                 let seq = Sequence {
-                    state,
+                    state: self.empty_state(old.map(|s| s.state)),
                     tokens: Vec::new(),
                 };
                 (seq, 0, None)
@@ -316,5 +465,35 @@ impl Backend for VulkanBackend<'_> {
             .run(&mut state, tokens, all_rows)
             .map(|f| f.logits)
             .map_err(|e| format!("Vulkan: {e}"))
+    }
+
+    fn reuses(&self, prompt: &[u32]) -> usize {
+        self.exact_prefix(prompt)
+            .filter(|&len| len < prompt.len())
+            .or_else(|| self.draft_cut(prompt))
+            .unwrap_or(0)
+    }
+
+    fn run_ahead(&mut self, prompt: &[u32]) -> usize {
+        self.ahead_of(
+            prompt,
+            DraftRevision::Length(prompt.len()),
+            DraftCache::Inline,
+        )
+        .unwrap_or_else(|_| unreachable!("inline draft cache read"))
+    }
+
+    fn run_ahead_for(&mut self, prompt: &[u32], revision: u64) -> usize {
+        self.run_draft_step(prompt, revision, DraftCache::Inline)
+            .unwrap_or_else(|_| unreachable!("inline draft cache read"))
+    }
+
+    fn run_draft_step(
+        &mut self,
+        prompt: &[u32],
+        revision: u64,
+        cache: DraftCache,
+    ) -> Result<usize, DraftRead> {
+        self.ahead_of(prompt, DraftRevision::Request(revision), cache)
     }
 }

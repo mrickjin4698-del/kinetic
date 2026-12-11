@@ -1117,6 +1117,36 @@ The 8,192-token restore read 703.7 MB. Controls restored all 12,288 tokens
 from version 3, the 9,216-token branch from version 2, and all 4,096 tokens
 from a version 1 file. Each control read its entire file.
 
+### Vulkan Zero Wait
+
+Vulkan prepares draft tokens on an idle inference slot. An edited draft
+can return to an earlier checkpoint by restoring the recurrent and
+windowed layers that the checkpoint holds. A disk-backed draft releases
+the slot while it reads the snapshot.
+
+The comparison against `95b45e7` used Qwen3.5-4B Q8_0 on one slot of an
+RTX 5070 Ti Laptop GPU with cooperative matrices and RAD-1 disabled.
+Each build ran four fresh servers in alternating order. The driver sent
+a Responses request after its draft had finished. Every request
+returned the expected text.
+
+| Measurement | Before | After |
+|:---|---:|---:|
+| Tokens prepared and reused | 0 | 3,840 |
+| Prefill after sending, median (ms) | 1,339.2 | 78.3 |
+| First text after sending, median (ms) | 1,347.7 | 80.3 |
+
+With Warm Start disabled, an edited 2,390-token request reused 2,304
+tokens when the edit itself was drafted on the matrix path. The scalar
+path cut the existing draft back to a 2,048-token checkpoint and reused
+that when the edited request arrived. A stored continuation also reused
+3,072 of its 3,188 tokens.
+
+After restarting a server with a saved snapshot, a draft read 493.4 MB
+and prepared 5,632 tokens. An unrelated request arrived during the read,
+entered the slot with less than 1 ms of queue time and returned the
+expected text. The long request then reused those 5,632 tokens.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
