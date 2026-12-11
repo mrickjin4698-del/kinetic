@@ -65,7 +65,7 @@ impl CudaModel<'_> {
         self.convoy.seat()
     }
 
-    /// Seats held now.
+    /// Sequences registered for passes, including those waiting for the device.
     pub fn seats(&self) -> usize {
         self.convoy.seats()
     }

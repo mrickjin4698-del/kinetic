@@ -2,11 +2,10 @@
 //!
 //! Every sequence that runs at once calls [`Convoy::run`] from its own
 //! thread with the work of its next pass. The calls gather until every
-//! sequence holding a [`Seat`] has one waiting, or until the first has
-//! waited [`GATHER`], and then the last caller runs all of them as one pass
-//! over the weights while the others wait for their results. A sequence
-//! joins by taking a seat and leaves by dropping it, so requests come and
-//! go between passes.
+//! sequence registered for a [`Seat`] has a pass waiting, or until the
+//! first has waited [`GATHER`]. The caller that starts the pass runs all
+//! the jobs while the others wait for their results. A sequence joins
+//! when it asks for a seat and leaves by dropping it.
 //!
 //! A convoy can also hold a device that only one thread may drive at a
 //! time. A seat then holds the device too, except while its sequence waits
@@ -124,14 +123,16 @@ impl<J, R> Convoy<J, R> {
         }
     }
 
-    /// A seat for one more sequence; on a device, once the device is free.
+    /// Registers one more sequence and waits for the device, if there is one.
+    /// Registering first lets a pass make room for a caller awaiting its seat.
     pub fn seat(&self) -> Seat<'_> {
-        let mut q = self.hold(self.lock());
+        let mut q = self.lock();
         q.seats += 1;
+        drop(self.hold(q));
         Seat { convoy: self }
     }
 
-    /// Seats held now.
+    /// Sequences registered for passes, including those waiting for the device.
     #[cfg(feature = "cuda")]
     pub fn seats(&self) -> usize {
         self.lock().seats
@@ -245,6 +246,7 @@ impl<J, R> Convoy<J, R> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
+    use std::time::{Duration, Instant};
 
     use super::Convoy;
 
@@ -274,6 +276,28 @@ mod tests {
         });
         assert_eq!(widest.load(Ordering::Relaxed), 4);
         assert!(passes.load(Ordering::Relaxed) < 200);
+    }
+
+    #[test]
+    fn a_waiting_sequence_counts_before_the_device_is_free() {
+        let convoy = Convoy::<usize, usize>::for_device();
+        std::thread::scope(|scope| {
+            let first = convoy.seat();
+            let waiting = scope.spawn(|| {
+                let _seat = convoy.seat();
+                convoy.run(17, |jobs| jobs)
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while convoy.lock().seats != 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "a waiting seat was not registered"
+                );
+                std::thread::yield_now();
+            }
+            drop(first);
+            assert_eq!(waiting.join().unwrap(), 17);
+        });
     }
 
     #[test]

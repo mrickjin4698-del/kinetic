@@ -11,6 +11,7 @@ use super::{CudaModel, CudaState, Gpu};
 use crate::blocks::MixerState;
 use crate::device_state::window_spans;
 use crate::model::Mark;
+use crate::speculative::Target;
 use crate::warm::Runner;
 use crate::{Model, State};
 
@@ -345,13 +346,11 @@ impl Runner for CudaRunner<'_, '_> {
     }
 
     fn forward(&self, state: &mut CudaState, tokens: &[u32]) -> Vec<f32> {
-        device(self.gpu.run(state, tokens, false)).logits
+        self.gpu.logits(state, tokens, false).0
     }
 
     fn advance_batch(&self, state: &mut CudaState, tokens: &[u32]) {
-        if !device(self.gpu.advance_prompt_state(state, tokens)) {
-            drop(self.forward(state, tokens));
-        }
+        self.gpu.advance_state(state, tokens);
     }
 
     fn mark(&self, state: &mut CudaState) {

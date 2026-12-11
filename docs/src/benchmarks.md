@@ -283,6 +283,34 @@ With four slots, the short requests acquired slots immediately and spent most of
 
 In a separate one-slot copying fixture, RAD-1 produced the exact same note as ordinary decoding in all six measured trials per mode. Median decode time was 975 ms with RAD-1 off and 146 ms with it on, with 39 generated tokens in each trial. This fixture exercises copying from the prompt, where the context-based drafter can propose several correct tokens at once.
 
+### CUDA prompt scheduling
+
+CUDA registers each request for Convoy as soon as it asks for the device.
+Warm Start submits its intermediate state updates and its final cached-head
+batch to the same queue as generation. Waiting sequences can take turns at
+the existing prompt batch boundaries.
+
+The comparison against `912889e` used Qwen3.5-4B Q8_0 on the RTX 5070 Ti
+Laptop GPU with two CUDA slots, the memory-only prompt cache, and RAD-1
+and draft prefill disabled. The driver observed a cold 4,488-token
+request in the Warm Start slot, waited 18 ms, and sent a 132-token
+request. Both prompts recomputed all their tokens and returned the
+expected text. Each build ran five measured bursts in each of two
+fresh servers after a warm-up.
+
+| Metric | Before P50 / P95 (ms) | After P50 / P95 (ms) |
+|:---|---:|---:|
+| Short request until first text | 1,132.5 / 1,168.8 | 294.2 / 374.2 |
+| Short request waiting for its CUDA seat | 1,037.0 / 1,064.6 | 37.6 / 94.5 |
+| Long request until first text | 1,086.6 / 1,110.3 | 1,120.7 / 1,204.2 |
+
+The short request returned text before the long one in all 10 candidate
+bursts and in zero of the baseline bursts.
+
+The CUDA prompt-cut regression matched the logits bit for bit across
+cold, restored and truncated prefills. Concurrent generation matched the
+greedy and seeded runs in isolation. The 18 stateful Responses checks passed.
+
 ### CUDA Warm Start intermediate batches
 
 Warm Start uses CUDA's state-only path for eligible intermediate prompt batches. It takes cache marks at the same boundaries and produces logits from the final batch to store with the state.
