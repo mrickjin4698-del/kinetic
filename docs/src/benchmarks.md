@@ -1532,6 +1532,43 @@ Both builds returned the same generated text and prefix lengths.
 Seeded 9B comparisons also matched the sampled tokens and candidate log
 probabilities after resizing, replacing and trimming images.
 
+### CUDA attention chunks in single-token decode
+
+On SM120, a decoder with sixteen 256-wide query heads and four KV heads
+uses four warps per 64-position chunk with a full f16 cache of at least
+128 chunks. Each warp updates one of the four existing
+softmax streams for two query heads. The first warp merges those streams
+in their original order. Basalt likewise splits decode attention at
+fixed positions so the sum order is independent of the decode window.
+[Basalt attention precision](https://github.com/jesdga95/basalt/blob/main/docs/precision/qwen38-27b.md#where-each-stage-rounds)
+
+On an RTX 5070 Ti, one CUDA process alternated the two chunk kernels at
+each length. The table shows the median of 12 CUDA-event intervals of 32
+launches per kernel. The attention outputs after combining the chunks
+matched bitwise.
+
+| Cache capacity | Positions attended | Previous (µs) | Four warps per chunk (µs) |
+|---:|---:|---:|---:|
+| 8,192 | 512 | 15.41 | 10.07 |
+| 8,192 | 2,048 | 15.30 | 11.42 |
+| 8,192 | 6,558 | 28.83 | 22.71 |
+| 8,192 | 8,192 | 28.95 | 26.85 |
+| 32,768 | 16,384 | 92.33 | 90.24 |
+| 32,768 | 32,768 | 186.18 | 183.91 |
+
+The Qwen3.5-9B Q4_K_M HTTP replay used 18 images per request, reusing
+5,796 of 6,558 prompt tokens and producing 20 tokens. Four fresh server
+processes in before/after/after/before order served 32 measured requests
+per build. Server decode was 150.8 → 151.3 ms at the median and
+168.5 → 161.0 ms at p95. The client's median complete response was
+535.6 → 527.6 ms. Generated text, token counts and seeded candidate log
+probabilities matched, including after resizing, replacing and trimming
+images.
+
+The CUDA tests also cover 512-wide Q8_0 KV heads. Their row loads now read
+all sixteen quantized values per lane. The tests compare caches with
+Q8_0 keys, values, and both against f16 during prefill and decode.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

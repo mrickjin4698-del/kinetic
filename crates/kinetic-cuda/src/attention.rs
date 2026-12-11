@@ -23,6 +23,8 @@ const CHUNK_WARPS: u32 = 4;
 /// `CHUNK_WARPS * CHUNK_BLOCKS`th chunk, so a short sequence in a long cache
 /// launches few idle blocks.
 const CHUNK_BLOCKS: u32 = 128;
+/// Blocks along the cache for the SM120 kernel with four warps per chunk.
+const DECODE_F16_CHUNK_BLOCKS: u32 = 64;
 const NORM_ROWS_THREADS: u32 = 256;
 /// Head elements per combine block; must match ATTN_COMBINE_THREADS.
 const COMBINE_THREADS: usize = 64;
@@ -755,7 +757,23 @@ impl Kernels {
             // perf: two query heads of a KV group per block measured best,
             // ~15% over one at 32k positions on an RTX 3060 Laptop
             let pair = (s.n_head / s.n_head_kv).is_multiple_of(2);
-            let chunks = (max_chunks as u32).div_ceil(CHUNK_WARPS).min(CHUNK_BLOCKS);
+            let split = self.attn_chunk_f16_256.as_ref().filter(|_| {
+                n == 1
+                    && hd == 256
+                    && heads == 16
+                    && s.n_head_kv == 4
+                    && k_scale == 0
+                    && v_scale == 0
+                    && s.window.is_none()
+                    && max_chunks >= 128
+            });
+            let (chunk_kernel, chunks) = match split {
+                Some(kernel) => (kernel, (max_chunks as u32).min(DECODE_F16_CHUNK_BLOCKS)),
+                None => (
+                    &self.attn_chunk[usize::from(pair)],
+                    (max_chunks as u32).div_ceil(CHUNK_WARPS).min(CHUNK_BLOCKS),
+                ),
+            };
             // Every key and value is stored; each step of queries attends as
             // a batch of its own would, sharing the scratch.
             let (q, gate, out, grid_at) = (args.q, args.head_gate, args.out, args.grid);
@@ -773,7 +791,7 @@ impl Kernels {
                     }
                 }
                 launch_struct(
-                    &self.attn_chunk[usize::from(pair)],
+                    chunk_kernel,
                     grid(
                         [m * heads / (1 + u32::from(pair)), chunks, 1],
                         32 * CHUNK_WARPS,

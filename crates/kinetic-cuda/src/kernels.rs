@@ -57,6 +57,8 @@ pub struct Kernels {
     pub(crate) attn_prepare: Function,
     /// By query heads per block: 1 and 2.
     pub(crate) attn_chunk: [Function; 2],
+    /// Single-token f16 attention over 256-wide heads on SM120.
+    pub(crate) attn_chunk_f16_256: Option<Function>,
     /// Attention for batches larger than [`MAX_BATCH`], where the device has
     /// the shared memory it needs.
     pub(crate) attn_flash: Option<Function>,
@@ -129,6 +131,9 @@ impl Kernels {
             }
         }
         let info = ctx.device().info()?;
+        let attn_chunk_f16_256 = (info.compute_capability == (12, 0))
+            .then(|| module.function(c"attn_chunk_f16_256"))
+            .transpose()?;
         let mma = |name: &CStr| module.function(name);
         let gemv_mma = (info.compute_capability >= (8, 0))
             .then(|| -> Result<_> {
@@ -227,6 +232,7 @@ impl Kernels {
                 module.function(c"attn_chunk_1")?,
                 module.function(c"attn_chunk_2")?,
             ],
+            attn_chunk_f16_256,
             attn_flash,
             attn_flash_pair,
             attn_tile,

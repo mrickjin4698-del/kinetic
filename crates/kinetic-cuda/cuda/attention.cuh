@@ -126,9 +126,12 @@ struct AttnRow<E, true> {
         } else if constexpr (E == 4) {
             w[0] = *reinterpret_cast<const unsigned*>(p);
         } else {
-            const uint2 x = *reinterpret_cast<const uint2*>(p);
-            w[0] = x.x;
-            w[1] = x.y;
+#pragma unroll
+            for (unsigned i = 0; i < E / 8; ++i) {
+                const uint2 x = reinterpret_cast<const uint2*>(p)[i];
+                w[2 * i] = x.x;
+                w[2 * i + 1] = x.y;
+            }
         }
         d = __half2float(scale[at / 32]);
     }
@@ -138,6 +141,33 @@ struct AttnRow<E, true> {
         return make_float2(d * static_cast<int8_t>(word), d * static_cast<int8_t>(word >> 8));
     }
 };
+
+template <unsigned E, class Row>
+__device__ __forceinline__ float attn_dot(const float (&q)[E], const Row& key) {
+    float d = 0.0f;
+#pragma unroll
+    for (unsigned e = 0; e < E / 2; ++e) {
+        const float2 k = key.pair(e);
+        d = fmaf(q[2 * e], k.x, d);
+        d = fmaf(q[2 * e + 1], k.y, d);
+    }
+    return d;
+}
+
+template <unsigned E, class Row>
+__device__ __forceinline__ void attn_accumulate(float score, const Row& value,
+                                               float (&acc)[E], float& m, float& l) {
+    const float m_new = fmaxf(m, score);
+    const float keep = expf(m - m_new), wt = expf(score - m_new);
+    l = fmaf(l, keep, wt);
+#pragma unroll
+    for (unsigned e = 0; e < E / 2; ++e) {
+        const float2 v = value.pair(e);
+        acc[2 * e] = fmaf(acc[2 * e], keep, wt * v.x);
+        acc[2 * e + 1] = fmaf(acc[2 * e + 1], keep, wt * v.y);
+    }
+    m = m_new;
+}
 
 // grid (tokens, 2), block a multiple of 32: normalizes all query heads
 // (y = 0) or all key heads (y = 1) of a token together, in place.
@@ -252,19 +282,9 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
         }
         float s[S][G];
 #pragma unroll
-        for (unsigned w = 0; w < S; ++w) {
+        for (unsigned w = 0; w < S; ++w)
 #pragma unroll
-            for (unsigned g = 0; g < G; ++g) {
-                float d = 0.0f;
-#pragma unroll
-                for (unsigned e = 0; e < E / 2; ++e) {
-                    const float2 k = kh[w].pair(e);
-                    d = fmaf(q[g][2 * e], k.x, d);
-                    d = fmaf(q[g][2 * e + 1], k.y, d);
-                }
-                s[w][g] = d;
-            }
-        }
+            for (unsigned g = 0; g < G; ++g) s[w][g] = attn_dot(q[g], kh[w]);
 #pragma unroll
         for (unsigned w = 0; w < S; ++w)
 #pragma unroll
@@ -273,18 +293,8 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
         for (unsigned w = 0; w < S; ++w) {
             if (p0 + w >= hi) break;
 #pragma unroll
-            for (unsigned g = 0; g < G; ++g) {
-                const float m_new = fmaxf(m[w][g], s[w][g]);
-                const float keep = expf(m[w][g] - m_new), wt = expf(s[w][g] - m_new);
-                l[w][g] = fmaf(l[w][g], keep, wt);
-#pragma unroll
-                for (unsigned e = 0; e < E / 2; ++e) {
-                    const float2 v = vh[w].pair(e);
-                    acc[w][g][2 * e] = fmaf(acc[w][g][2 * e], keep, wt * v.x);
-                    acc[w][g][2 * e + 1] = fmaf(acc[w][g][2 * e + 1], keep, wt * v.y);
-                }
-                m[w][g] = m_new;
-            }
+            for (unsigned g = 0; g < G; ++g)
+                attn_accumulate(s[w][g], vh[w], acc[w][g], m[w][g], l[w][g]);
         }
     }
 
@@ -352,6 +362,102 @@ __device__ __forceinline__ void attn_chunk_dispatch(const AttnArgs& a) {
 
 ATTN_CHUNK_KERNEL(1)
 ATTN_CHUNK_KERNEL(2)
+
+struct AttnF16Row256 {
+    int h[4];
+
+    __device__ __forceinline__ void load(const void* cache, size_t at) {
+        // Each lane reads eight successive f16 values from an aligned row.
+        const int4 v = *reinterpret_cast<const int4*>(static_cast<const __half*>(cache) + at);
+        h[0] = v.x;
+        h[1] = v.y;
+        h[2] = v.z;
+        h[3] = v.w;
+    }
+
+    __device__ __forceinline__ float2 pair(unsigned e) const { return half2_bits(h[e]); }
+};
+
+// For the single-token f16 decode of 256-wide heads, each warp handles one
+// of a chunk's four streams. The first warp merges them in the same order
+// as attn_chunk_one. Sharing each K/V row across two heads keeps its loads
+// while using fewer accumulator registers per thread.
+extern "C" __global__ void __launch_bounds__(WARP * ATTN_WARPS)
+    attn_chunk_f16_256(AttnArgs a) {
+    constexpr unsigned HD = 256, E = HD / WARP, G = 2, S = ATTN_STREAMS;
+    static_assert(ATTN_WARPS == S);
+    __shared__ float parts[S][G][E][WARP];
+    __shared__ float maxes[S][G], sums[S][G];
+    const unsigned pos = a.batch[0];
+    if (!attn_fits(a, pos)) return;
+    const unsigned start = attn_start(a, pos);
+    const unsigned first = start / ATTN_CHUNK, last = pos / ATTN_CHUNK;
+    const unsigned h0 = blockIdx.x * G, kvh = h0 / (a.n_head / a.n_head_kv);
+    const unsigned lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    const unsigned kv_dim = a.n_head_kv * HD;
+    const size_t col = static_cast<size_t>(kvh) * HD + lane * E;
+
+    float q[G][E];
+#pragma unroll
+    for (unsigned g = 0; g < G; ++g) {
+        const float* qp = a.q + (h0 + g) * a.q_head_stride + lane * E;
+#pragma unroll
+        for (unsigned e = 0; e < E; ++e) q[g][e] = qp[e];
+    }
+    for (unsigned c = blockIdx.y; first + c <= last; c += gridDim.y) {
+        const unsigned chunk = first + c;
+        const unsigned lo = max(chunk * ATTN_CHUNK, start);
+        const unsigned hi = min(chunk * ATTN_CHUNK + ATTN_CHUNK, pos + 1);
+        float acc[G][E] = {}, m[G] = {-CUDART_INF_F, -CUDART_INF_F}, l[G] = {};
+        for (unsigned p = lo + w; p < hi; p += S) {
+            const size_t at = static_cast<size_t>(attn_slot(a, p)) * kv_dim + col;
+            AttnF16Row256 key, value;
+            key.load(a.k_cache, at);
+            value.load(a.v_cache, at);
+#pragma unroll
+            for (unsigned g = 0; g < G; ++g) {
+                const float score = warp_sum(attn_dot(q[g], key)) * a.scale;
+                attn_accumulate(score, value, acc[g], m[g], l[g]);
+            }
+        }
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g) {
+            if (lane == 0) {
+                maxes[w][g] = m[g];
+                sums[w][g] = l[g];
+            }
+#pragma unroll
+            for (unsigned e = 0; e < E; ++e) parts[w][g][e][lane] = acc[g][e];
+        }
+        __syncthreads();
+        if (w == 0) {
+#pragma unroll
+            for (unsigned g = 0; g < G; ++g) {
+                float mx = maxes[0][g];
+#pragma unroll
+                for (unsigned s = 1; s < S; ++s) mx = fmaxf(mx, maxes[s][g]);
+                float o[E] = {}, sum = 0.0f;
+#pragma unroll
+                for (unsigned s = 0; s < S; ++s) {
+                    if (maxes[s][g] == -CUDART_INF_F) continue;
+                    const float f = expf(maxes[s][g] - mx);
+                    sum = fmaf(sums[s][g], f, sum);
+#pragma unroll
+                    for (unsigned e = 0; e < E; ++e) o[e] = fmaf(parts[s][g][e][lane], f, o[e]);
+                }
+                const size_t at = static_cast<size_t>(h0 + g) * a.max_chunks + c;
+                float* out = a.partial + at * (HD + 2);
+#pragma unroll
+                for (unsigned e = 0; e < E; ++e) out[2 + lane * E + e] = o[e];
+                if (lane == 0) {
+                    out[0] = mx;
+                    out[1] = sum;
+                }
+            }
+        }
+        if (first + c + gridDim.y <= last) __syncthreads();
+    }
+}
 
 constexpr unsigned ATTN_COMBINE_THREADS = 64;
 

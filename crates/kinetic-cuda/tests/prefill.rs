@@ -197,9 +197,68 @@ fn windowed_flash_attention_matches_steps() {
 }
 
 #[test]
+fn f16_attention_decode_matches_a_shared_step_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let shape = AttentionShape {
+        n_head: 16,
+        n_head_kv: 4,
+        ..attention_shape(256, None, true)
+    };
+    let (slots, pos) = (8192, 4098);
+    let width = shape.n_head * shape.head_dim;
+    let kv_width = shape.n_head_kv * shape.head_dim;
+    let mut rng = Lcg(8);
+    let keys = random(&mut rng, pos * kv_width, 1.0);
+    let values = random(&mut rng, pos * kv_width, 1.0);
+    let mut cache = KvCache::new(&gpu.ctx, &shape, slots).unwrap();
+    cache.load(0, &keys, &values).unwrap();
+    let queries = random(&mut rng, 2 * shape.q_len(), 1.0);
+    let mut batch = Batch::new(&gpu.ctx, 2).unwrap();
+    let mut out = GemvInput::batch(&gpu.ctx, width, 2).unwrap();
+    let mut scratch = DeviceBuffer::new(&gpu.ctx, shape.scratch_len(2, slots)).unwrap();
+    let mut run = |n| {
+        batch.set(pos, &[1, 2][..n], &gpu.stream).unwrap();
+        let mut q = rows(&gpu, &queries, 0..n, shape.q_len());
+        let mut k = rows(&gpu, &keys, 0..n, kv_width);
+        let v = rows(&gpu, &values, 0..n, kv_width);
+        let params = AttentionParams {
+            shape: &shape,
+            q_norm: None,
+            k_norm: None,
+            rope_factors: None,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            store: true,
+        };
+        let io = AttentionIo {
+            q: &mut q,
+            k: &mut k,
+            v: &v,
+            head_gate: None,
+            scratch: &mut scratch,
+            out: &mut out,
+        };
+        gpu.kernels
+            .attention(params, io, &mut cache, &batch, &gpu.stream)
+            .unwrap();
+        let mut got = vec![0.0; width];
+        out.values().copy_range_to(0, &mut got).unwrap();
+        got
+    };
+    let alone = run(1);
+    let shared = run(2);
+    assert!(alone
+        .iter()
+        .zip(&shared)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
+#[test]
 fn q8_0_cache_stays_close_to_f16() {
     let Some(gpu) = large_batch_gpu() else { return };
     for shape in [
+        attention_shape(512, None, false),
         attention_shape(256, None, true),
         attention_shape(64, Some(40), false),
     ] {
