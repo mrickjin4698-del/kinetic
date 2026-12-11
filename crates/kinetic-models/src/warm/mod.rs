@@ -347,7 +347,8 @@ impl<'m> Warm<'m> {
     /// states must give the same results as the ones cached here, which
     /// is what [`device_id`] keeps apart.
     pub fn prefill_on<R: Runner>(&mut self, runner: &R, prompt: &[u32]) -> Prefill<R::State> {
-        self.prefill_on_inner(runner, prompt, None)
+        self.prefill_on_if_faster(runner, prompt, 0, None)
+            .expect("an empty resident prefix always runs a prefill")
     }
 
     /// [`Warm::prefill_on`] with separate lookup and restore timings.
@@ -357,20 +358,30 @@ impl<'m> Warm<'m> {
         prompt: &[u32],
         profile: &mut PrefillProfile,
     ) -> Prefill<R::State> {
-        self.prefill_on_inner(runner, prompt, Some(profile))
+        self.prefill_on_if_faster(runner, prompt, 0, Some(profile))
+            .expect("an empty resident prefix always runs a prefill")
     }
 
-    fn prefill_on_inner<R: Runner>(
+    /// Runs [`Warm::prefill_on`] when starting from an empty state. With
+    /// `resident` reusable tokens already on the runner, compares their cost
+    /// with an in-memory restore. Returns `None` when keeping that sequence
+    /// is faster, leaving the runner's state available for the caller.
+    pub fn prefill_on_if_faster<R: Runner>(
         &mut self,
         runner: &R,
         prompt: &[u32],
+        resident: usize,
         profile: Option<&mut PrefillProfile>,
-    ) -> Prefill<R::State> {
+    ) -> Option<Prefill<R::State>> {
         assert!(!prompt.is_empty(), "empty prompt");
         let start = Instant::now();
         let common = {
             let memory = self.memory();
-            let files = self.disk.as_deref().map(Disk::files);
+            let files = self
+                .disk
+                .as_deref()
+                .filter(|_| resident == 0)
+                .map(Disk::files);
             let disk = files.iter().flat_map(|files| files.iter().map(|f| &f.meta));
             memory
                 .entries
@@ -382,7 +393,11 @@ impl<'m> Warm<'m> {
                 .unwrap_or(0)
         };
         let branch = common / self.align * self.align;
-        let (mut state, hit, cached, rate) = self.restore(runner, prompt);
+        let selected = self.find(prompt, runner.restore_rate(), resident);
+        if resident > 0 && selected.is_none() {
+            return None;
+        }
+        let (mut state, hit, cached, rate) = self.restore(runner, prompt, selected);
         if let Some(profile) = profile {
             profile.common_prefix_tokens = common;
             profile.lookup_restore = start.elapsed();
@@ -400,13 +415,13 @@ impl<'m> Warm<'m> {
                 logits
             }
         };
-        Prefill {
+        Some(Prefill {
             state,
             logits,
             hit,
             elapsed: start.elapsed(),
             saved: Duration::from_secs_f64(rate * hit as f64),
-        }
+        })
     }
 
     /// The state after the longest prefix of `prompt` the cache returns to
@@ -416,7 +431,8 @@ impl<'m> Warm<'m> {
     /// the rest, for callers that run it in batches of their own.
     pub fn resume_on<R: Runner>(&mut self, runner: &R, prompt: &[u32]) -> (R::State, usize) {
         assert!(!prompt.is_empty(), "empty prompt");
-        let (state, hit, _, _) = self.restore(runner, prompt);
+        let selected = self.find(prompt, runner.restore_rate(), 0);
+        let (state, hit, _, _) = self.restore(runner, prompt, selected);
         (state, hit)
     }
 
@@ -426,8 +442,9 @@ impl<'m> Warm<'m> {
         &mut self,
         runner: &R,
         prompt: &[u32],
+        selected: Option<(Arc<Saved>, usize, f64)>,
     ) -> (R::State, usize, Option<Vec<f32>>, f64) {
-        let Some((saved, hit, rate)) = self.find(prompt, runner.restore_rate()) else {
+        let Some((saved, hit, rate)) = selected else {
             return (runner.restore(self.model.new_state()), 0, None, 0.0);
         };
         let saved = match Arc::try_unwrap(saved) {
@@ -559,9 +576,15 @@ impl<'m> Warm<'m> {
     }
 
     /// The saved state, reusable length and original prefill rate for the
-    /// hit expected to save the most time. Restoring costs the live prefix
-    /// bytes. A disk hit also costs reading and checking the whole file.
-    fn find(&mut self, prompt: &[u32], initial_rate: f64) -> Option<(Arc<Saved>, usize, f64)> {
+    /// hit expected to save the most time over the resident prefix. Restoring
+    /// costs the live prefix bytes. With an empty resident prefix, a disk hit
+    /// can also pay for reading and checking the whole file.
+    fn find(
+        &mut self,
+        prompt: &[u32],
+        initial_rate: f64,
+        resident: usize,
+    ) -> Option<(Arc<Saved>, usize, f64)> {
         let rate = self.rate;
         let align = self.align;
         let prefix_rate = self.prefix_restore_rate.unwrap_or(initial_rate);
@@ -580,15 +603,18 @@ impl<'m> Warm<'m> {
             .map(|e| if e.meta.rate > 0.0 { e.meta.rate } else { rate });
         let gain = |m: &Meta, load_cost: f64| {
             let hit = m.hit(prompt, align);
-            if hit == 0 {
+            if hit <= resident {
                 return (0, 0.0);
             }
             let per_token = exact_rate.unwrap_or(if m.rate > 0.0 { m.rate } else { rate });
-            // Until a prefill has been timed, any hit is taken.
+            // An untimed snapshot can start a cold prompt. A replacement
+            // needs a prefill rate that justifies the transfer.
             let saved = if per_token > 0.0 {
-                hit as f64 * per_token
-            } else {
+                (hit - resident) as f64 * per_token
+            } else if resident == 0 {
                 f64::INFINITY
+            } else {
+                0.0
             };
             let restore_rate = if hit < m.tokens.len() {
                 prefix_rate
@@ -615,7 +641,8 @@ impl<'m> Warm<'m> {
         // A candidate owns its snapshot while another slot updates the cache.
         drop(memory);
         let load_rate = self.load_rate;
-        let on_disk = self.disk.as_ref().and_then(|d| {
+        let disk = self.disk.as_ref().filter(|_| resident == 0);
+        let on_disk = disk.and_then(|d| {
             let files = d.files();
             let (i, hit, gain) = best(
                 &mut files
@@ -624,7 +651,7 @@ impl<'m> Warm<'m> {
             )?;
             Some((Arc::clone(&files[i]), hit, gain))
         });
-        let disk = self.disk.as_ref().zip(on_disk);
+        let disk = disk.zip(on_disk);
         if let Some((disk, (file, hit, _))) =
             disk.filter(|d| in_memory.as_ref().is_none_or(|m| d.1 .2 > m.3))
         {

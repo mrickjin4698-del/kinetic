@@ -79,22 +79,21 @@ impl<'a> CpuBackend<'a> {
         policy: &mut impl Policy<Model<'a>>,
     ) -> (Sequence<State>, usize, Option<Keep>) {
         self.rewind(prompt);
-        if let Some(mut seq) = self.cached.take_if(|s| s.continues(prompt)) {
-            let reused = seq.tokens.len();
-            self.extend(&mut seq, prompt, policy);
-            return (seq, reused, None);
-        }
-        self.decoder.reset(self.model);
         // The batches a cold prefill runs before its last one.
         let head = &prompt[..sequence::ahead_end(0, prompt.len(), PREFILL_GRID)];
-        if let Some(mut seq) = self.cut_cached(head) {
-            let reused = seq.tokens.len();
-            self.extend(&mut seq, prompt, policy);
-            return (seq, reused, None);
-        }
-        let (mut seq, reused, keep) = match self.warm.as_mut().filter(|_| !head.is_empty()) {
-            Some(warm) => {
-                let p = warm.prefill(head);
+        let live = self.cached.take_if(|s| s.continues(prompt));
+        let continued = live.is_some();
+        let live = live.or_else(|| {
+            self.decoder.reset(self.model);
+            self.cut_cached(head)
+        });
+        let resident = live.as_ref().map_or(0, |s| s.tokens.len());
+        let warmed = self
+            .warm
+            .as_mut()
+            .filter(|_| resident < head.len())
+            .and_then(|warm| {
+                let p = warm.prefill_on_if_faster(self.model, head, resident, None)?;
                 let hit = p.hit;
                 let worth = p.hit < head.len() && warm.worth_keeping(self.model, head.len());
                 let keep = worth.then(|| Keep {
@@ -106,14 +105,21 @@ impl<'a> CpuBackend<'a> {
                     state: p.state,
                     tokens: head.to_vec(),
                 };
-                (seq, hit, keep)
+                Some((seq, hit, keep))
+            });
+        let (mut seq, reused, keep) = match warmed {
+            Some(warmed) => {
+                if continued {
+                    self.decoder.reset(self.model);
+                }
+                warmed
             }
             None => {
-                let seq = Sequence {
+                let seq = live.unwrap_or_else(|| Sequence {
                     state: self.model.new_state(),
                     tokens: Vec::new(),
-                };
-                (seq, 0, None)
+                });
+                (seq, resident, None)
             }
         };
         self.extend(&mut seq, prompt, policy);

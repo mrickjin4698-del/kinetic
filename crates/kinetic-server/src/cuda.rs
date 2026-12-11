@@ -255,47 +255,41 @@ impl<'a> CudaBackend<'a> {
                 "no_usable_checkpoint"
             });
         }
-        // The empty sequence made at load time leaves warm starts their go.
-        let warm = self.warm.is_some() && !head.is_empty();
-        let fresh = |s: &Sequence<CudaState>| s.tokens.is_empty() && warm;
-        let old = match self.cached.take() {
-            Some(mut seq) if seq.continues(prompt) && !fresh(&seq) => {
-                let reused = seq.tokens.len();
-                if let Some(p) = profile.as_deref_mut().filter(|_| reused > 0) {
-                    p.cache_source = Some("resident");
-                    p.cache_miss = None;
-                }
-                self.extend(&mut seq, prompt, policy);
-                return (seq, reused, None);
-            }
-            old => old,
-        };
-        self.decoder.reset(&*self.gpu);
-        let (mut seq, reused, keep) = match self.warm.as_mut().filter(|_| !head.is_empty()) {
-            Some(warm) => {
-                // The restored state takes the old sequence's buffers.
-                let runner = CudaRunner {
-                    gpu: &self.gpu,
-                    model: self.model,
-                    spare: Cell::new(old.map(|s| s.state)),
-                };
-                let p = match profile {
-                    Some(profile) => {
-                        let mut warm_profile = PrefillProfile::default();
-                        let prefilled = warm.prefill_on_profiled(&runner, head, &mut warm_profile);
-                        profile.warm_head_tokens = Some(head.len());
-                        profile.warm_prefix_tokens = Some(warm_profile.common_prefix_tokens);
-                        profile.warm_lookup_restore = Some(warm_profile.lookup_restore);
-                        if prefilled.hit > 0 {
-                            profile.cache_source = Some("warm");
-                            profile.cache_miss = None;
-                        } else if warm_profile.common_prefix_tokens == 0 {
-                            profile.cache_miss = Some("no_matching_warm_prefix");
-                        }
-                        prefilled
+        let mut old = self.cached.take();
+        let resident = old
+            .as_ref()
+            .filter(|seq| seq.continues(prompt))
+            .map_or(0, |seq| seq.tokens.len());
+        let warmed = if let Some(warm) = self.warm.as_mut().filter(|_| resident < head.len()) {
+            // The restored state takes the old sequence's buffers only
+            // after the cache has found a faster starting point.
+            let (spare, tokens) = old
+                .take()
+                .map_or((None, Vec::new()), |seq| (Some(seq.state), seq.tokens));
+            let runner = CudaRunner {
+                gpu: &self.gpu,
+                model: self.model,
+                spare: Cell::new(spare),
+            };
+            let mut warm_profile = PrefillProfile::default();
+            let selected = warm.prefill_on_if_faster(
+                &runner,
+                head,
+                resident,
+                profile.as_ref().map(|_| &mut warm_profile),
+            );
+            if let Some(p) = selected {
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.warm_head_tokens = Some(head.len());
+                    profile.warm_prefix_tokens = Some(warm_profile.common_prefix_tokens);
+                    profile.warm_lookup_restore = Some(warm_profile.lookup_restore);
+                    if p.hit > 0 {
+                        profile.cache_source = Some("warm");
+                        profile.cache_miss = None;
+                    } else if warm_profile.common_prefix_tokens == 0 {
+                        profile.cache_miss = Some("no_matching_warm_prefix");
                     }
-                    None => warm.prefill_on(&runner, head),
-                };
+                }
                 let worth = p.hit < head.len() && warm.worth_keeping(&runner, head.len());
                 let keep = worth.then(|| Keep {
                     tokens: head.to_vec(),
@@ -306,9 +300,32 @@ impl<'a> CudaBackend<'a> {
                     state: p.state,
                     tokens: head.to_vec(),
                 };
-                (seq, p.hit, keep)
+                Some((seq, p.hit, keep))
+            } else {
+                old = runner
+                    .spare
+                    .into_inner()
+                    .map(|state| Sequence { state, tokens });
+                None
             }
-            None => {
+        } else {
+            None
+        };
+        let (mut seq, reused, keep) = match (warmed, old) {
+            (Some(warmed), _) => {
+                self.decoder.reset(&self.gpu);
+                warmed
+            }
+            (None, Some(seq)) if seq.continues(prompt) => {
+                let reused = seq.tokens.len();
+                if let Some(p) = profile.filter(|_| reused > 0) {
+                    p.cache_source = Some("resident");
+                    p.cache_miss = None;
+                }
+                (seq, reused, None)
+            }
+            (None, old) => {
+                self.decoder.reset(&self.gpu);
                 let seq = Sequence {
                     state: self.empty_state(old.map(|s| s.state)),
                     tokens: Vec::new(),

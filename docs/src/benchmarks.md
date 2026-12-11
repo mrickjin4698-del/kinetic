@@ -845,6 +845,30 @@ CUDA trial, the second slot published a 4,096-token snapshot and restored
 it after the server restarted. The shared budget and disk writer regressions
 passed, along with 18 stateful Responses checks.
 
+### Warm Start with a resident prefix
+
+CPU and CUDA slots compare their resident prefix with in-memory Warm Start
+snapshots. A restore must cost less than prefilling the extra tokens it
+reuses, using measured prefill and restore rates. This lets a short resident
+branch give way to a much longer saved prefix.
+
+The CUDA comparison against `de785f3` used Qwen3.5-4B Q8_0 on the RTX 5070
+Ti Laptop GPU with one slot and a memory-only prompt cache. Each server
+saved the prefix of a 4,488-token request, then alternated between shorter
+branches and the original request. Each build ran four short switches and
+one near-length switch in each of two fresh servers. Every request returned
+the expected text.
+
+| Return to the 4,488-token request | Before | After |
+|:---|---:|---:|
+| Cached tokens with 1,152 resident tokens | 1,152 | 4,096 |
+| First text P50 / P95 for those switches (ms) | 868.2 / 963.4 | 168.3 / 213.8 |
+| Cached tokens with 4,032 resident tokens | 4,032 | 4,032 |
+| First text median for the two near-length switches (ms) | 147.9 | 160.0 |
+
+A CPU check with an 856-token request increased reuse from 288 to 832 tokens.
+The candidate passed the 18 stateful Responses checks.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
