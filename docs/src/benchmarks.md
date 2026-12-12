@@ -1569,6 +1569,62 @@ The CUDA tests also cover 512-wide Q8_0 KV heads. Their row loads now read
 all sixteen quantized values per lane. The tests compare caches with
 Q8_0 keys, values, and both against f16 during prefill and decode.
 
+### Qwen vision attention and projection buffers on CUDA
+
+The 72-wide attention kernel transfers four FP32 key and value elements
+at a time. It pads each shared key by a full vector and accumulates the
+dimensions and keys in the same order. The CUDA tests compare all output
+bits to scalar attention for eight row counts from 1 to 2,560.
+
+Qwen projectors reuse one input buffer and one projection buffer across
+layers, including the final merger. Float-only projectors skip the Q8
+copy of the activations. Mixed projectors keep it. The reuse follows
+the same lifetime rule as [Basalt 0.7.0](https://github.com/jesdga95/basalt/releases/tag/v0.7.0).
+Each projection finishes reading a buffer before its next writer runs
+on the same stream.
+
+The table counts allocated device arrays for the two retained image grids
+(1,024×640 and 320×256). It excludes weights, CUDA graph overhead, the
+language model and its caches.
+
+| Qwen3.5 projector | Previous (MiB) | Reused (MiB) | Saved (MiB) |
+|---|---:|---:|---:|
+| 9B BF16 | 241.26 | 120.26 | 121.00 |
+| 4B F32 | 219.22 | 112.52 | 106.70 |
+
+On an RTX 5070 Ti with Qwen3.5-9B Q4_K_M and the BF16 projector,
+four fresh servers ran in after/before/before/after order against
+`0e89fd7`. The token-count test used 48 fresh image pairs per size
+per build. The streaming test used 40 requests per build, replacing
+the last frame and crop of an 18-image history. Each request reused
+5,796 of 6,558 input tokens and generated 20 tokens.
+
+| Measurement | Median before → after (ms) | p95 before → after (ms) |
+|---|---:|---:|
+| Token count, 1,024×640 and 320×256 | 172.62 → 157.73 | 179.35 → 164.79 |
+| Token count, 224×168 and 112×112 | 31.30 → 31.31 | 33.04 → 33.30 |
+| First visible text, large images | 373.16 → 355.10 | 393.02 → 364.63 |
+| Complete response, large images | 522.78 → 503.67 | 537.92 → 517.89 |
+
+The generated text, cache lengths, seeded samples and candidate log
+probabilities matched, including after resizing, replacing and trimming
+images. Small image pairs showed no measurable median speedup.
+
+The 4B F32 projector uses 64-wide heads and keeps its existing attention
+kernel. With 40 pairs per size per build, the median token-count latency
+was 172.68 → 171.81 ms for large images and 31.49 → 31.30 ms for small
+ones. Its main gain was lower memory use.
+
+For a text-only reference on the same GPU, `kinetic bench` used CUDA,
+three repetitions (best reported), 512 prompt tokens and 128 generated
+tokens. The command disabled RAD-1, Warm Start, Zero Wait, Shortlist,
+Torque and Convoy. The context depth applies to generation.
+
+| Model | Prompt (tok/s) | Generation at depth 0 (tok/s) | At 6,144 | At 32,768 |
+|---|---:|---:|---:|---:|
+| Qwen3.5-9B Q4_K_M | 7,151 | 105.51 | 105.24 | 93.68 |
+| Qwen3.5-4B Q8_0 | 11,869 | 121.08 | — | — |
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a

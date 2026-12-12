@@ -32,6 +32,51 @@ const MMA_HEAD: usize = 64;
 const MMA_QUERIES: u32 = 64;
 const MMA_THREADS: u32 = 128;
 
+/// Reusable inputs for a sequence of vision projections. Only the values
+/// are needed when all the weight matrices consume floating-point inputs.
+pub struct VisionInput(GemvInput);
+
+impl VisionInput {
+    /// Allocate `values` elements (a multiple of 32). A projector with
+    /// any quantized weights keeps the ordinary integer copy as well.
+    pub fn new<'a>(
+        ctx: &Rc<Context>,
+        values: usize,
+        weights: impl IntoIterator<Item = &'a DeviceMatrix>,
+    ) -> Result<Self> {
+        let quantized = weights.into_iter().any(DeviceMatrix::needs_quantized_input);
+        Ok(Self(GemvInput::allocate(ctx, values, 1, quantized)?))
+    }
+
+    /// Total bytes of device storage.
+    pub fn size_bytes(&self) -> usize {
+        self.0.size_bytes()
+    }
+
+    /// Replace the patches before recording or replaying the encoder.
+    pub fn upload(&mut self, kernels: &Kernels, pixels: &[f32], stream: &Stream) -> Result<()> {
+        self.0.set_width(pixels.len())?;
+        self.0.upload(kernels, pixels, stream)
+    }
+}
+
+/// The operation that supplies the rows of a vision projection.
+pub enum VisionOp<'a> {
+    /// Uploaded patches use the ordinary GEMV accumulation order.
+    Patches,
+    /// Normalize rows before grouping them into projection inputs.
+    LayerNorm {
+        x: &'a DeviceBuffer<f32>,
+        weight: &'a DeviceBuffer<f32>,
+        bias: &'a DeviceBuffer<f32>,
+        eps: f32,
+    },
+    /// Read QKV from the destination before overwriting it.
+    Attention { heads: usize },
+    /// Read the previous projection from the destination and apply bias and GELU.
+    Gelu { bias: &'a DeviceBuffer<f32> },
+}
+
 /// The vision kernels, loaded into one context.
 pub struct VisionKernels {
     layer_norm: Function,
@@ -97,6 +142,63 @@ impl VisionKernels {
             tensor_cores: ctx.device().info()?.tensor_cores(),
             max_head,
         })
+    }
+
+    /// Prepare the activation for `w` and consume it before reusing its
+    /// storage. Widths change on the host only, including during capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project(
+        &self,
+        kernels: &Kernels,
+        input: &mut VisionInput,
+        op: VisionOp<'_>,
+        w: &DeviceMatrix,
+        rows: usize,
+        y: &mut DeviceBuffer<f32>,
+        stream: &Stream,
+    ) -> Result<()> {
+        let x = &mut input.0;
+        let width = w.cols();
+        x.set_width(width)?;
+        x.check_rows(rows)?;
+        match op {
+            VisionOp::Patches => {
+                return kernels.gemv_rows(w, w.rows(), x, 0..rows, y, stream);
+            }
+            VisionOp::LayerNorm {
+                x: src,
+                weight,
+                bias,
+                eps,
+            } => {
+                let d = weight.len();
+                check(d > 0 && width.is_multiple_of(d), || {
+                    format!("cannot group {d}-wide layer norm rows into inputs of {width}")
+                })?;
+                self.layer_norm(
+                    kernels,
+                    src,
+                    (weight, bias),
+                    eps,
+                    (rows * width / d, d),
+                    x,
+                    stream,
+                )?;
+            }
+            VisionOp::Attention { heads } => {
+                check(heads > 0 && width.is_multiple_of(heads), || {
+                    format!("cannot split {width} values into {heads} heads")
+                })?;
+                self.attention(kernels, y, (rows, heads, width / heads), x, stream)?;
+            }
+            VisionOp::Gelu { bias } => {
+                check(bias.len() == width, || {
+                    format!("expected {width} bias values")
+                })?;
+                self.bias(kernels, y, bias, true, rows, x, stream)?;
+            }
+        }
+        self.matmul(kernels, w, x, rows, y, stream)
     }
 
     /// Queues the layer norm of `rows` rows of `width` values of `x`, with
@@ -559,7 +661,9 @@ fn attention_float(
 /// of weights.
 fn attention_shared(head_dim: usize) -> u32 {
     let per_warp = QUERIES as usize * (head_dim + TILE);
-    let floats = TILE * (head_dim + 1) + TILE * head_dim + WARPS as usize * per_warp;
+    // The 72-wide kernel pads by one float4, the others by one scalar.
+    let padding = if head_dim == 72 { 4 } else { 1 };
+    let floats = TILE * (head_dim + padding) + TILE * head_dim + WARPS as usize * per_warp;
     (floats * size_of::<f32>()) as u32
 }
 
@@ -594,7 +698,7 @@ mod tests {
         };
         let stream = Stream::new(&ctx).unwrap();
         let (heads, width) = (16, 16 * 72);
-        for rows in [97, 2560] {
+        for rows in [1, 31, 32, 33, 64, 97, 320, 2560] {
             let data: Vec<f32> = (0..rows * 3 * width)
                 .map(|i| ((i * 173) % 997) as f32 / 150.0 - 3.0)
                 .collect();

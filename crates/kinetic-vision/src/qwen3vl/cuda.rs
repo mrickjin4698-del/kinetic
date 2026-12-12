@@ -4,7 +4,8 @@
 use std::{collections::VecDeque, rc::Rc};
 
 use kinetic_cuda::{
-    Context, Device, DeviceBuffer, DeviceMatrix, GemvInput, Graph, Kernels, Stream, VisionKernels,
+    Context, Device, DeviceBuffer, DeviceMatrix, Graph, Kernels, Stream, VisionInput,
+    VisionKernels, VisionOp,
 };
 use kinetic_quant::Matrix;
 
@@ -64,6 +65,17 @@ struct DeviceNorm {
     eps: f32,
 }
 
+impl DeviceNorm {
+    fn apply<'a>(&'a self, x: &'a DeviceBuffer<f32>) -> VisionOp<'a> {
+        VisionOp::LayerNorm {
+            x,
+            weight: &self.w,
+            bias: &self.b,
+            eps: self.eps,
+        }
+    }
+}
+
 struct DeviceBlock {
     norm1: DeviceNorm,
     qkv: DeviceLinear,
@@ -101,24 +113,25 @@ struct ImageWork {
     grid: Vec<(usize, usize)>,
     extra: DeviceBuffer<f32>,
     rotary_positions: DeviceBuffer<u32>,
-    input: GemvInput,
     residual: DeviceBuffer<f32>,
-    normalized: GemvInput,
-    activated: GemvInput,
-    qkv: DeviceBuffer<f32>,
+    // Each projection consumes the previous activation before the
+    // next one is written. Both allocations keep stable graph addresses.
+    activation: VisionInput,
     projected: DeviceBuffer<f32>,
-    merged: GemvInput,
-    merger_hidden: DeviceBuffer<f32>,
-    output: DeviceBuffer<f32>,
 }
 
 impl ImageWork {
-    fn new(
-        ctx: &Rc<Context>,
-        host: &Qwen3Vl<'_>,
-        size: (usize, usize),
-        ff: usize,
-    ) -> kinetic_cuda::Result<Self> {
+    fn new(model: &CudaQwen3Vl<'_>, size: (usize, usize)) -> kinetic_cuda::Result<Self> {
+        let (ctx, host) = (&model.ctx, &model.host);
+        let ff = model.blocks[0].up.w.rows();
+        let weights = std::iter::once(&model.patch)
+            .chain(
+                model
+                    .blocks
+                    .iter()
+                    .flat_map(|b| [&b.qkv.w, &b.out.w, &b.up.w, &b.down.w]),
+            )
+            .chain(model.merger.iter().map(|m| &m.w));
         let (width, height) = size;
         let (p, d) = (host.patch, host.n_embd);
         let grid = host.patch_grid(width, height);
@@ -134,8 +147,7 @@ impl ImageWork {
             .iter()
             .flat_map(|&(x, y)| [y as u32, x as u32])
             .collect();
-        let merge = host.merge * host.merge;
-        let (tokens, merged) = (n / merge, d * merge);
+        let tokens = n / (host.merge * host.merge);
 
         Ok(Self {
             replay: Replay::Unrecorded,
@@ -143,36 +155,19 @@ impl ImageWork {
             grid,
             extra: DeviceBuffer::from_slice(ctx, &extra)?,
             rotary_positions: DeviceBuffer::from_slice(ctx, &rotary)?,
-            input: GemvInput::batch(ctx, 3 * p * p, n)?,
             residual: DeviceBuffer::new(ctx, n * d)?,
-            normalized: GemvInput::batch(ctx, d, n)?,
-            activated: GemvInput::batch(ctx, ff, n)?,
-            qkv: DeviceBuffer::new(ctx, n * 3 * d)?,
-            projected: DeviceBuffer::new(ctx, n * ff.max(d))?,
-            merged: GemvInput::batch(ctx, merged, tokens)?,
-            merger_hidden: DeviceBuffer::new(ctx, tokens * merged)?,
-            output: DeviceBuffer::new(ctx, tokens * host.n_embd_out())?,
+            // The merger folds adjacent patches into wider rows, keeping
+            // the same n * d values. QKV needs three times that many.
+            activation: VisionInput::new(ctx, n * ff.max(d).max(3 * p * p), weights)?,
+            projected: DeviceBuffer::new(ctx, (n * ff.max(3 * d)).max(tokens * host.n_embd_out()))?,
         })
     }
 
     fn size_bytes(&self) -> usize {
-        let floats = [
-            &self.extra,
-            &self.residual,
-            &self.qkv,
-            &self.projected,
-            &self.merger_hidden,
-            &self.output,
-        ]
-        .iter()
-        .map(|buffer| buffer.len())
-        .sum::<usize>();
+        let floats = self.extra.len() + self.residual.len() + self.projected.len();
         floats * size_of::<f32>()
             + self.rotary_positions.len() * size_of::<u32>()
-            + self.input.size_bytes()
-            + self.normalized.size_bytes()
-            + self.activated.size_bytes()
-            + self.merged.size_bytes()
+            + self.activation.size_bytes()
     }
 }
 
@@ -249,14 +244,12 @@ impl CudaQwen3Vl<'_> {
                 true,
             ));
         }
-        let allocate =
-            |this: &Self| ImageWork::new(&this.ctx, &this.host, size, this.blocks[0].up.w.rows());
-        let work = match allocate(self) {
+        let work = match ImageWork::new(self, size) {
             Err(kinetic_cuda::Error::Cuda { code: 2, .. }) if !self.workspaces.is_empty() => {
                 // CUDA_ERROR_OUT_OF_MEMORY: free retained arrays and retry
                 // with only the workspace the current image needs.
                 self.workspaces.clear();
-                allocate(self)?
+                ImageWork::new(self, size)?
             }
             result => result?,
         };
@@ -284,7 +277,7 @@ impl CudaQwen3Vl<'_> {
     ) -> kinetic_cuda::Result<Embeddings> {
         let s = &self.stream;
         let rows = patches(pixels, self.host.patch, &work.grid);
-        work.input.upload(&self.kernels, &rows, s)?;
+        work.activation.upload(&self.kernels, &rows, s)?;
         if reused && matches!(work.replay, Replay::Unrecorded) {
             // Only a recurring grid merits capture. Uploads stay outside
             // the graph and replace the pixels in the same input buffer.
@@ -299,10 +292,13 @@ impl CudaQwen3Vl<'_> {
         }
         s.synchronize()?;
         let token = self.host.patch * self.host.merge;
+        let (width, height) = (pixels.width / token, pixels.height / token);
+        let mut rows = vec![0.0; width * height * self.host.n_embd_out()];
+        work.projected.copy_range_to(0, &mut rows)?;
         Ok(Embeddings {
-            rows: work.output.to_vec()?,
-            width: pixels.width / token,
-            height: pixels.height / token,
+            rows,
+            width,
+            height,
         })
     }
 
@@ -313,89 +309,51 @@ impl CudaQwen3Vl<'_> {
         let hd = d / heads;
         let n = work.grid.len();
 
-        k.gemv_rows(&self.patch, d, &work.input, 0..n, &mut work.residual, s)?;
-        v.residual(&mut work.residual, Some(&work.extra), None, (n * d, d), s)?;
+        let input = &mut work.activation;
+        let x = &mut work.residual;
+        let y = &mut work.projected;
+        v.project(k, input, VisionOp::Patches, &self.patch, n, x, s)?;
+        v.residual(x, Some(&work.extra), None, (n * d, d), s)?;
         for b in &self.blocks {
-            v.layer_norm(
-                k,
-                &work.residual,
-                (&b.norm1.w, &b.norm1.b),
-                b.norm1.eps,
-                (n, d),
-                &mut work.normalized,
-                s,
-            )?;
-            v.matmul(k, &b.qkv.w, &work.normalized, n, &mut work.qkv, s)?;
-            v.residual(&mut work.qkv, None, Some(&b.qkv.b), (n * 3 * d, 3 * d), s)?;
+            v.project(k, input, b.norm1.apply(x), &b.qkv.w, n, y, s)?;
+            v.residual(y, None, Some(&b.qkv.b), (n * 3 * d, 3 * d), s)?;
             v.rope_2d(
-                &mut work.qkv,
+                y,
                 &work.rotary_positions,
                 (n, heads, hd),
                 ROPE_BASE,
                 false,
                 s,
             )?;
-            v.attention(k, &work.qkv, (n, heads, hd), &mut work.normalized, s)?;
-            v.matmul(k, &b.out.w, &work.normalized, n, &mut work.projected, s)?;
-            v.residual(
-                &mut work.residual,
-                Some(&work.projected),
-                Some(&b.out.b),
-                (n * d, d),
-                s,
-            )?;
+            v.project(k, input, VisionOp::Attention { heads }, &b.out.w, n, y, s)?;
+            v.residual(x, Some(y), Some(&b.out.b), (n * d, d), s)?;
 
-            v.layer_norm(
+            v.project(k, input, b.norm2.apply(x), &b.up.w, n, y, s)?;
+            v.project(
                 k,
-                &work.residual,
-                (&b.norm2.w, &b.norm2.b),
-                b.norm2.eps,
-                (n, d),
-                &mut work.normalized,
+                input,
+                VisionOp::Gelu { bias: &b.up.b },
+                &b.down.w,
+                n,
+                y,
                 s,
             )?;
-            v.matmul(k, &b.up.w, &work.normalized, n, &mut work.projected, s)?;
-            v.bias(k, &work.projected, &b.up.b, true, n, &mut work.activated, s)?;
-            v.matmul(k, &b.down.w, &work.activated, n, &mut work.projected, s)?;
-            v.residual(
-                &mut work.residual,
-                Some(&work.projected),
-                Some(&b.down.b),
-                (n * d, d),
-                s,
-            )?;
+            v.residual(x, Some(y), Some(&b.down.b), (n * d, d), s)?;
         }
 
-        let norm = &self.post_norm;
-        let tokens = work.merged.capacity();
-        v.layer_norm(
-            k,
-            &work.residual,
-            (&norm.w, &norm.b),
-            norm.eps,
-            (n, d),
-            &mut work.merged,
-            s,
-        )?;
         let [m0, m1] = &self.merger;
-        v.matmul(k, &m0.w, &work.merged, tokens, &mut work.merger_hidden, s)?;
-        v.bias(
+        let tokens = n / (host.merge * host.merge);
+        v.project(k, input, self.post_norm.apply(x), &m0.w, tokens, y, s)?;
+        v.project(
             k,
-            &work.merger_hidden,
-            &m0.b,
-            true,
+            input,
+            VisionOp::Gelu { bias: &m0.b },
+            &m1.w,
             tokens,
-            &mut work.merged,
+            y,
             s,
         )?;
         let n_out = m1.w.rows();
-        v.matmul(k, &m1.w, &work.merged, tokens, &mut work.output, s)?;
-        v.residual(
-            &mut work.output,
-            None,
-            Some(&m1.b),
-            (tokens * n_out, n_out),
-            s,
-        )
+        v.residual(y, None, Some(&m1.b), (tokens * n_out, n_out), s)
     }
 }

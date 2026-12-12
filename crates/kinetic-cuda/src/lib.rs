@@ -94,4 +94,4 @@ pub use relative::{RelIo, RelShape, RelWeights};
 pub use short_conv::ConvState;
 pub use ssm::{SsmParams, SsmShape, SsmState};
 pub use stream::{Event, Stream};
-pub use vision::VisionKernels;
+pub use vision::{VisionInput, VisionKernels, VisionOp};

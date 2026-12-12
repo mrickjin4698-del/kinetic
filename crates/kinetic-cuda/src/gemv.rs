@@ -162,6 +162,10 @@ impl DeviceMatrix {
         self.ty
     }
 
+    pub(crate) fn needs_quantized_input(&self) -> bool {
+        !matches!(gemv_layout(self.ty), Some((_, true)))
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -228,17 +232,32 @@ impl GemvInput {
 
     /// Room for `capacity` inputs of `width` elements each.
     pub fn batch(ctx: &Rc<Context>, width: usize, capacity: usize) -> Result<GemvInput> {
+        Self::allocate(ctx, width, capacity, true)
+    }
+
+    // Only a vision workspace may omit the integer copy. It never hands
+    // the resulting input to operations that write quantized activations.
+    pub(crate) fn allocate(
+        ctx: &Rc<Context>,
+        width: usize,
+        capacity: usize,
+        quantized: bool,
+    ) -> Result<GemvInput> {
         let total = width.checked_mul(capacity);
-        if !width.is_multiple_of(Q8_BLOCK) || total.is_none_or(|n| u32::try_from(n).is_err()) {
+        if width == 0
+            || !width.is_multiple_of(Q8_BLOCK)
+            || total.is_none_or(|n| u32::try_from(n).is_err())
+        {
             return Err(Error::Shape(format!(
                 "{capacity} GEMV inputs of {width} elements: not a 32-bit multiple of {Q8_BLOCK}"
             )));
         }
         let len = width * capacity;
+        let q = if quantized { len } else { 0 };
         Ok(GemvInput {
             x: DeviceBuffer::new(ctx, len)?,
-            qs: DeviceBuffer::new(ctx, len)?,
-            ds: DeviceBuffer::new(ctx, 2 * len / Q8_BLOCK)?,
+            qs: DeviceBuffer::new(ctx, q)?,
+            ds: DeviceBuffer::new(ctx, 2 * q / Q8_BLOCK)?,
             width,
         })
     }
@@ -246,6 +265,20 @@ impl GemvInput {
     /// Elements per input.
     pub fn width(&self) -> usize {
         self.width
+    }
+
+    /// Reuses the allocation for rows of a different width. Quantization
+    /// blocks never span rows, so changing the width moves no data. Any
+    /// trailing partial row is outside the new capacity.
+    pub(crate) fn set_width(&mut self, width: usize) -> Result<()> {
+        if width == 0 || !width.is_multiple_of(Q8_BLOCK) || width > self.x.len() {
+            return Err(Error::Shape(format!(
+                "GEMV input width {width} in a buffer of {} values",
+                self.x.len()
+            )));
+        }
+        self.width = width;
+        Ok(())
     }
 
     /// Inputs it has room for.
@@ -281,6 +314,9 @@ impl GemvInput {
         stream: &Stream,
     ) -> Result<()> {
         self.check_rows(rows)?;
+        if self.qs.is_empty() {
+            return Ok(());
+        }
         let n = (rows * self.width) as u32;
         let (src, qs, ds) = (
             self.x.device_ptr(),
@@ -385,6 +421,7 @@ impl Kernels {
     ) -> Result<()> {
         let n = inputs.len();
         if x.width != w.cols
+            || (x.qs.is_empty() && w.needs_quantized_input())
             || rows > w.rows
             || inputs.end > x.capacity()
             || n == 0

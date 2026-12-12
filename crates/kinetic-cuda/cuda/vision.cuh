@@ -123,9 +123,11 @@ extern "C" __global__ void vit_geglu(float* g, const float* u, unsigned n) {
 template <unsigned FIXED_HEAD>
 __device__ __forceinline__ void vit_attention_rows(const float* qkv, float* out, unsigned n,
                                                   unsigned n_head, unsigned dim, float scale) {
-    extern __shared__ float sm[];
+    extern __shared__ __align__(16) float sm[];
     const unsigned head_dim = FIXED_HEAD ? FIXED_HEAD : dim;
-    const unsigned stride = head_dim + 1;  // padded so lanes reading their own key hit distinct banks
+    // An odd number of elements per key keeps consecutive lanes in
+    // distinct banks. The 72-wide path reads and writes whole float4s.
+    const unsigned stride = head_dim + (FIXED_HEAD == 72 ? 4 : 1);
     float* ks = sm;
     float* vs = ks + VIT_TILE * stride;
     float* qs = vs + VIT_TILE * head_dim;
@@ -150,24 +152,54 @@ __device__ __forceinline__ void vit_attention_rows(const float* qkv, float* out,
     }
     for (unsigned k0 = 0; k0 < n; k0 += VIT_TILE) {
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < VIT_TILE * head_dim; i += VIT_THREADS) {
-            const unsigned j = i / head_dim, d = i % head_dim, key = k0 + j;
-            const size_t at = static_cast<size_t>(key) * row + head * head_dim + d;
-            ks[j * stride + d] = key < n ? qkv[at + width] : 0.0f;
-            vs[j * head_dim + d] = key < n ? qkv[at + 2 * width] : 0.0f;
+        if constexpr (FIXED_HEAD == 72) {
+#pragma unroll
+            for (unsigned i = 4 * threadIdx.x; i < VIT_TILE * head_dim; i += 4 * VIT_THREADS) {
+                const unsigned j = i / head_dim, d = i % head_dim, key = k0 + j;
+                const size_t at = static_cast<size_t>(key) * row + head * head_dim + d;
+                const float4 zero = make_float4(0, 0, 0, 0);
+                const float4 k = key < n ? *reinterpret_cast<const float4*>(qkv + at + width) : zero;
+                const float4 v = key < n ? *reinterpret_cast<const float4*>(qkv + at + 2 * width) : zero;
+                *reinterpret_cast<float4*>(ks + j * stride + d) = k;
+                *reinterpret_cast<float4*>(vs + i) = v;
+            }
+        } else {
+            for (unsigned i = threadIdx.x; i < VIT_TILE * head_dim; i += VIT_THREADS) {
+                const unsigned j = i / head_dim, d = i % head_dim, key = k0 + j;
+                const size_t at = static_cast<size_t>(key) * row + head * head_dim + d;
+                ks[j * stride + d] = key < n ? qkv[at + width] : 0.0f;
+                vs[i] = key < n ? qkv[at + 2 * width] : 0.0f;
+            }
         }
         __syncthreads();
         const bool live = k0 + lane < n;
         float e[VIT_QUERIES] = {}, c[VIT_QUERIES];
-        for (unsigned d = 0; d < head_dim; ++d) {
-            const float k = ks[lane * stride + d];
+        constexpr unsigned step = FIXED_HEAD == 72 ? 4 : 1;
+        for (unsigned d = 0; d < head_dim; d += step) {
+            // Load each key vector together, accumulating its dimensions
+            // in the same order as the scalar dot product.
+            const float* src = ks + lane * stride + d;
+            float values[step];
+            if constexpr (step == 4) {
+                const float4 k = *reinterpret_cast<const float4*>(src);
+                values[0] = k.x;
+                values[1] = k.y;
+                values[2] = k.z;
+                values[3] = k.w;
+            } else {
+                values[0] = *src;
+            }
 #pragma unroll
-            for (unsigned g = 0; g < VIT_QUADS; ++g) {
-                const float4 qd = q[d * VIT_QUADS + g];
-                e[4 * g] += qd.x * k;
-                e[4 * g + 1] += qd.y * k;
-                e[4 * g + 2] += qd.z * k;
-                e[4 * g + 3] += qd.w * k;
+            for (unsigned r = 0; r < step; ++r) {
+                const float k = values[r];
+#pragma unroll
+                for (unsigned g = 0; g < VIT_QUADS; ++g) {
+                    const float4 qd = q[(d + r) * VIT_QUADS + g];
+                    e[4 * g] += qd.x * k;
+                    e[4 * g + 1] += qd.y * k;
+                    e[4 * g + 2] += qd.z * k;
+                    e[4 * g + 3] += qd.w * k;
+                }
             }
         }
 #pragma unroll
@@ -191,7 +223,7 @@ __device__ __forceinline__ void vit_attention_rows(const float* qkv, float* out,
             for (unsigned j = 0; j < VIT_QUERIES; ++j)
 #pragma unroll
                 for (unsigned r = 0; r < stripes; ++r) o[j][r] *= c[j];
-#pragma unroll 4
+#pragma unroll
             for (unsigned key = 0; key < VIT_TILE; ++key) {
                 float4 weights[VIT_QUADS];
 #pragma unroll
